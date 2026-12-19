@@ -21,6 +21,7 @@ tsconfig.tsbuildinfo
 /.eslintrc.json
 /dist/changelog.md
 /dist/version.txt
+/.eslintrc.cjs
 !.jsii
 test/integ/.tmp
 test/integ/unified-processor.integ.snapshot
