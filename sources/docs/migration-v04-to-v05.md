@@ -1,5 +1,6 @@
 ---
 title: "Upgrading to the Unified Pattern (v0.5.x)"
+description: "Upgrading from v0.4.x to v0.5.x (Unified Pattern)"
 ---
 
 Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
@@ -113,7 +114,6 @@ The configuration preset names are the same — only the internal directory stru
 | realkie-fcc-verified | ✅ Available |
 | ocr-benchmark | ✅ Available |
 | rule-validation | ✅ Available |
-| rule-extraction | ✅ Available |
 | healthcare-multisection-package | ✅ New |
 | fake-w2 | ✅ New — 2,000 synthetic W-2 tax forms with structured ground truth |
 | lending-package-sample-govcloud | ✅ New — GovCloud-compatible model IDs |

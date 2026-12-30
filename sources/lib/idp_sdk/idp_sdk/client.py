@@ -7,9 +7,30 @@ IDP SDK Client
 Main client class for programmatic access to IDP Accelerator capabilities.
 """
 
-from typing import Dict, Optional
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Dict, Optional
 
 from .exceptions import IDPConfigurationError, IDPStackError
+
+if TYPE_CHECKING:
+    from idp_sdk.operations import (
+        AssessmentOperation,
+        AttributeOperation,
+        BatchOperation,
+        ConfigOperation,
+        DiscoveryOperation,
+        DocumentOperation,
+        EvaluationOperation,
+        ManifestOperation,
+        McpOperation,
+        PublishOperation,
+        SearchOperation,
+        StackOperation,
+        TenancyOperation,
+        TerraformOperation,
+        TestingOperation,
+    )
 
 
 class IDPClient:
@@ -75,7 +96,10 @@ class IDPClient:
 
         Search processed documents:
         >>> result = client.search.query("What is the total amount on invoice 12345?")
-        >>> print(f"Answer: {result.answer} (confidence: {result.confidence:.2%})")
+        >>> if result.answer:
+        ...     print(f"Answer: {result.answer} ({result.confidence:.2%})")
+        >>> for citation in result.citations:
+        ...     print(f"  from {citation.document.document_id} p{citation.document.page}")
 
     Attributes:
         stack: StackOperation - Infrastructure management
@@ -88,6 +112,16 @@ class IDPClient:
         config: ConfigOperation - Pipeline configuration
         manifest: ManifestOperation - Document manifest management
         testing: TestingOperation - Load and performance testing
+        mcp: McpOperation - MCP service credentials (create, rotate, revoke)
+        tenancy: TenancyOperation - Tenant declarations, access policies, audit
+        terraform: TerraformOperation - Terraform-only operations (moving a
+            genai-idp-terraform deployment onto the built-in module)
+        upgrade: UpgradeOperation - In-place upgrade pre-flight, and removing the
+            upgrade shim a failed rollback left behind
+        attributes: AttributeOperation - Document-attribute lookups, the indexed
+            keys and the index backfill
+        review_queues: ReviewQueueOperation - Production review queues (list,
+            create, update, delete) and their questionnaire results (read only)
     """
 
     def __init__(
@@ -104,10 +138,13 @@ class IDPClient:
                        Optional for config and manifest operations.
                        Can be overridden per-operation if needed.
             region: AWS region (e.g., 'us-east-1', 'us-west-2').
-                   If not specified, uses boto3's default region resolution:
-                   1. AWS_DEFAULT_REGION environment variable
-                   2. AWS config file (~/.aws/config)
-                   3. EC2 instance metadata (if running on EC2)
+                   If not specified, uses the Region boto3's default session
+                   resolves: AWS_DEFAULT_REGION, then the ``region`` of the
+                   selected profile in the AWS config file, or a Region given
+                   to ``boto3.setup_default_session``. boto3 does not take the
+                   Region from EC2 instance metadata. Operations that work out
+                   the Region before calling AWS then fall back to AWS_REGION
+                   (see ``idp_sdk.resolve_region``).
 
         Examples:
             Initialize with stack name:
@@ -131,27 +168,45 @@ class IDPClient:
         # Initialize operation namespaces
         from idp_sdk.operations import (
             AssessmentOperation,
+            AttributeOperation,
             BatchOperation,
             ConfigOperation,
             DiscoveryOperation,
             DocumentOperation,
             EvaluationOperation,
+            FitCheckOperation,
             ManifestOperation,
+            McpOperation,
+            PublishOperation,
+            ReviewQueueOperation,
             SearchOperation,
             StackOperation,
+            TenancyOperation,
+            TerraformOperation,
             TestingOperation,
+            UpgradeOperation,
         )
+        from idp_sdk.operations.chat import ChatOperation
 
-        self.stack = StackOperation(self)
-        self.batch = BatchOperation(self)
-        self.document = DocumentOperation(self)
-        self.config = ConfigOperation(self)
-        self.discovery = DiscoveryOperation(self)
-        self.manifest = ManifestOperation(self)
-        self.testing = TestingOperation(self)
-        self.search = SearchOperation(self)
-        self.evaluation = EvaluationOperation(self)
-        self.assessment = AssessmentOperation(self)
+        self.stack: StackOperation = StackOperation(self)
+        self.batch: BatchOperation = BatchOperation(self)
+        self.document: DocumentOperation = DocumentOperation(self)
+        self.config: ConfigOperation = ConfigOperation(self)
+        self.discovery: DiscoveryOperation = DiscoveryOperation(self)
+        self.manifest: ManifestOperation = ManifestOperation(self)
+        self.testing: TestingOperation = TestingOperation(self)
+        self.search: SearchOperation = SearchOperation(self)
+        self.evaluation: EvaluationOperation = EvaluationOperation(self)
+        self.fit_check: FitCheckOperation = FitCheckOperation(self)
+        self.assessment: AssessmentOperation = AssessmentOperation(self)
+        self.publish: PublishOperation = PublishOperation(self)
+        self.chat: ChatOperation = ChatOperation(self)
+        self.tenancy: TenancyOperation = TenancyOperation(self)
+        self.mcp: McpOperation = McpOperation(self)
+        self.terraform: TerraformOperation = TerraformOperation(self)
+        self.upgrade: UpgradeOperation = UpgradeOperation(self)
+        self.review_queues: ReviewQueueOperation = ReviewQueueOperation(self)
+        self.attributes: AttributeOperation = AttributeOperation(self)
 
     @property
     def stack_name(self) -> Optional[str]:
@@ -192,7 +247,7 @@ class IDPClient:
 
     def _get_stack_resources(self, stack_name: Optional[str] = None) -> Dict[str, str]:
         """Get stack resources with caching."""
-        from idp_sdk.core.stack_info import StackInfo
+        from idp_sdk._core.stack_info import StackInfo
 
         name = self._require_stack(stack_name)
 

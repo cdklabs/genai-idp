@@ -1,15 +1,95 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 import { useEffect, useRef } from 'react';
-import { generateClient } from 'aws-amplify/api';
+import { defineMessages, useIntl, type NoMessageValues } from 'react-intl';
+import { generateClient } from '../api/client-shim';
 import { ConsoleLogger } from 'aws-amplify/utils';
 
 import { sendAgentChatMessage, onAgentChatMessageUpdate, getChatMessages } from '../graphql/generated';
 import { useAgentChatContext } from '../contexts/agentChat';
 import type { ChatMessage } from '../types/agent-chat';
+import { streamChat, type StreamCredentials, type StreamEvent } from '../api/stream-client';
+import { pollForAssistantReply, fetchAssistantKeys } from '../api/chat-poll';
+import { streamUrl } from '../aws-exports';
+import useCurrentSessionCreds from './use-current-session-creds';
+import { describeServerText, UiError } from './utils/graphql-error';
+import { findAgentResponseJson, textAroundAgentResponse } from '../utils/agent-response-json';
+import {
+  SESSION_DATA_RESULTS_EVENT,
+  SESSION_REPLACED_EVENT,
+  NEW_SESSION_NOTICE,
+  messagesForNewSession,
+  optInChange,
+  replacedSessionId,
+  type OptInKey,
+} from '../components/agent-chat/session-opt-ins';
 
 const logger = new ConsoleLogger('useAgentChat');
+
+const uiMessages = defineMessages<{
+  chartTitle: NoMessageValues;
+  generating: NoMessageValues;
+  connectionLost: NoMessageValues;
+  sendFailed: NoMessageValues;
+  accessDenied: { readonly error: string };
+  loadFailed: NoMessageValues;
+  noStreamingCredentials: NoMessageValues;
+  replyTimedOut: NoMessageValues;
+}>({
+  chartTitle: {
+    id: 'agentChat.session.chartTitle',
+    defaultMessage: 'Chart',
+    description: "Title above a chart in an Agent Chat answer when the agent's chart has no title of its own.",
+  },
+  generating: {
+    id: 'agentChat.session.generating',
+    defaultMessage: 'Generating final result...',
+    description: 'Placeholder shown in the Agent Chat while the agent prepares a table or chart answer. The answer replaces it.',
+  },
+  connectionLost: {
+    id: 'agentChat.session.connectionLost',
+    defaultMessage: 'Connection to chat service lost. Please refresh the page.',
+    description: 'Error above the Agent Chat messages when the connection that delivers the answers fails.',
+  },
+  sendFailed: {
+    id: 'agentChat.session.sendFailed',
+    defaultMessage: 'Failed to send message. Please try again.',
+    description: 'Error above the Agent Chat messages when a message could not be sent and the server gave no reason.',
+  },
+  accessDenied: {
+    id: 'agentChat.session.accessDenied',
+    defaultMessage: 'Access denied: {error}. Check your role permissions.',
+    description:
+      "Error above the Agent Chat messages when the user's role may not use the chat. {error} is the server's explanation, in English.",
+  },
+  loadFailed: {
+    id: 'agentChat.session.loadFailed',
+    defaultMessage: 'Failed to load chat session. Please try again.',
+    description: 'Error above the Agent Chat messages when a previous conversation could not be loaded.',
+  },
+  noStreamingCredentials: {
+    id: 'agentChat.session.noStreamingCredentials',
+    defaultMessage: 'No AWS credentials available for streaming.',
+    description:
+      "Error above the Agent Chat messages when a message could not be sent because the browser's session has no AWS credentials to stream the answer with.",
+  },
+  replyTimedOut: {
+    id: 'agentChat.session.replyTimedOut',
+    defaultMessage: 'Timed out waiting for the assistant response. The request may still be processing — try reloading the chat session.',
+    description:
+      'Error above the Agent Chat messages when the answer did not arrive in time; it may still come, and reloading the conversation shows it.',
+  },
+});
+
 const client = generateClient();
+// Chat responses are delivered by streaming from the Lambda Function URL when
+// one is configured (runtime config streamUrl). When it is absent — e.g. AWS GovCloud,
+// where Lambda Function URLs do not exist — we fall back to sending the message
+// over the REST API and POLLING getChatMessages for the final answer (no live
+// streaming; see api/chat-poll.ts). Auto-detected so commercial keeps streaming
+// and GovCloud "just works" with no extra flag.
+const streamingAvailable = Boolean(streamUrl);
+const useHttpApiTransport = true;
 
 interface AgentChatConfig {
   agentType: string;
@@ -27,13 +107,20 @@ interface GraphQLSubscribable {
   };
 }
 
+interface SendOptions {
+  enableCodeIntelligence?: boolean;
+  enableExternalMcpAgents?: boolean;
+}
+
 interface UseAgentChatReturn {
   messages: ChatMessage[];
   isLoading: boolean;
   waitingForResponse: boolean;
   error: string | null;
   sessionId: string;
-  sendMessage: (prompt: string, options?: { enableCodeIntelligence?: boolean }) => Promise<unknown>;
+  sendMessage: (prompt: string, options?: SendOptions) => Promise<unknown>;
+  /** Change an opt-in checkbox; in a session holding data results this starts a new session. */
+  setOptIn: (key: OptInKey, checked: boolean) => void;
   cancelResponse: () => void;
   clearError: () => void;
   clearChat: () => void;
@@ -51,15 +138,41 @@ const useAgentChat = (config: Partial<AgentChatConfig> = {}): UseAgentChatReturn
   };
 
   const agentConfig: AgentChatConfig = { ...defaultConfig, ...config };
+  const intl = useIntl();
 
   // Use context for persistent state
-  const { agentChatState, updateAgentChatState, resetAgentChatState, updateMessages: updateMessagesTyped } = useAgentChatContext();
+  const {
+    agentChatState,
+    updateAgentChatState,
+    resetAgentChatState,
+    startNewAgentChatSession,
+    updateMessages: updateMessagesTyped,
+  } = useAgentChatContext();
   const updateMessages = updateMessagesTyped;
 
   // Extract state from context
   const { messages, isLoading, waitingForResponse, error, sessionId } = agentChatState;
 
   const sentMessagesRef = useRef(new Set<string>());
+
+  // AbortController for the non-streaming poll path, so an in-flight poll is
+  // cancelled on cancelResponse()/unmount rather than running for the full
+  // timeout against a switched or unmounted session.
+  const pollAbortRef = useRef<AbortController | null>(null);
+  useEffect(
+    () => () => {
+      pollAbortRef.current?.abort();
+    },
+    [],
+  );
+
+  // Cognito Identity Pool credentials for SigV4-signing the streaming request
+  // (httpapi transport only). Unused under the appsync transport.
+  // The caller's identity is not sent in the body: streamChat presents the
+  // Cognito ID token and the endpoint takes the caller from it.
+  const { currentCredentials } = useCurrentSessionCreds({});
+  const credentialsRef = useRef<unknown>(undefined);
+  credentialsRef.current = currentCredentials;
 
   // Handle tool execution start messages - creates standalone tool message chronologically
   const handleToolExecutionStart = (newMessage: ChatMessage): void => {
@@ -328,91 +441,56 @@ const useAgentChat = (config: Partial<AgentChatConfig> = {}): UseAgentChatReturn
     });
   };
 
-  // Parse JSON from message content and extract responseType
-  const parseResponseData = (content: string): { responseType: string; data: unknown; textContent: string } | null => {
-    try {
-      // Look for JSON objects containing responseType with proper bracket matching
-      const findJsonWithResponseType = (text: string): string | null => {
-        const startIndex = text.indexOf('"responseType"');
-        if (startIndex === -1) return null;
+  // Find the result object (text, table or chart) in a reply, the way the server does:
+  // the last JSON object anywhere in the reply that has the fields of its type, with a
+  // brace inside a string value read as part of the string (see utils/agent-response-json).
+  // The server searches only a reply from an agent told to reply in the result format, and
+  // the final reply is the orchestrator's, so the server says on it whether such an agent
+  // returned a result in this turn (`resultFormat`). When it says not, the reply is text: a
+  // Code Intelligence answer quoting the format's example table is not shown as that table.
+  // A reply stored before the server recorded it (`resultFormat` absent) is searched.
+  const parseResponseData = (
+    content: string,
+    resultFormat: boolean | null | undefined,
+  ): { responseType: string; data: unknown; textContent: string } | null => {
+    if (resultFormat === false) return null;
+    const found = findAgentResponseJson(content);
+    if (!found) return null;
 
-        // Find the opening brace before responseType
-        let openBraceIndex = -1;
-        for (let i = startIndex; i >= 0; i -= 1) {
-          if (text[i] === '{') {
-            openBraceIndex = i;
-            break;
-          }
-        }
+    const parsed = found.value;
+    const responseType = parsed.responseType as string;
+    const surrounding = textAroundAgentResponse(content, found);
 
-        if (openBraceIndex === -1) return null;
-
-        // Find the matching closing brace
-        let braceCount = 0;
-        let closeBraceIndex = -1;
-
-        for (let j = openBraceIndex; j < text.length; j += 1) {
-          if (text[j] === '{') {
-            braceCount += 1;
-          } else if (text[j] === '}') {
-            braceCount -= 1;
-            if (braceCount === 0) {
-              closeBraceIndex = j;
-              break;
-            }
-          }
-        }
-
-        if (closeBraceIndex === -1) return null;
-
-        return text.substring(openBraceIndex, closeBraceIndex + 1);
-      };
-
-      const jsonStr = findJsonWithResponseType(content);
-
-      if (jsonStr) {
-        const parsed = JSON.parse(jsonStr);
-
-        if (parsed.responseType) {
-          // Remove the JSON from the original content to get text content
-          const textContent = content.replace(jsonStr, '').trim();
-
-          let processedData;
-
-          if (parsed.responseType === 'plotData') {
-            // Format plotData to match PlotDisplay component expectations
-            processedData = {
-              data: parsed.data || parsed,
-              options: parsed.options || {
-                responsive: true,
-                maintainAspectRatio: false,
-                plugins: {
-                  title: {
-                    display: true,
-                    text: parsed.title || 'Chart',
-                  },
-                },
+    if (responseType === 'plotData') {
+      // Chart.js data, options and type, as the result format describes a chart
+      return {
+        responseType,
+        data: {
+          data: parsed.data,
+          options: parsed.options || {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {
+              title: {
+                display: true,
+                text: (parsed.title as string) || intl.formatMessage(uiMessages.chartTitle),
               },
-              type: parsed.type || 'line',
-            };
-          } else {
-            // For other types (table, etc.), use data as-is
-            processedData = parsed.data || parsed.tableData || parsed.plotData || parsed;
-          }
-
-          return {
-            responseType: parsed.responseType,
-            data: processedData,
-            textContent,
-          };
-        }
-      }
-
-      return null;
-    } catch (parseError) {
-      console.warn('Failed to parse response data:', parseError);
-      return null;
+            },
+          },
+          type: parsed.type || 'line',
+        },
+        textContent: surrounding,
+      };
     }
+    if (responseType === 'table') {
+      // headers and rows at the top level, or inside tableData
+      const { tableData } = parsed;
+      const data = tableData && typeof tableData === 'object' && !Array.isArray(tableData) ? tableData : parsed;
+      return { responseType, data, textContent: surrounding };
+    }
+    // text: its content is the answer, after any prose written around the object
+    const textContent = [surrounding, parsed.content as string].filter((part) => part.trim().length > 0).join('\n\n');
+    return { responseType, data: parsed, textContent };
   };
 
   // Add a ref to track when we're in structured data mode (suppressing intermediate messages)
@@ -430,6 +508,9 @@ const useAgentChat = (config: Partial<AgentChatConfig> = {}): UseAgentChatReturn
     }
     return null;
   };
+
+  // The placeholder below is written with this text and found later by its id, never by the text.
+  const generating = intl.formatMessage(uiMessages.generating);
 
   // Handle streaming messages with proper phase management
   const handleStreamingMessage = (newMessage: ChatMessage): void => {
@@ -451,11 +532,13 @@ const useAgentChat = (config: Partial<AgentChatConfig> = {}): UseAgentChatReturn
     if (newMessage.messageType === 'structured_data_start') {
       structuredDataModeRef.current = true;
 
-      // Add a placeholder message to show we're generating the final result
+      // Add a placeholder message to show we're generating the final result. Its text is
+      // written here, when the answer starts, and a language switch does not re-word it; the
+      // final response replaces it.
       updateMessages((prevMessages) => {
         const placeholderMessage: ChatMessage = {
           role: 'assistant',
-          content: 'Generating final result...',
+          content: generating,
           messageType: 'text',
           toolUseData: null,
           isProcessing: true,
@@ -479,7 +562,7 @@ const useAgentChat = (config: Partial<AgentChatConfig> = {}): UseAgentChatReturn
         const bedrockErrorInfo = parseBedrockerrorInfo(newMessage.content);
 
         // Parse the final message content for responseType (tables, charts, etc.)
-        const parsedData = parseResponseData(newMessage.content);
+        const parsedData = parseResponseData(newMessage.content, newMessage.resultFormat);
 
         // Create the final message
         const finalMessage: ChatMessage = {
@@ -506,7 +589,8 @@ const useAgentChat = (config: Partial<AgentChatConfig> = {}): UseAgentChatReturn
 
         const updatedMessages = [...prevMessages];
         const placeholderIndex = updatedMessages.findIndex(
-          (msg) => msg.content === 'Generating final result...' && msg.sessionId === newMessage.sessionId && msg.isProcessing,
+          (msg) =>
+            typeof msg.id === 'string' && msg.id.endsWith('-generating') && msg.sessionId === newMessage.sessionId && msg.isProcessing,
         );
 
         if (placeholderIndex >= 0) {
@@ -767,7 +851,40 @@ const useAgentChat = (config: Partial<AgentChatConfig> = {}): UseAgentChatReturn
     });
   };
 
+  // The server moved this turn to a new session (it opted in to an agent that a
+  // session holding data results does not get). Follow it there.
+  const moveToSession = (newSessionId: string): void => {
+    updateAgentChatState({
+      sessionId: newSessionId,
+      sessionHoldsDataResults: false,
+      sessionNotice: NEW_SESSION_NOTICE,
+    });
+    updateMessages((prevMessages) => messagesForNewSession(prevMessages, newSessionId));
+  };
+
+  const setOptIn = (key: OptInKey, checked: boolean): void => {
+    const { startNewSession, updates } = optInChange(agentChatState, key, checked);
+    if (startNewSession) {
+      // Keep a typed draft: only the conversation is new.
+      startNewAgentChatSession({ ...updates, inputValue: agentChatState.inputValue });
+      sentMessagesRef.current = new Set();
+      return;
+    }
+    updateAgentChatState(updates);
+  };
+
   const addMessage = (newMessage: ChatMessage): void => {
+    // Session-level events carry state, not a message to show.
+    if (newMessage.messageType === SESSION_DATA_RESULTS_EVENT) {
+      updateAgentChatState({ sessionHoldsDataResults: true });
+      return;
+    }
+    if (newMessage.messageType === SESSION_REPLACED_EVENT) {
+      const newSessionId = replacedSessionId(newMessage.content);
+      if (newSessionId) moveToSession(newSessionId);
+      return;
+    }
+
     // Filter out messages with isProcessing=true and content containing responseType (JSON data)
     // BUT allow structured_data_start messages through
     if (
@@ -803,8 +920,11 @@ const useAgentChat = (config: Partial<AgentChatConfig> = {}): UseAgentChatReturn
     ]);
   };
 
-  // Subscribe to chat message updates
+  // Subscribe to chat message updates (appsync transport only). Under httpapi
+  // the agent response is streamed directly from the Function URL in
+  // sendMessage, so there is no subscription to set up.
   useEffect(() => {
+    if (useHttpApiTransport) return undefined;
     logger.info('Setting up GraphQL subscription for session:', sessionId);
     logger.info('Using agent config:', agentConfig);
 
@@ -825,7 +945,7 @@ const useAgentChat = (config: Partial<AgentChatConfig> = {}): UseAgentChatReturn
       },
       error: (err: unknown) => {
         logger.error('Subscription error:', err);
-        updateAgentChatState({ error: 'Connection to chat service lost. Please refresh the page.' });
+        updateAgentChatState({ error: intl.formatMessage(uiMessages.connectionLost) });
       },
     });
 
@@ -837,7 +957,7 @@ const useAgentChat = (config: Partial<AgentChatConfig> = {}): UseAgentChatReturn
   }, [sessionId, agentConfig.subscription]);
 
   // Send a chat message
-  const sendMessage = async (prompt: string, options: { enableCodeIntelligence?: boolean } = {}): Promise<unknown> => {
+  const sendMessage = async (prompt: string, options: SendOptions = {}): Promise<unknown> => {
     if (!prompt.trim()) return undefined;
 
     updateAgentChatState({
@@ -863,6 +983,98 @@ const useAgentChat = (config: Partial<AgentChatConfig> = {}): UseAgentChatReturn
     updateMessages((prevMessages) => [...prevMessages, userMessage]);
 
     try {
+      if (useHttpApiTransport && streamingAvailable) {
+        // Stream directly from the IAM-authed Lambda Function URL. Each SSE
+        // event has the same shape onAgentChatMessageUpdate delivered, so we
+        // feed them straight into addMessage. streamChat resolves when the
+        // stream ends (final/error already applied via addMessage).
+        const creds = credentialsRef.current as StreamCredentials | undefined;
+        if (!creds?.accessKeyId) {
+          throw new UiError(uiMessages.noStreamingCredentials);
+        }
+        await streamChat({
+          path: '/chat/agent',
+          body: {
+            prompt,
+            sessionId,
+            method: agentConfig.method,
+            enableCodeIntelligence: options.enableCodeIntelligence,
+            enableExternalMcpAgents: options.enableExternalMcpAgents,
+            // The UI's language: the agents answer in it and name screens by the
+            // labels this user sees. The processor uses it only when it is one of
+            // the translated UI languages.
+            locale: intl.locale,
+          },
+          credentials: creds,
+          onEvent: (event: StreamEvent) => addMessage(event as unknown as ChatMessage),
+        });
+        return undefined;
+      }
+
+      if (useHttpApiTransport && !streamingAvailable) {
+        // No Function URL (e.g. GovCloud): send the message over the REST API
+        // (async-invokes the processor), then POLL getChatMessages for the
+        // final assistant reply. No live streaming — the user sees a spinner
+        // until the full answer lands. Baseline the existing assistant messages
+        // BEFORE sending so the poll matches only the NEW reply (clock-
+        // independent — no client/server timestamp comparison).
+        let knownAssistantKeys = await fetchAssistantKeys(client, sessionId);
+        pollAbortRef.current?.abort();
+        pollAbortRef.current = new AbortController();
+
+        const sent = (await client.graphql({
+          query: agentConfig.mutation,
+          variables: {
+            prompt,
+            sessionId,
+            method: agentConfig.method,
+            enableCodeIntelligence: options.enableCodeIntelligence,
+            enableExternalMcpAgents: options.enableExternalMcpAgents,
+            locale: intl.locale,
+          },
+        } as unknown as Parameters<typeof client.graphql>[0])) as { data?: { sendAgentChatMessage?: { sessionId?: string } } };
+
+        // The resolver answers with a different session id when this message
+        // started a new session; the reply is written there.
+        let replySessionId = sessionId;
+        const returnedSessionId = sent?.data?.sendAgentChatMessage?.sessionId;
+        if (returnedSessionId && returnedSessionId !== sessionId) {
+          moveToSession(returnedSessionId);
+          replySessionId = returnedSessionId;
+          knownAssistantKeys = new Set();
+        }
+
+        try {
+          const reply = await pollForAssistantReply({
+            client,
+            sessionId: replySessionId,
+            knownAssistantKeys,
+            signal: pollAbortRef.current.signal,
+          });
+          if (reply) {
+            addMessage({
+              role: 'assistant',
+              content: reply.content,
+              messageType: reply.messageType ?? 'assistant_final_response',
+              method: reply.messageType ?? 'assistant_final_response',
+              isProcessing: false,
+              sessionId: replySessionId,
+              timestamp: reply.timestamp,
+              resultFormat: reply.resultFormat,
+              id: `assistant-${reply.timestamp}`,
+            } as unknown as ChatMessage);
+          } else {
+            throw new UiError(uiMessages.replyTimedOut);
+          }
+        } catch (pollErr) {
+          // A cancelled/aborted poll (session switch, unmount, cancel) is not an
+          // error to surface to the user.
+          if ((pollErr as { name?: string })?.name === 'AbortError') return undefined;
+          throw pollErr;
+        }
+        return undefined;
+      }
+
       const response = await client.graphql({
         query: agentConfig.mutation,
         variables: {
@@ -870,6 +1082,8 @@ const useAgentChat = (config: Partial<AgentChatConfig> = {}): UseAgentChatReturn
           sessionId,
           method: agentConfig.method,
           enableCodeIntelligence: options.enableCodeIntelligence,
+          enableExternalMcpAgents: options.enableExternalMcpAgents,
+          locale: intl.locale,
         },
       } as unknown as Parameters<typeof client.graphql>[0]);
 
@@ -877,16 +1091,20 @@ const useAgentChat = (config: Partial<AgentChatConfig> = {}): UseAgentChatReturn
     } catch (err) {
       // Extract detailed error message from GraphQL errors
       const gqlErr = err as { errors?: { message: string; errorType?: string }[]; message?: string };
-      let errorMessage = 'Failed to send message. Please try again.';
-      if (gqlErr.errors && gqlErr.errors.length > 0) {
+      let errorMessage = intl.formatMessage(uiMessages.sendFailed);
+      if (err instanceof UiError) {
+        // Raised by the hook or the stream client: worded in the UI's language.
+        errorMessage = err.wordedWith(intl);
+      } else if (gqlErr.errors && gqlErr.errors.length > 0) {
         const firstError = gqlErr.errors[0];
         if (firstError.errorType === 'Unauthorized') {
-          errorMessage = `Access denied: ${firstError.message}. Check your role permissions.`;
+          errorMessage = intl.formatMessage(uiMessages.accessDenied, { error: String(firstError.message) });
         } else {
-          errorMessage = firstError.message || errorMessage;
+          // The server's text, with the codes it puts before it worded in the UI's language.
+          errorMessage = firstError.message ? describeServerText(firstError.message, intl) : errorMessage;
         }
       } else if (gqlErr.message) {
-        errorMessage = gqlErr.message;
+        errorMessage = describeServerText(gqlErr.message, intl);
       }
       updateAgentChatState({
         error: errorMessage,
@@ -901,6 +1119,8 @@ const useAgentChat = (config: Partial<AgentChatConfig> = {}): UseAgentChatReturn
 
   // Cancel waiting for response
   const cancelResponse = (): void => {
+    // Abort an in-flight non-streaming poll so it stops immediately.
+    pollAbortRef.current?.abort();
     updateAgentChatState({ waitingForResponse: false });
     logger.info('Response cancelled by user');
   };
@@ -952,7 +1172,7 @@ const useAgentChat = (config: Partial<AgentChatConfig> = {}): UseAgentChatReturn
 
         // For assistant messages, parse content to extract structured data (charts, tables, etc.)
         if (msg.role === 'assistant' && msg.content) {
-          const parsedData = parseResponseData(msg.content);
+          const parsedData = parseResponseData(msg.content, msg.resultFormat);
 
           if (parsedData) {
             // If we found structured data, add it to the message
@@ -971,6 +1191,9 @@ const useAgentChat = (config: Partial<AgentChatConfig> = {}): UseAgentChatReturn
         sessionId: targetSessionId,
         waitingForResponse: false,
         lastMessageCount: formattedMessages.length,
+        // Not known for a loaded session until the server reports it.
+        sessionHoldsDataResults: false,
+        sessionNotice: null,
       });
 
       sentMessagesRef.current = new Set();
@@ -981,7 +1204,7 @@ const useAgentChat = (config: Partial<AgentChatConfig> = {}): UseAgentChatReturn
 
       logger.info(`Loaded chat session ${targetSessionId} with ${formattedMessages.length} messages`);
     } catch (err) {
-      updateAgentChatState({ error: 'Failed to load chat session. Please try again.' });
+      updateAgentChatState({ error: intl.formatMessage(uiMessages.loadFailed) });
       logger.error('Error loading chat session:', err);
       throw err;
     } finally {
@@ -996,6 +1219,7 @@ const useAgentChat = (config: Partial<AgentChatConfig> = {}): UseAgentChatReturn
     error,
     sessionId,
     sendMessage,
+    setOptIn,
     cancelResponse,
     clearError,
     clearChat,

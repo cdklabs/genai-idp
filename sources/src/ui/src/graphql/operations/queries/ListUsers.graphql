@@ -7,6 +7,10 @@ query ListUsers {
       status
       createdAt
       allowedConfigVersions
+      allowedTestSets
+      scopeSource
+      scopeTenant
+      isAnnotator
     }
   }
 }

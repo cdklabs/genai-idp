@@ -1,5 +1,6 @@
 ---
 title: "Custom MCP Agent Integration"
+description: "Integrating external MCP servers for custom tools and capabilities"
 ---
 
 Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
@@ -180,11 +181,24 @@ In the AWS account where the IDP solution is deployed, create a secret with your
 
 Once the secret is created, the External MCP Agent will automatically:
 
-1. **Detect Configuration**: The agent factory checks for the secret on startup
+1. **Detect Configuration**: The agent factory reads the stack's secret the first
+   time a chat lists its agents, and keeps what it found for the life of the process
+   (a Lambda instance, or an SDK or CLI process, which reads each stack's own secret),
+   so a secret created or changed later is seen by a new instance or process
 2. **Authenticate**: Uses Cognito credentials to obtain bearer tokens
 3. **Connect to MCP Server**: Establishes connection using streamable HTTP transport
 4. **Discover Tools**: Automatically discovers available tools from your server
-5. **Register Agent**: Makes the agent available in the IDP web interface
+5. **Register Agent**: Makes the agent available in the IDP web interface, as an
+   opt-in agent
+
+External MCP agents are off in every Agent Companion Chat conversation until the
+user turns on "Enable External MCP agents" under the chat input (or an API caller
+sends `enableExternalMcpAgents: true`), and they are never used in a conversation
+that already holds Analytics or Error Analyzer results. On the Agent Analysis page
+selecting the agent is the opt-in, and `idp-cli chat` includes them only with
+`--enable-external-mcp-agents`; on both, an External MCP agent answers that it is
+not available once the Analytics or Error Analyzer agent has returned a result. See
+[Opt-in agents and conversations that hold your data](./agent-companion-chat.md#opt-in-agents-and-conversations-that-hold-your-data).
 
 **Check Agent Registration:**
 ```python

@@ -7,56 +7,154 @@ import json
 import logging
 import os
 from decimal import Decimal
-from urllib.parse import urlparse
 
 import boto3
 import pypdfium2 as pdfium
 from botocore.exceptions import ClientError
 from idp_common import metrics
+from idp_common.blueprints.backend import (
+    BDA_LAYOUT,
+    TEXTRACT_INSIGHTS_LAYOUT,
+    ResultLayout,
+    layout_for_job_metadata,
+)
 from idp_common.config import get_config
+from idp_common.config.feature_flags import policy_rule_validation_enabled
 from idp_common.docs_service import create_document_service
+from idp_common.image.pdf_pages import load_page_for_render
 from idp_common.models import Document, HitlMetadata, Page, Section, Status
+from idp_common.review_queues.routing import (
+    bda_segment_triggers,
+    recognize_finalize,
+    review_mode,
+    route_for_review,
+)
+from idp_common.review_queues.statuses import LegacyHitlStatus, normalize_hitl_status
+from idp_common.review_queues.store import create_review_store
 from idp_common.s3 import get_s3_client, write_content
-from idp_common.utils import build_s3_uri
+from idp_common.utils import (
+    build_s3_uri,
+    finite_float,
+    parse_blueprint_confidence,
+    parse_s3_uri,
+)
 
 logger = logging.getLogger()
 logger.setLevel(os.environ.get("LOG_LEVEL", "INFO"))
 logging.getLogger("idp_common.bedrock.client").setLevel(
-    os.environ.get("BEDROCK_LOG_LEVEL", "INFO")
+    os.environ.get("BEDROCK_LOG_LEVEL", os.environ.get("LOG_LEVEL", "INFO"))
 )
 # Get LOG_LEVEL from environment variable with INFO as default
 
-# Use the common S3 client
+# Use the common S3 client. Constructed at module scope deliberately: a warm
+# invocation reuses it, and `s3` is the one service botocore resolves without a
+# region, so importing this module needs no AWS configuration. The `ssm` and
+# `bedrock-data-automation` clients that used to sit here were never referenced
+# anywhere in the file, and both are regional-only — so they did nothing except
+# make the module impossible to import without a region. Every other AWS client
+# this handler uses — DynamoDB for the HITL tracking row, the BDA *runtime*
+# client for a blueprint-change job lookup — is built inside the function that
+# uses it. Enforced by
+# patterns/unified/tests/test_handler_imports_are_region_free.py.
 s3_client = get_s3_client()
-ssm_client = boto3.client("ssm")
-bedrock_client = boto3.client("bedrock-data-automation")
 
 
-def is_hitl_enabled(config_version=None):
-    """Check if HITL is enabled from configuration."""
+# Review queues (idp_common.review_queues): None when HITL_TABLE_NAME is
+# unset (headless), which keeps every profile on the legacy HITL flow.
+_REVIEW_STORE = create_review_store()
+
+
+def legacy_review_finished(hitl_status):
+    """True when a stored ``HITLStatus`` records a finished legacy review.
+
+    Finishing a legacy review (completed or skipped) triggers a reprocess, so the
+    run it starts must keep that status rather than ask for the review again. The
+    status is read through ``normalize_hitl_status`` rather than a list of spellings:
+    a legacy (not queue-managed) completed or skipped review is finished.
+    ``COMPLETED`` is the one finished spelling a real writer stored that the
+    exact-match normaliser does not know: the earlier A2I flow wrote it, and
+    retained rows may still carry it. ``process_changes_resolver`` makes the same
+    exception, but it also counts a queue outcome as finished, which this does not.
+    A queue outcome (``complete`` / ``rejected``) is not a legacy review: in the
+    legacy flow such a document is asked for a review again, as reprocessing it
+    under review queues starts a fresh cycle.
+    """
+    view = normalize_hitl_status(hitl_status)
+    return (
+        not view.queue_managed and view.kind in ("complete", "skipped")
+    ) or hitl_status == "COMPLETED"
+
+
+def legacy_hitl_enabled(config, document=None):
+    """HITL on and handled by the legacy flow (the Default review queue is off).
+
+    Read from the configuration the handler already loaded (version and revision),
+    once per invocation.
+    """
+    hitl_enabled = bool(config is not None and config.hitl.enabled)
+    return hitl_enabled and review_mode(config, _REVIEW_STORE, document) == "legacy"
+
+
+def _apply_review(
+    response,
+    document,
+    config,
+    execution_arn,
+    document_service=None,
+    routing_step=False,
+):
+    """Review-queue routing for every return path (no keys added when it is off).
+
+    ``routing_step`` says the state machine has a routing step of its own
+    (RoutingStep), which decides where the document goes, so this step adds no
+    review key. What stays here is the finalize run of a completed review that
+    started without a run plan (queued before the upgrade): the reviewer's
+    corrections are written to the section results before policy rule validation
+    reads them. A run that started under the definition before the routing step
+    does not send it, and gets the review decision here as it always did.
+    """
+    if review_mode(config, _REVIEW_STORE, document) != "queues":
+        return response
+    if routing_step:
+        recognize_finalize(
+            document,
+            _REVIEW_STORE,
+            execution_arn or "",
+            apply=True,
+            output_bucket=document.output_bucket or os.environ.get("OUTPUT_BUCKET"),
+        )
+        response["hitl_triggered"] = False
+        return response
+    decision = route_for_review(
+        document,
+        config,
+        mode="bda",
+        execution_arn=execution_arn or "",
+        store=_REVIEW_STORE,
+        document_service=document_service,
+        output_bucket=document.output_bucket or os.environ.get("OUTPUT_BUCKET"),
+    )
+    response["hitl_triggered"] = False
+    if decision.hold:
+        response["review_hold"] = True
+    if decision.outcome:
+        response["review_outcome"] = decision.outcome
+    return response
+
+
+def is_rule_validation_enabled(config_version=None, config_revision=None):
+    """Check if rule validation is enabled and has rules configured.
+
+    Reads the document's pinned revision, like this handler's other
+    configuration reads. An unpinned read resolves the profile head instead.
+    """
     try:
-        config = get_config(as_model=True, version=config_version)
-        hitl_enabled = config.assessment.hitl_enabled
-        logger.info(f"HITL enabled from config: {hitl_enabled}")
-        return hitl_enabled
-    except Exception as e:
-        logger.warning(f"Failed to get HITL config: {e}", exc_info=True)
-        return False  # Default to disabled if config unavailable
-
-
-def is_rule_validation_enabled(config_version=None):
-    """Check if rule validation is enabled and has rules configured."""
-    try:
-        config = get_config(as_model=True, version=config_version)
-        if hasattr(config, 'rule_validation') and config.rule_validation:
-            enabled = config.rule_validation.enabled
-            if enabled and hasattr(config, 'rule_classes'):
-                if not config.rule_classes or len(config.rule_classes) == 0:
-                    logger.info("Rule validation enabled but no rule_classes configured - skipping")
-                    return False
-            logger.info(f"Rule validation enabled: {enabled}")
-            return enabled
-        return False
+        config = get_config(
+            as_model=True, version=config_version, revision=config_revision
+        )
+        enabled = policy_rule_validation_enabled(config)
+        logger.info(f"Rule validation enabled: {enabled}")
+        return enabled
     except Exception as e:
         logger.warning(f"Failed to get rule validation config: {e}", exc_info=True)
         return False
@@ -72,10 +170,11 @@ def create_metadata_file(file_uri, class_type, file_type=None):
         file_type (str, optional): Type of file ('section' or 'page')
     """
     try:
-        # Parse the S3 URI to get bucket and key
-        parsed_uri = urlparse(file_uri)
-        bucket = parsed_uri.netloc
-        key = parsed_uri.path.lstrip("/")
+        # Parse the S3 URI to get bucket and key. Use parse_s3_uri (plain
+        # string split) rather than urllib.parse.urlparse: object keys may
+        # contain '#', which urlparse treats as a URL fragment delimiter and
+        # silently truncates, producing a wrong metadata key.
+        bucket, key = parse_s3_uri(file_uri)
 
         # Create the metadata key by adding '.metadata.json' to the original key
         metadata_key = f"{key}.metadata.json"
@@ -156,11 +255,18 @@ def create_pdf_page_images(bda_result_bucket, output_bucket, object_key):
 
         # Open the PDF using pypdfium2
         pdf_document = pdfium.PdfDocument(pdf_content)
+        # Initialize form rendering engine so fillable PDF form fields
+        # (text inputs, checkboxes, etc.) appear in rendered page images.
+        # Without this, may_draw_forms=True in render() has no effect.
+        pdf_document.init_forms()
 
         # Process each page
         for page_num in range(len(pdf_document)):
             # Render page to a PIL image
-            page = pdf_document[page_num]
+            # Flattens form fields and annotations into the page content and
+            # reloads the page, so filled-in values reach the image whether
+            # they are held in AcroForm fields or in annotations (#240, #1780).
+            page = load_page_for_render(pdf_document, page_num)
             pil_img = page.render(scale=150 / 72).to_pil()
 
             # Save the image to a BytesIO object as JPEG
@@ -196,6 +302,8 @@ def process_bda_sections(
     object_key,
     document,
     confidence_threshold=0.8,
+    config=None,
+    layout: ResultLayout = BDA_LAYOUT,
 ):
     """
     Process BDA sections and build sections for the Document object
@@ -207,12 +315,14 @@ def process_bda_sections(
         object_key (str): The object key
         document (Document): The document object to update
         confidence_threshold (float): Confidence threshold to add to explainability data
+        config: IDPConfig model instance for schema-aware threshold resolution
 
     Returns:
         Document: The updated document
     """
     # Source path for BDA custom output files
-    bda_custom_output_prefix = f"{bda_result_prefix}/custom_output/"
+    # (``custom/`` for Textract Insights; see ResultLayout)
+    bda_custom_output_prefix = f"{bda_result_prefix}/{layout.custom_dir}/"
     # Target path for section files
     sections_output_prefix = f"{object_key}/sections/"
 
@@ -238,6 +348,11 @@ def process_bda_sections(
                 Bucket=bda_result_bucket, Prefix=section_path
             )
 
+            # Whether the result.json written for this section already carries
+            # the class id rather than BDA's escaped class value (issue #1755),
+            # so that reading it back below does not decode it a second time.
+            class_id_written = False
+
             # Copy each file to the output bucket
             for file_obj in section_files.get("Contents", []):
                 src_key = file_obj["Key"]
@@ -261,14 +376,24 @@ def process_bda_sections(
                         # Add confidence thresholds to explainability_info if present
                         if "explainability_info" in result_data:
                             result_data["explainability_info"] = (
-                                add_confidence_thresholds_to_explainability(
+                                add_confidence_thresholds_to_explainability_schema_aware(
                                     result_data["explainability_info"],
+                                    result_data,
                                     confidence_threshold,
+                                    config,
                                 )
                             )
                             logger.info(
-                                f"Added confidence threshold {confidence_threshold} to explainability_info in section {section_id}"
+                                f"Added schema-aware confidence thresholds to explainability_info in section {section_id}"
                             )
+
+                        # Write the class id, not BDA's escaped class value: SDK
+                        # downloads, test-set summaries and reporting read the
+                        # class from this file rather than from the section. Last,
+                        # because the threshold lookup above decodes it itself.
+                        document_class = result_data.get("document_class")
+                        if isinstance(document_class, dict):
+                            document_class["type"] = bda_document_class(result_data)
 
                         # Write the modified result.json to the target location
                         write_content(
@@ -277,6 +402,7 @@ def process_bda_sections(
                             target_key,
                             content_type="application/json",
                         )
+                        class_id_written = True
                         logger.info(f"Processed and copied {src_key} to {target_key}")
 
                     except Exception as e:
@@ -312,7 +438,11 @@ def process_bda_sections(
                 result_data = json.loads(result_obj["Body"].read().decode("utf-8"))
 
                 # Extract required fields
-                doc_class = result_data.get("document_class", {}).get("type", "")
+                doc_class = (
+                    (result_data.get("document_class") or {}).get("type", "")
+                    if class_id_written
+                    else bda_document_class(result_data)
+                )
                 page_indices = result_data.get("split_document", {}).get(
                     "page_indices", []
                 )
@@ -322,11 +452,18 @@ def process_bda_sections(
                 # Create the OutputJSONUri using the utility function
                 extraction_result_uri = build_s3_uri(output_bucket, result_path)
 
-                # Create Section object and add to document
+                # Create Section object and add to document.
+                #
+                # Confidence is left unscored here and filled in later from BDA's
+                # matched-blueprint confidence, which is the real signal for the
+                # class this section was given (see the segment loop in
+                # update_hitl_status_in_dynamodb). A section whose blueprint did
+                # not MATCH therefore stays unscored rather than claiming the 1.0
+                # this used to hardcode.
                 section = Section(
                     section_id=section_id,
                     classification=doc_class,
-                    confidence=1.0,
+                    confidence=None,
                     page_ids=page_ids,
                     extraction_result_uri=extraction_result_uri,
                 )
@@ -420,6 +557,117 @@ def add_confidence_thresholds_to_explainability(
         return explainability_data
 
 
+def bda_document_class(result_data):
+    """The IDP class id of the document class a BDA result reports.
+
+    The type is taken to be the blueprint's ``class`` value, which carries the
+    class id with the characters BDA does not accept there escaped (issue
+    #1755); this reads it back to the id. That BDA reports ``class`` here is
+    inferred, not measured. A value that needed no escaping is returned unchanged, a
+    value that is not a string is passed through, and a result with no
+    ``document_class`` object reads as ``""``.
+    """
+    from idp_common.blueprints.blueprint_class import from_blueprint_class
+
+    document_class = (
+        result_data.get("document_class") if isinstance(result_data, dict) else None
+    )
+    value = document_class.get("type", "") if isinstance(document_class, dict) else ""
+    return from_blueprint_class(value) if isinstance(value, str) else value
+
+
+def resolve_class_schema(doc_class, config):
+    """Look up the JSON Schema for a document class from the config.
+
+    Args:
+        doc_class (str): The document class name (e.g. "w2").
+        config: IDPConfig model instance (``config.classes`` is a list of dicts).
+
+    Returns:
+        dict: The class schema, or None when not found.
+
+    Thin wrapper over ``idp_common.config.schema_utils.find_class_schema``
+    — the lookup itself (including the non-string ``x-aws-idp-document-type``
+    guard) lives there and is unit-tested, so this path and the standalone
+    assessment service cannot drift apart.
+    """
+    # Imported lazily: this Lambda installs idp_common[core,docs_service,image],
+    # not [assessment], so a module-level import would risk a cold-start failure
+    # if the assessment package ever grows a hard third-party dependency.
+    from idp_common.config.schema_utils import find_class_schema
+
+    if config is None or not hasattr(config, "classes"):
+        return None
+    return find_class_schema(doc_class, config.classes)
+
+
+def add_confidence_thresholds_to_explainability_schema_aware(
+    explainability_data, result_data, default_confidence_threshold, config
+):
+    """Add confidence thresholds to explainability data using per-field schema thresholds.
+
+    Unlike ``add_confidence_thresholds_to_explainability`` which applies a flat
+    threshold, this function resolves per-field ``x-aws-idp-confidence-threshold``
+    values from the class schema — including resolving ``$ref`` → ``$defs`` for
+    array item sub-fields.
+
+    Falls back to the flat-threshold approach if the class schema cannot be
+    resolved.
+
+    Args:
+        explainability_data: The explainability data (typically a list where [0]
+            is the per-field assessment dict).
+        result_data: The full result.json dict (contains ``document_class.type``).
+        default_confidence_threshold: Fallback threshold (from hitl.confidence_threshold).
+        config: The IDPConfig model instance.
+
+    Returns:
+        The modified explainability data with per-field confidence thresholds.
+    """
+    # Determine the document class from result_data
+    doc_class = bda_document_class(result_data)
+    class_schema = resolve_class_schema(doc_class, config)
+
+    if not class_schema:
+        logger.debug(
+            f"No class schema found for '{doc_class}', using flat threshold {default_confidence_threshold}"
+        )
+        return add_confidence_thresholds_to_explainability(
+            explainability_data, default_confidence_threshold
+        )
+
+    def _enrich(node):
+        from idp_common.assessment.batching import enrich_assessment_with_thresholds
+
+        enriched, _alerts = enrich_assessment_with_thresholds(
+            node, class_schema, default_confidence_threshold
+        )
+        return enriched
+
+    # explainability_info is typically a list of assessment dicts — enrich ALL of them
+    if isinstance(explainability_data, list) and len(explainability_data) > 0:
+        try:
+            return [_enrich(item) if isinstance(item, dict) else item for item in explainability_data]
+        except Exception as e:
+            logger.warning(
+                f"Schema-aware threshold enrichment failed, falling back to flat: {e}"
+            )
+            return add_confidence_thresholds_to_explainability(
+                explainability_data, default_confidence_threshold
+            )
+    if isinstance(explainability_data, dict):
+        # Direct dict (no wrapping list) — enrich directly
+        try:
+            return _enrich(explainability_data)
+        except Exception as e:
+            logger.warning(
+                f"Schema-aware threshold enrichment failed, falling back to flat: {e}"
+            )
+    return add_confidence_thresholds_to_explainability(
+        explainability_data, default_confidence_threshold
+    )
+
+
 def extract_page_from_multipage_json(raw_json, page_index, confidence_threshold=None):
     """
     Extract a single page from a multi-page result JSON
@@ -507,6 +755,7 @@ def process_bda_pages(
     object_key,
     document,
     confidence_threshold=0.8,
+    layout: ResultLayout = BDA_LAYOUT,
 ):
     """
     Process BDA page outputs and build pages for the Document object
@@ -523,7 +772,8 @@ def process_bda_pages(
         Document: The updated document
     """
     # Source path for standard output result.json files
-    standard_output_prefix = f"{bda_result_prefix}/standard_output/"
+    # (``extraction/`` for Textract Insights; see ResultLayout)
+    standard_output_prefix = f"{bda_result_prefix}/{layout.standard_dir}/"
     # Target path for page files
     pages_output_prefix = f"{object_key}/pages/"
 
@@ -792,10 +1042,49 @@ def process_bda_pages(
         return document
 
 
-def parse_s3_path(s3_uri: str) -> (str, str):
-    """Extract bucket and key from s3:// URI."""
-    parsed = urlparse(s3_uri)
-    return parsed.netloc, parsed.path.lstrip("/")
+def result_layout(bda_result_bucket: str, bda_result_prefix: str) -> ResultLayout:
+    """The layout of the job whose asset results are under ``bda_result_prefix``.
+
+    Read from the job's ``job_metadata.json``, one level up. When that file
+    cannot be read, the result folders under the prefix are listed instead, and
+    BDA's layout is the answer only when they show no Textract Insights folder; a
+    listing that fails raises rather than guessing.
+    """
+    parent = "/".join(bda_result_prefix.rstrip("/").split("/")[:-1])
+    try:
+        obj = s3_client.get_object(
+            Bucket=bda_result_bucket, Key=f"{parent}/job_metadata.json"
+        )
+        return layout_for_job_metadata(json.loads(obj["Body"].read()))
+    except Exception as e:
+        logger.warning(
+            f"Could not read job_metadata.json under s3://{bda_result_bucket}/{parent}: "
+            f"{e}. Reading the layout from the result folders instead."
+        )
+    # The folders themselves say which service wrote them. A listing that fails
+    # raises: guessing BDA's layout for a Textract Insights job would complete the
+    # document with no sections and no pages.
+    listing = s3_client.list_objects_v2(
+        Bucket=bda_result_bucket,
+        Prefix=f"{bda_result_prefix.rstrip('/')}/",
+        Delimiter="/",
+    )
+    folders = {
+        p.get("Prefix", "").rstrip("/").split("/")[-1]
+        for p in listing.get("CommonPrefixes", [])
+    }
+    if folders & {TEXTRACT_INSIGHTS_LAYOUT.custom_dir, TEXTRACT_INSIGHTS_LAYOUT.standard_dir}:
+        return TEXTRACT_INSIGHTS_LAYOUT
+    return BDA_LAYOUT
+
+
+def parse_s3_path(s3_uri: str) -> tuple[str, str]:
+    """Extract bucket and key from s3:// URI.
+
+    Delegates to idp_common.utils.parse_s3_uri, which splits on '/' instead of
+    urlparse so keys containing '#' are not truncated at the fragment marker.
+    """
+    return parse_s3_uri(s3_uri)
 
 
 def download_json(bucket: str, key: str) -> dict:
@@ -811,7 +1100,10 @@ def download_decimal(bucket: str, key: str) -> dict:
 
 
 def process_keyvalue_details(
-    explainability_data: list, page_indices: list, confidence_threshold: float = 0.8
+    explainability_data: list,
+    page_indices: list,
+    confidence_threshold: float = 0.8,
+    class_schema: dict = None,
 ) -> dict:
     """
     Process explainability data to extract key-value and bounding box details per page.
@@ -819,7 +1111,12 @@ def process_keyvalue_details(
     Args:
         explainability_data: List of explainability data from BDA
         page_indices: List of page indices
-        confidence_threshold: Confidence threshold value to add to each field
+        confidence_threshold: Default confidence threshold, used when the field has
+            no explicit ``x-aws-idp-confidence-threshold`` in the class schema
+        class_schema: Optional document-class JSON Schema. When provided, each
+            field's threshold is resolved from the schema by path (including
+            ``$ref``/``$defs`` array item definitions) instead of applying the
+            flat default to every field.
     """
     results = {
         "key_value_details": {str(p): [] for p in page_indices},
@@ -834,13 +1131,32 @@ def process_keyvalue_details(
         # No adjustment needed - geometry.page is already 1-based and page_indices are now 1-based
         return str(raw_page) if raw_page in page_indices else last_page
 
+    def resolve_threshold(key_path: list) -> float:
+        """Per-field threshold from the schema, falling back to the flat default."""
+        if not class_schema:
+            return confidence_threshold
+        try:
+            from idp_common.assessment.threshold_resolver import (
+                resolve_threshold_for_path,
+            )
+
+            return resolve_threshold_for_path(
+                key_path, class_schema, confidence_threshold
+            )
+        except Exception as e:  # noqa: BLE001 - never fail the pipeline on this
+            logger.warning(
+                f"Threshold path resolution failed for {key_path}, "
+                f"using default {confidence_threshold}: {e}"
+            )
+            return confidence_threshold
+
     def process_entry(key_path: list, entry: dict, page: int):
         target_page = get_page(page)
         kv_entry = {
             "key": format_key_path(key_path),
             "value": entry.get("value", ""),
             "confidence": entry.get("confidence", 0.0),
-            "confidence_threshold": confidence_threshold,
+            "confidence_threshold": resolve_threshold(key_path),
         }
         bbox = {}
         if entry.get("geometry"):
@@ -851,8 +1167,10 @@ def process_keyvalue_details(
                         for k in ["top", "left", "width", "height"]
                     }
                     break
-        results["key_value_details"][target_page].append(kv_entry)
-        results["bounding_box_details"][target_page].append(
+        # setdefault: with no page indices the fallback page "0" has no list,
+        # and indexing it raised KeyError out of process_segments.
+        results["key_value_details"].setdefault(target_page, []).append(kv_entry)
+        results["bounding_box_details"].setdefault(target_page, []).append(
             {"key": format_key_path(key_path), "bounding_box": bbox}
         )
 
@@ -860,12 +1178,18 @@ def process_keyvalue_details(
         """Convert path array to flattened key notation."""
         formatted = []
         for part in path_parts:
-            if isinstance(part, int) or (
-                isinstance(part, str) and part.startswith("_")
-            ):
-                formatted[-1] += f"[{part[1:]}]"
+            # traverse() encodes a list index as the string "_<i>", so the "_"
+            # is sliced off to recover the index. A bare int is accepted
+            # defensively and IS the index already -- subscripting one raises
+            # TypeError, which is what this branch used to do.
+            if isinstance(part, int):
+                index = str(part)
+            elif isinstance(part, str) and part.startswith("_"):
+                index = part[1:]
             else:
                 formatted.append(str(part))
+                continue
+            formatted[-1] += f"[{index}]"
         return ".".join(formatted)
 
     def traverse(data: dict, path: list = None, current_page: int = None):
@@ -888,19 +1212,34 @@ def process_keyvalue_details(
     return results
 
 
+def _is_positive_infinity(value) -> bool:
+    """True for a value ``float()`` reads as +inf (``inf``, ``"Infinity"``)."""
+    try:
+        return float(value) == float("inf")
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def create_confidence_threshold_alerts(
     pagespecific_details: dict, confidence_threshold: float
 ) -> list:
     """
     Create confidence threshold alerts from page-specific key-value details.
 
+    Each key-value entry carries its OWN ``confidence_threshold`` (resolved
+    per-field from the class schema by ``process_keyvalue_details``), so the
+    comparison uses that value. ``confidence_threshold`` here is only the
+    fallback for entries that somehow lack one.
+
     Args:
         pagespecific_details: Dictionary containing key-value details per page
-        confidence_threshold: Confidence threshold to check against
+        confidence_threshold: Fallback threshold when an entry has none
 
     Returns:
         List of confidence threshold alert dictionaries matching AppSync service expectations
     """
+    from idp_common.assessment.presence import has_extracted_value
+
     alerts = []
 
     # Process key-value details from all pages
@@ -908,12 +1247,41 @@ def create_confidence_threshold_alerts(
         "key_value_details", {}
     ).items():
         for kv_entry in kv_details:
-            confidence = kv_entry.get("confidence", 0.0)
-            if confidence < confidence_threshold:
+            # A field BDA found no value for raises no confidence alert — the
+            # same rule pipeline mode applies (#1527). Its score stays in the
+            # explainability data, and a required absent field is counted in the
+            # section's missing_required_fields instead.
+            if not has_extracted_value(kv_entry.get("value")):
+                continue
+            # A null, non-numeric or non-finite (NaN, infinite) confidence is
+            # an unscored field, read as 0.0 so it alerts and goes to review,
+            # which is the fail-safe direction. A missing key already reads as 0.0
+            # via ``process_keyvalue_details``. Comparing a null directly raised
+            # TypeError, which escaped process_segments into the handler's
+            # catch-all and abandoned the rest of the document's segments; a NaN
+            # compared directly raised no alert, since ``nan < t`` is False.
+            confidence = finite_float(kv_entry.get("confidence", 0.0))
+            if confidence is None:
+                confidence = 0.0
+            # Use the entry's per-field threshold (schema-resolved) when present
+            # A null, non-numeric, NaN or -inf threshold falls back to the
+            # default: a NaN or -inf one (the schema resolver passes either
+            # through) suppressed the alert, since ``c < nan`` is False, and a
+            # non-numeric one raised TypeError. A +inf threshold is kept: it
+            # alerts on every field, and falling back would review less.
+            raw_threshold = kv_entry.get("confidence_threshold")
+            entry_threshold = finite_float(raw_threshold)
+            if entry_threshold is None:
+                entry_threshold = (
+                    float("inf")
+                    if _is_positive_infinity(raw_threshold)
+                    else confidence_threshold
+                )
+            if confidence < entry_threshold:
                 alert = {
                     "attribute_name": kv_entry.get("key", ""),
                     "confidence": confidence,
-                    "confidence_threshold": confidence_threshold,
+                    "confidence_threshold": entry_threshold,
                 }
                 alerts.append(alert)
 
@@ -930,12 +1298,17 @@ def process_segments(
     execution_id: str,
     document,
     config_version: str = None,
+    config=None,
+    config_revision: int = None,
 ):
     """
     Process each segment, extract key-value details, and invoke human review if needed.
     
     Args:
-        confidence_threshold: Threshold for both creating alerts and triggering HITL
+        confidence_threshold: Default threshold, used when a field has no explicit
+            ``x-aws-idp-confidence-threshold`` in its class schema
+        config: IDPConfig model instance, used to resolve per-field thresholds
+            from the segment's document-class schema
     """
     dynamodb = boto3.resource("dynamodb")
     table_name = os.environ.get("DB_NAME", "")
@@ -950,6 +1323,7 @@ def process_segments(
     now = datetime.datetime.now().isoformat()
     hitl_triggered = False
     overall_hitl_triggered = False
+    hitl_enabled = legacy_hitl_enabled(config, document)
 
     for record_number, segment in enumerate(segment_metadata, start=1):
         logger.info(f"Processing segment for execution id: {execution_id}")
@@ -968,20 +1342,91 @@ def process_segments(
             custom_bucket, custom_key = parse_s3_path(segment["custom_output_path"])
             custom_output = download_json(custom_bucket, custom_key)
             custom_decimal_output = download_decimal(custom_bucket, custom_key)
-            explainability_data = custom_output.get("explainability_info", [])
-            page_indices = custom_output.get("split_document", {}).get(
-                "page_indices", []
+            # An unusable result (not a JSON object, or with a malformed
+            # ``split_document``, ``explainability_info`` or ``document_class``)
+            # is processed with whatever is usable rather than raising: ``.get``
+            # on it raised AttributeError, which escaped this loop into the
+            # handler's catch-all and abandoned every later segment.
+            if not isinstance(custom_output, dict):
+                logger.warning(
+                    f"Segment {record_number} custom output is a "
+                    f"{type(custom_output).__name__}, not an object; "
+                    "processing it with no fields"
+                )
+                custom_output = {}
+            explainability_data = custom_output.get("explainability_info")
+            if not isinstance(explainability_data, list):
+                explainability_data = []
+            split_document = custom_output.get("split_document")
+            page_indices = (
+                split_document.get("page_indices")
+                if isinstance(split_document, dict)
+                else None
             )
+            if not isinstance(page_indices, list):
+                page_indices = []
+            # Integers only. A bool is kept, as before (``true + 1`` is 2), since
+            # dropping it would leave the segment matching no section.
+            page_indices = [idx for idx in page_indices if isinstance(idx, int)]
             # Convert page_indices from 0-based (BDA) to 1-based for consistency
             page_indices_1based = [idx + 1 for idx in page_indices]
+            # Resolve this segment's class schema so per-field thresholds
+            # (including $ref/$defs array items) are honored instead of a flat one
+            segment_doc_class = bda_document_class(custom_output)
+            segment_class_schema = resolve_class_schema(segment_doc_class, config)
             pagespecific_details = process_keyvalue_details(
-                explainability_data, page_indices_1based, confidence_threshold
+                explainability_data,
+                page_indices_1based,
+                confidence_threshold,
+                segment_class_schema,
             )
 
             # Create confidence threshold alerts for UI display
             confidence_threshold_alerts = create_confidence_threshold_alerts(
                 pagespecific_details, confidence_threshold
             )
+            # Required fields BDA left absent (#1527), against the same class
+            # schema the thresholds were resolved from.
+            from idp_common.assessment.presence import (
+                collect_missing_required_fields,
+            )
+
+            missing_required_fields = collect_missing_required_fields(
+                custom_output.get("inference_result"),
+                segment_class_schema,
+                explainability_data[0]
+                if explainability_data and isinstance(explainability_data[0], dict)
+                else None,
+            )
+
+            # A MATCH segment whose custom output carries no usable
+            # ``matched_blueprint`` (absent, null, not an object, or missing
+            # its name or confidence) is processed rather than raising:
+            # subscripting it raised KeyError/TypeError, which escaped this
+            # loop into the handler's catch-all and abandoned every later
+            # segment. A missing name reads as "None", the value the
+            # standard-output branch below records for an unclassified
+            # segment. A missing or otherwise unscored confidence leaves the
+            # section unscored and marked ``blueprint_unscored``, so both review
+            # modes hold it: legacy HITL marks the segment, and queue mode adds
+            # a ``blueprint_confidence`` reason (GitHub #1581). Both read the
+            # value through ``parse_blueprint_confidence``.
+            matched_blueprint = custom_output.get("matched_blueprint")
+            if not isinstance(matched_blueprint, dict):
+                matched_blueprint = {}
+            blueprint_name = matched_blueprint.get("name") or "None"
+            bp_confidence = matched_blueprint.get("confidence")
+            if not matched_blueprint.get("name"):
+                logger.warning(
+                    f"Segment {record_number} is a MATCH but its custom output "
+                    "names no blueprint "
+                    f"({custom_output.get('matched_blueprint')!r}); recording None"
+                )
+            if bp_confidence is None:
+                logger.warning(
+                    f"Segment {record_number} is a MATCH but its custom output "
+                    "has no blueprint confidence; leaving it unscored"
+                )
 
             # Update the corresponding document section with confidence alerts
             # Find the section that contains these page indices (now 1-based)
@@ -990,27 +1435,40 @@ def process_segments(
                 # Check if this section's pages match the current segment's pages
                 if set(section.page_ids) == set(page_ids_str):
                     section.confidence_threshold_alerts = confidence_threshold_alerts
+                    section.missing_required_fields = missing_required_fields
+                    # BDA's matched-blueprint confidence IS the classification
+                    # confidence in this mode: the matched blueprint is what
+                    # determines the section's class. It was already read below
+                    # for the HITL decision but never stored, so the section
+                    # carried a hardcoded 1.0 (GitHub #673). Note this makes BDA
+                    # mode scored by default, with no extra inference and no
+                    # prompt change — unlike the pipeline mode, where the model
+                    # has to be asked.
+                    section.confidence = parse_blueprint_confidence(
+                        bp_confidence, context=f"BDA blueprint {blueprint_name}"
+                    )
+                    section.blueprint_unscored = section.confidence is None
                     logger.info(
-                        f"Updated section {section.section_id} with {len(confidence_threshold_alerts)} confidence alerts"
+                        f"Updated section {section.section_id} with {len(confidence_threshold_alerts)} confidence alerts, "
+                        f"class confidence {section.confidence}"
                     )
                     break
-            blueprint_name = custom_output["matched_blueprint"]["name"]
-            bp_confidence = custom_output["matched_blueprint"]["confidence"]
 
             # Check if any key-value or blueprint confidence is below threshold
             # Use confidence_threshold_alerts to determine if HITL should be triggered
-            if is_hitl_enabled(config_version):
-                low_confidence = (
-                    len(confidence_threshold_alerts) > 0
-                    or float(bp_confidence) < confidence_threshold
-                )
+            low_confidence = bda_segment_triggers(
+                confidence_threshold_alerts,
+                bp_confidence,
+                confidence_threshold,
+                hitl_enabled=hitl_enabled,
+            )
+            if low_confidence is not None:
                 logger.info(
                     f"HITL enabled - confidence_threshold_alerts: {len(confidence_threshold_alerts)}, "
                     f"bp_confidence: {bp_confidence}, threshold: {confidence_threshold}, "
                     f"low_confidence: {low_confidence}"
                 )
             else:
-                low_confidence = None
                 logger.info("HITL disabled in configuration")
 
             logger.info(f"low_confidence: {low_confidence}")
@@ -1040,7 +1498,7 @@ def process_segments(
                 # HITL review will be handled via portal, not A2I
                 item.update({"hitl_corrected_result": custom_decimal_output})
         else:
-            if is_hitl_enabled(config_version):
+            if hitl_enabled:
                 std_hitl = "true"
                 # std_hitl = None # HITL for standard output blueprint match is disabled until we have option to choose Blueprint in A2I
             else:
@@ -1097,7 +1555,9 @@ def process_segments(
         document.hitl_metadata.append(hitl_metadata)
 
         if table_name:
-            logger.info(f"Saving to DynamoDB: {json.dumps(item, default=str)}")
+            # The item carries BDA's extracted values: DEBUG only.
+            logger.info(f"Saving the HITL item to DynamoDB ({len(item)} attributes)")
+            logger.debug(f"HITL item: {json.dumps(item, default=str)}")
             try:
                 table.put_item(Item=item)
             except Exception as e:
@@ -1126,7 +1586,8 @@ def handle_skip_bda(event):
     
     # Load configuration - use document's version if specified, otherwise use active version
     config_version = getattr(document, 'config_version', None)
-    config = get_config(as_model=True, version=config_version)
+    config_revision = getattr(document, 'config_revision', None)
+    config = get_config(as_model=True, version=config_version, revision=config_revision)
     
     # Update document status to POSTPROCESSING
     document.status = Status.POSTPROCESSING
@@ -1145,12 +1606,12 @@ def handle_skip_bda(event):
     document_service.update_document(document)
     
     # Get confidence threshold from configuration for potential HITL checks
-    confidence_threshold = config.assessment.default_confidence_threshold
+    confidence_threshold = config.hitl.confidence_threshold
     logger.info(f"Using confidence threshold: {confidence_threshold}")
     
     # Check if HITL should be triggered based on existing confidence alerts
     hitl_triggered = False
-    if is_hitl_enabled(config_version):
+    if legacy_hitl_enabled(config, document):
         # Check each section for confidence alerts below threshold
         for section in document.sections:
             alerts = section.confidence_threshold_alerts or []
@@ -1172,7 +1633,7 @@ def handle_skip_bda(event):
         working_bucket = output_bucket
     
     # Check if rule validation is enabled for this config version
-    rule_validation_enabled = is_rule_validation_enabled(config_version)
+    rule_validation_enabled = is_rule_validation_enabled(config_version, config_revision)
 
     response = {
         "document": document.serialize_document(working_bucket, "processresults_skip", logger),
@@ -1182,6 +1643,14 @@ def handle_skip_bda(event):
         "skip_bda": True
     }
     
+    response = _apply_review(
+        response,
+        document,
+        config,
+        event.get("execution_arn"),
+        document_service,
+        routing_step=bool(event.get("routing_step")),
+    )
     logger.info(f"Skip BDA response: {json.dumps(response, default=str)}")
     return response
 
@@ -1220,24 +1689,6 @@ def handler(event, context):
     # Extract required information from the first response
     first_response = bda_responses[0]
     
-    # Handle skipped BDA case (HITL reprocessing)
-    if first_response.get("metadata", {}).get("skipped"):
-        logger.info("BDA was skipped - document already has extraction data (HITL reprocessing)")
-        working_bucket = first_response["metadata"]["working_bucket"]
-        document = Document.load_document(first_response.get("document", {}), working_bucket, logger)
-        
-        # Check if HITL review is needed
-        config_version = getattr(document, 'config_version', None)
-        hitl_triggered = is_hitl_enabled(config_version) and any(
-            section.confidence_threshold_alerts for section in document.sections
-        )
-        
-        return {
-            "document": document.serialize_document(working_bucket, "processresults_skip", logger),
-            "hitl_triggered": hitl_triggered,
-            "rule_validation_enabled": is_rule_validation_enabled(config_version),
-        }
-    
     output_bucket = first_response.get("output_bucket")
 
     # Handle different response formats
@@ -1275,16 +1726,41 @@ def handler(event, context):
     document_service = create_document_service()
     existing_document = document_service.get_document(object_key)
     input_config_version = getattr(existing_document, 'config_version', None) if existing_document else None
+    # Reprocessing keeps the revision the document was originally pinned to, so a
+    # re-run reproduces the original output rather than silently adopting whatever
+    # the profile looks like now.
+    input_config_revision = getattr(existing_document, 'config_revision', None) if existing_document else None
 
     # Set config version on the new document object
     document.config_version = input_config_version
+    document.config_revision = input_config_revision
+    # Carry the test-run markers from the row as well: submission_source and
+    # test_set_id must survive this rebuild, as Pipeline mode's document keeps
+    # them from intake. Review routing never places a Test Studio document in a
+    # queue and recognises one from them first
+    # (idp_common.review_queues.routing_step.decide); without them it depends
+    # on its run-folder check alone, which knows only documents under a run's
+    # folder (#3029).
+    if existing_document:
+        document.submission_source = existing_document.submission_source
+        document.test_set_id = existing_document.test_set_id
+    # Carry the document-level processing issues the row already holds (ingest
+    # records one when the prefix mappings could not be read). This document is
+    # built fresh rather than from the workflow's state, and the whole-document
+    # write that follows recomputes ProcessingIssueCount from it, so without this
+    # the list badge would drop the ingest issue while its text stayed on the row.
+    document.processing_issues = list(
+        getattr(existing_document, "processing_issues", None) or []
+    ) if existing_document else []
 
     # Load configuration using the input document's version
-    config = get_config(as_model=True, version=input_config_version)
+    config = get_config(
+        as_model=True, version=input_config_version, revision=input_config_revision
+    )
 
     # Get confidence threshold from configuration
     # Used for both creating confidence alerts and triggering HITL
-    confidence_threshold = config.assessment.default_confidence_threshold
+    confidence_threshold = config.hitl.confidence_threshold
     logger.info(f"Using confidence threshold: {confidence_threshold}")
 
     # Update document status
@@ -1310,6 +1786,8 @@ def handler(event, context):
         logger.warning(f"Error creating page images (non-critical): {str(e)}")
 
     # Process each BDA response
+    layout = BDA_LAYOUT
+    layouts_seen = set()
 
     for response_idx, bda_response in enumerate(bda_responses):
         logger.info(
@@ -1358,6 +1836,12 @@ def handler(event, context):
             f"BDA Result bucket: {bda_result_bucket}, prefix: {bda_result_prefix}"
         )
 
+        # Which service wrote the results: Textract Insights names its folders
+        # and segment keys differently from BDA (see ResultLayout).
+        layout = result_layout(bda_result_bucket, bda_result_prefix)
+        layouts_seen.add(layout.backend)
+        logger.info(f"Result layout: {layout.backend}")
+
         # Process sections and pages from BDA output
         document = process_bda_sections(
             bda_result_bucket,
@@ -1366,6 +1850,8 @@ def handler(event, context):
             object_key,
             document,
             confidence_threshold,
+            config,
+            layout=layout,
         )
         document = process_bda_pages(
             bda_result_bucket,
@@ -1374,6 +1860,16 @@ def handler(event, context):
             object_key,
             document,
             confidence_threshold,
+            layout=layout,
+        )
+
+    if len(layouts_seen) > 1:
+        # Page counts are per document, so a document whose responses came from
+        # both services is metered under the last one. One profile selects one
+        # service, so this is not expected; say so rather than meter silently.
+        logger.warning(
+            f"Responses came from more than one blueprint service "
+            f"({sorted(layouts_seen)}); metering under {layout.backend}"
         )
 
     # Calculate metrics
@@ -1414,11 +1910,16 @@ def handler(event, context):
                             input_bucket,
                             output_bucket,
                             object_key,
-                            asset.get("segment_metadata", []),
+                            [
+                                layout_for_job_metadata(job_metadata).normalize_segment(seg)
+                                for seg in asset.get("segment_metadata", [])
+                            ],
                             confidence_threshold,
                             execution_id,
                             document,
                             input_config_version,
+                            config,
+                            input_config_revision,
                         )
                         logger.info(f"process_segments returned hitl_result: {hitl_result}")
                         if hitl_result or hitl_triggered:
@@ -1429,11 +1930,16 @@ def handler(event, context):
                             input_bucket,
                             output_bucket,
                             object_key,
-                            asset.get("segment_metadata", []),
+                            [
+                                layout_for_job_metadata(job_metadata).normalize_segment(seg)
+                                for seg in asset.get("segment_metadata", [])
+                            ],
                             confidence_threshold,
                             execution_id,
                             document,
                             input_config_version,
+                            config,
+                            input_config_revision,
                         )
                         logger.info(f"process_segments returned hitl_result: {hitl_result}")
                         if hitl_result or hitl_triggered:
@@ -1457,19 +1963,32 @@ def handler(event, context):
     metrics.put_metric("ProcessedCustomPages", custom_pages_count)
     metrics.put_metric("ProcessedStandardPages", standard_pages_count)
 
-    # Add metering information
-    document.metering = {
-        "BDAProject/bda/documents-custom": {"pages": custom_pages_count},
-        "BDAProject/bda/documents-standard": {"pages": standard_pages_count},
-    }
+    # Add metering information. Textract Insights prices its pages under its own
+    # keys (config_library/pricing.yaml): a page that matched a blueprint is
+    # Custom output and one that did not is Extraction output.
+    if layout is TEXTRACT_INSIGHTS_LAYOUT:
+        document.metering = {
+            "TextractInsights/textract-insights/documents-custom": {
+                "pages": custom_pages_count
+            },
+            "TextractInsights/textract-insights/documents-extraction": {
+                "pages": standard_pages_count
+            },
+        }
+    else:
+        document.metering = {
+            "BDAProject/bda/documents-custom": {"pages": custom_pages_count},
+            "BDAProject/bda/documents-standard": {"pages": standard_pages_count},
+        }
 
     # Set Review Status on document model if HITL review is needed
     # Only set to PendingReview if not already reviewed (preserve completed/skipped status on reprocess)
-    if hitl_triggered and document.sections:
+    if hitl_triggered and document.sections and legacy_hitl_enabled(config, document):
         existing_status = document.hitl_status
-        if existing_status not in ("Review Completed", "Review Skipped", "Completed", "Skipped"):
+        if not legacy_review_finished(existing_status):
             hitl_sections_pending = [section.section_id for section in document.sections]
-            document.hitl_status = "PendingReview"
+            document.hitl_status = LegacyHitlStatus.PENDING_REVIEW.value
+            document.hitl_triggered = True
             document.hitl_sections_pending = hitl_sections_pending
             document.hitl_sections_completed = []
             logger.info(f"Document requires human review. Sections pending: {hitl_sections_pending}")
@@ -1482,6 +2001,9 @@ def handler(event, context):
         for section in document.sections
     )
     logger.info(f"Total confidence alert count: {document.confidence_alert_count}")
+    document.missing_required_field_count = sum(
+        len(section.missing_required_fields or []) for section in document.sections
+    )
 
     # Update document (includes Review Status)
     document_service.update_document(document)
@@ -1496,7 +2018,9 @@ def handler(event, context):
         working_bucket = output_bucket
 
     # Check if rule validation is enabled for this config version
-    rule_validation_enabled = is_rule_validation_enabled(input_config_version)
+    rule_validation_enabled = is_rule_validation_enabled(
+        input_config_version, input_config_revision
+    )
 
     response = {
         "document": document.serialize_document(
@@ -1507,5 +2031,14 @@ def handler(event, context):
         "bda_response_count": len(bda_responses),
     }
 
+    response = _apply_review(
+        response,
+        document,
+        config,
+        first_response.get("execution_arn") or document.workflow_execution_arn,
+        document_service,
+        # An array of BDA responses comes from no state of this definition.
+        routing_step=bool(isinstance(event, dict) and event.get("routing_step")),
+    )
     logger.info(f"Response: {json.dumps(response, default=str)}")
     return response

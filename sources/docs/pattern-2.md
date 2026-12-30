@@ -1,56 +1,67 @@
 ---
-title: "Pattern 2: Bedrock Classification and Extraction"
+title: "Pipeline Mode: Bedrock Classification and Extraction"
+description: "Textract + Bedrock classification and extraction"
 ---
 
 Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 SPDX-License-Identifier: MIT-0
 
-# Pattern 2: Bedrock Classification and Extraction
+# Pipeline Mode: Bedrock Classification and Extraction
 
-> **⚠️ DEPRECATED**: Pattern 2 has been superseded by the **Unified Pattern**, which combines both BDA and pipeline processing modes into a single deployment. The `use_bda` configuration flag (set via the UI) controls whether documents are processed via BDA or the step-by-step pipeline. See [architecture.md](./architecture.md) for details on the unified architecture.
->
-> This document is retained as a reference for pipeline-specific concepts (OCR, classification, extraction, assessment, rule validation) that still apply when `use_bda: false` is set in the unified pattern (the default mode).
+Pipeline mode is the processing mode of the unified pattern selected by
+`use_aws_blueprints: false`, which is the default. It processes a document as a sequence
+of steps you configure: OCR, then classification and extraction with Amazon Bedrock
+(Nova or Claude models), with per-field confidence as an output of extraction, followed
+by the shared tail that both modes run (see
+[State Machine Workflow](#state-machine-workflow)). Before the unified pattern it was
+deployed as its own pattern stack, Pattern 2. The other processing mode is
+[Blueprint mode](./pattern-1.md).
 
-This pattern implements an intelligent document processing workflow that uses Amazon Bedrock with Nova or Claude models for both page classification/grouping and information extraction.
+For the current architecture diagram, see the unified architecture in [architecture.md](./architecture.md).
 
-<img src="../images/IDP-Pattern2-Bedrock.drawio.png" alt="Architecture" width="800">
+## Choosing settings in pipeline mode
 
-## Table of Contents
+Each step is configured in the configuration profile, not with stack parameters, and
+each has one page that documents it in full:
 
-- [Architecture Overview](#architecture-overview)
-  - [State Machine Workflow](#state-machine-workflow)
-  - [Lambda Functions](#lambda-functions)
-    - [OCR Function](#ocr-function)
-    - [Classification Function](#classification-function)
-    - [Extraction Function](#extraction-function)
-    - [ProcessResults Function](#processresults-function)
-  - [Human-in-the-Loop (HITL)](#human-in-the-loop-hitl)
-  - [Monitoring and Metrics](#monitoring-and-metrics)
-    - [Performance Metrics](#performance-metrics)
-    - [Error Tracking](#error-tracking)
-    - [Lambda Function Metrics](#lambda-function-metrics)
-  - [Template Outputs](#template-outputs)
-  - [Configuration](#configuration)
-- [Bedrock OCR Feature](#bedrock-ocr-feature)
-  - [Overview](#overview)
-  - [Configuration](#configuration-1)
-  - [Enabling Bedrock OCR](#enabling-bedrock-ocr)
-  - [Benefits](#benefits)
-  - [Cost Considerations](#cost-considerations)
-- [Customizing Classification](#customizing-classification)
-- [Few Shot Example Feature](#few-shot-example-feature)
-- [Customizing Extraction](#customizing-extraction)
-- [Assessment Feature](#assessment-feature)
-- [Testing](#testing)
-- [Best Practices](#best-practices)
+| Step | What you choose | Where it is documented |
+|---|---|---|
+| OCR | The OCR backend, the DPI, image resizing and preprocessing | [Bedrock OCR Feature](#bedrock-ocr-feature) and [OCR Configuration](#ocr-configuration) on this page |
+| Classification | The strategy (`combined` or `split_then_classify`) and the granularity (`page` or `packet`) | [Classification: choosing granularity, modality and strategy](./classification.md#choosing-granularity-modality-and-strategy) |
+| Few-shot examples | Whether classes carry example documents (`x-aws-idp-examples`) | [Few-Shot Examples](./few-shot-examples.md) |
+| Extraction | Simple or Advanced (agentic) extraction, and the class attributes and prompts | [Extraction & Confidence: choosing a configuration](./extraction-and-confidence.md#0-choosing-a-configuration-start-here) |
+| Confidence | The confidence mode (`off`, `separate` or `integrated`) | [The three confidence modes](./extraction-and-confidence.md#the-three-confidence-modes) |
+| Human review | Whether the Review Routing switch holds documents for review | [Human-in-the-Loop (HITL)](#human-in-the-loop-hitl) below, and the [Human-in-the-Loop Review Guide](./human-review.md) |
+
+### For large documents, prefer Advanced (agentic) extraction
+
+For sections that can hold more than about 400 list rows, and for very large
+documents, prefer **Advanced (agentic) extraction** — it shards both extraction and
+confidence assessment. On the v0.6.16 benchmark, at the study's control extraction
+model, it returned every row with every row confidence-scored at every size from 25
+to 3,200 rows, where Simple mode left 8–77% of rows unscored at 1,200–1,600 rows
+across three runs per size; at the shipped default model, Simple mode returned part of
+an 800-row list on 7 of 13 runs and Advanced mode all of it on 6 of 6. With Textract
+`TABLES` OCR Advanced mode was also the cheaper mode from 100 rows upward
+([config-guidance §3](./benchmarking/config-guidance.md#3-scaling-limits-by-document-size),
+[§5.5](./benchmarking/config-guidance.md#55-recommendations-by-document-profile)).
+On real-world forms Simple mode was as accurate at less than half the cost
+([§2c](./benchmarking/config-guidance.md#2c-real-corpus-accuracy-realkie-fcc-verified-omniai-ocr-benchmark)).
 
 ## Architecture Overview
 
 The workflow consists of three main processing steps with an optional assessment step:
 1. OCR processing using Amazon Textract
-2. Document classification using Claude via Amazon Bedrock (with two available methods):
-   - Page-level classification: Classifies individual pages and groups them
-   - Holistic packet classification: Analyzes multi-document packets to identify document boundaries
+2. Document classification using Amazon Bedrock. `classification.strategy`
+   chooses between two strategies, and the page-reading call then works at one of
+   two granularities:
+   - `combined` (*Split and classify together (one call)* in the configuration
+     editor): one call returns a
+     page's or packet's section boundaries and classes together
+   - `split_then_classify`: boundaries first, with no class vocabulary in the prompt, then
+     one call per detected section to classify it
+   - Within either, `granularity: page` makes one call per page and
+     `granularity: packet` one call per packet or window of `window_pages` pages
 3. Field extraction using Claude via Amazon Bedrock
 4. **Assessment** (optional): Confidence evaluation of extraction results using LLMs
 
@@ -59,8 +70,14 @@ The workflow consists of three main processing steps with an optional assessment
 The Step Functions state machine (`workflow.asl.json`) orchestrates the following flow:
 
 ```
-OCRStep → ClassificationStep → ProcessPageGroups (Map State for Extraction) → ProcessResultsStep
+OCRStep → ClassificationStep → ProcessSections (Map: extraction and assessment per section) → Pipeline_AssembleDocumentStep → shared tail
 ```
+
+The shared tail is the same in both modes: policy rule validation, `RoutingStep`
+(Review Routing), summarization and evaluation. A run does not have to start at
+`OCRStep`: a reprocess can start at classification, extraction, assessment or a step of
+the shared tail, and the workflow's first state, `CheckRunPlan`, sends the run there
+(see [Reprocessing](./document-versions.md#reprocessing)).
 
 Each step includes comprehensive retry logic for handling transient errors:
 - Initial retry after 2 seconds
@@ -70,11 +87,13 @@ Each step includes comprehensive retry logic for handling transient errors:
 ### Lambda Functions
 
 #### OCR Function
-- **Purpose**: Processes input PDFs using Amazon Textract or Amazon Bedrock
+- **Purpose**: Converts input documents to page images and text with the OCR backend the configuration selects
 - **Key Features**:
-  - Supports two OCR backends:
-    - Amazon Textract (default)
-    - Amazon Bedrock LLMs (Claude, Nova)
+  - Supports five `ocr.backend` values: Amazon Textract (`textract`, the default),
+    Amazon Bedrock LLMs (`bedrock`), Amazon Bedrock Data Automation (`bda`),
+    [Amazon Textract Insights](./textract-insights.md#as-an-ocr-backend-in-pipeline-mode)
+    (`textract-insights`), and image-only (`none`). The values and what each does
+    are listed in [Bedrock OCR Configuration](./idp-configuration-best-practices.md#bedrock-ocr-configuration)
   - Concurrent page processing with ThreadPoolExecutor
   - **Configurable Image Processing**: Enhanced image resizing with aspect-ratio preservation
   - **Configurable DPI**: Adjustable DPI for PDF-to-image conversion
@@ -117,11 +136,11 @@ Each step includes comprehensive retry logic for handling transient errors:
   ```
 
 #### Classification Function
-- **Purpose**: Classifies pages or document packets using Claude via Bedrock and segments into sections
+- **Purpose**: Classifies pages or packets using Claude via Bedrock and splits the document into sections
 - **Key Features**:
-  - Two classification methods:
-    - Page-level classification (multimodalPageLevelClassification)
-    - Holistic packet classification (textbasedHolisticClassification)
+  - Two classification granularities, set by `classification.combined.granularity` under the default `combined` strategy and by `classification.split_then_classify.splitting.llm.granularity` under `split_then_classify` (see [Classification](./classification.md)):
+    - Page granularity (the default): one call per page
+    - Packet granularity: one call per packet
   - RVL-CDIP dataset categories for classification
   - Concurrent page processing
   - Automatic image resizing and optimization
@@ -187,12 +206,19 @@ Each step includes comprehensive retry logic for handling transient errors:
 
 ### Human-in-the-Loop (HITL)
 
-Pattern-2 supports Human-in-the-Loop (HITL) review capabilities using Amazon SageMaker Augmented AI (A2I). This feature allows human reviewers to validate and correct extracted information when the system's confidence falls below a specified threshold.
+Human review is built into the solution's Web UI; it does not use Amazon SageMaker
+Augmented AI (A2I). Reviewers validate and correct extracted information when the
+system's confidence falls below a specified threshold, or when a
+[routing rule](./review-routing.md) of the configuration sends the document to a
+review queue.
 
-**Pattern-2 Specific Configuration:**
-- `EnableHITL`: Boolean parameter to enable/disable the HITL feature
-- `IsPattern2HITLEnabled`: Boolean parameter specific to Pattern-2 HITL enablement
-- `Pattern2 - Existing Private Workforce ARN`: Optional parameter to use existing private workforce
+**Configuration:** Whether documents are held for review is the **Review Routing**
+switch of the configuration (Web UI **Configuration → Processing Settings → Review
+Routing (Optional)**, or the `hitl.enabled` key in the config YAML),
+not a CloudFormation parameter — the `EnableHITL` parameter was removed in v0.4.11.
+A newly created stack turns it on; see
+[The Review Routing switch](./review-routing.md#the-review-routing-switch) for how
+to turn it off for unattended processing.
 
 For comprehensive HITL documentation including workflow details, configuration steps, best practices, and troubleshooting, see the [Human-in-the-Loop Review Guide](./human-review.md).
 
@@ -232,16 +258,20 @@ The pattern exports these outputs to the parent stack:
 ### Configuration
 
 **Stack Deployment Parameters:**
-- `ClassificationMethod`: Classification methodology to use (options: 'multimodalPageLevelClassification' or 'textbasedHolisticClassification')
-- **Summarization**: Control summarization via configuration file `summarization.enabled` property (replaces `IsSummarizationEnabled` parameter)
-- `ConfigurationDefaultS3Uri`: Optional S3 URI to custom configuration (uses default configuration if not specified)
+
+Pipeline mode has no deployment parameters of its own. The stack is deployed with the
+main template's parameters, among them:
+- `ConfigurationPreset`: the starting configuration, a directory under `config_library/unified/`
+- `CustomConfigPath`: the S3 URI of your own configuration file, which overrides the preset
 - `MaxConcurrentWorkflows`: Workflow concurrency limit
 - `LogRetentionDays`: CloudWatch log retention period
 - `ExecutionTimeThresholdMs`: Latency threshold for alerts
 
+Summarization is controlled by the configuration's `summarization.enabled` property.
+
 **Configuration Management:**
 - Model selection is now handled through configuration files rather than CloudFormation parameters
-- Configuration supports multiple presets per pattern (e.g., default, checkboxed_attributes_extraction, medical_records_summarization, few_shot_example)
+- The presets are the directories under `config_library/unified/`
 - Configuration can be updated through the Web UI without stack redeployment
 - Model choices are constrained through enum constraints in the configuration schema
 
@@ -249,7 +279,7 @@ The pattern exports these outputs to the parent stack:
 
 ### Overview
 
-Pattern 2 now supports Amazon Bedrock LLMs (Claude, Nova) as an alternative OCR backend alongside the traditional Amazon Textract service. This feature enables multimodal document processing where large language models can extract text from document images using their vision capabilities.
+Pipeline mode supports Amazon Bedrock LLMs (Claude, Nova) as an alternative OCR backend alongside the traditional Amazon Textract service. This feature enables multimodal document processing where large language models can extract text from document images using their vision capabilities.
 
 ### Configuration
 
@@ -257,8 +287,8 @@ Bedrock OCR is configured through the pattern's configuration files. The OCR bac
 
 ```yaml
 ocr:
-  backend: "bedrock"  # Options: "textract", "bedrock", "none"
-  model_id: "us.anthropic.claude-3-7-sonnet-20250219-v1:0"
+  backend: "bedrock"  # Options: "textract", "bedrock", "bda", "textract-insights", "none"
+  model_id: "us.anthropic.claude-sonnet-4-6"
   system_prompt: "You are an expert OCR system. Extract all text from the provided image accurately, preserving layout where possible."
   task_prompt: "Extract all text from this document image. Preserve the layout, including paragraphs, tables, and formatting."
 ```
@@ -268,51 +298,14 @@ ocr:
 To use Bedrock OCR:
 
 1. **Set the backend**: Configure `backend: "bedrock"` in your OCR configuration
-2. **Choose a model**: Select from supported vision-capable models:
-   - `us.amazon.nova-lite-v1:0`
-   - `us.amazon.nova-pro-v1:0` 
-   - `us.amazon.nova-premier-v1:0`
-   - `us.amazon.nova-2-lite-v1:0`
-   - `us.anthropic.claude-3-haiku-20240307-v1:0`
-   - `us.anthropic.claude-haiku-4-5-20251001-v1:0`
-   - `us.anthropic.claude-3-5-sonnet-20241022-v2:0`
-   - `us.anthropic.claude-3-7-sonnet-20250219-v1:0`
-   - `us.anthropic.claude-sonnet-4-20250514-v1:0`
-   - `us.anthropic.claude-sonnet-4-20250514-v1:0:1m`
-   - `us.anthropic.claude-sonnet-4-5-20250929-v1:0`
-   - `us.anthropic.claude-sonnet-4-5-20250929-v1:0:1m`
-   - `us.anthropic.claude-sonnet-4-6`
-   - `us.anthropic.claude-sonnet-4-6:1m`
-   - `us.anthropic.claude-opus-4-20250514-v1:0`
-   - `us.anthropic.claude-opus-4-1-20250805-v1:0`
-   - `us.anthropic.claude-opus-4-5-20251101-v1:0`
-   - `us.anthropic.claude-opus-4-6-v1`
-   - `us.anthropic.claude-opus-4-6-v1:1m`
-   - `eu.amazon.nova-lite-v1:0`
-   - `eu.amazon.nova-pro-v1:0`
-   - `eu.amazon.nova-2-lite-v1:0`
-   - `eu.anthropic.claude-3-haiku-20240307-v1:0`
-   - `eu.anthropic.claude-haiku-4-5-20251001-v1:0`
-   - `eu.anthropic.claude-3-5-sonnet-20241022-v2:0`
-   - `eu.anthropic.claude-3-7-sonnet-20250219-v1:0`
-   - `eu.anthropic.claude-sonnet-4-20250514-v1:0`
-   - `eu.anthropic.claude-sonnet-4-5-20250929-v1:0`
-   - `eu.anthropic.claude-sonnet-4-5-20250929-v1:0:1m`
-   - `eu.anthropic.claude-sonnet-4-6`
-   - `eu.anthropic.claude-sonnet-4-6:1m`
-   - `eu.anthropic.claude-opus-4-5-20251101-v1:0`
-   - `eu.anthropic.claude-opus-4-6-v1`
-   - `eu.anthropic.claude-opus-4-6-v1:1m`
-   - `qwen.qwen3-vl-235b-a22b`
-   - `global.amazon.nova-2-lite-v1:0`
-   - `global.anthropic.claude-haiku-4-5-20251001-v1:0`
-   - `global.anthropic.claude-sonnet-4-5-20250929-v1:0`
-   - `global.anthropic.claude-sonnet-4-5-20250929-v1:0:1m`
-   - `global.anthropic.claude-sonnet-4-6`
-   - `global.anthropic.claude-sonnet-4-6:1m`
-   - `global.anthropic.claude-opus-4-5-20251101-v1:0`
-   - `global.anthropic.claude-opus-4-6-v1`
-   - `global.anthropic.claude-opus-4-6-v1:1m`
+2. **Choose a model**: Pick from the **Model** dropdown under OCR in the
+   configuration editor. It is generated from the `ocr.model_id` enum in
+   `patterns/unified/template.yaml`, and spans the `us.`, `eu.` and `global.`
+   Claude and Nova families, `qwen.qwen3-vl-235b-a22b`, Grok and the OpenAI
+   models. Commonly used: `us.amazon.nova-lite-v1:0` for clean
+   text-heavy scans, `us.amazon.nova-pro-v1:0` for mixed layouts,
+   `us.anthropic.claude-sonnet-4-6` for handwriting and dense tables. Select
+   `LambdaHook` to route OCR to your own Lambda function instead.
 
 3. **Configure prompts**: Customize system and task prompts for your specific use case
 4. **Deploy**: The configuration can be updated through the Web UI without stack redeployment
@@ -326,9 +319,19 @@ To use Bedrock OCR:
 - **Advanced Reasoning**: Can handle challenging cases like handwritten text, poor quality scans, or complex layouts
 - **Unified Processing**: Same models used for OCR, classification, and extraction provide consistency
 
+> ⚠️ **Measured, Bedrock OCR is the one backend that gets values wrong.** On the
+> v0.6.16 benchmark (typed synthetic bank statements, the default OCR model Amazon
+> Nova 2 Lite) it returned every row at cell accuracy **0.9956**, where Textract
+> `TABLES`, Textract `LAYOUT` and BDA were all at 1.000, it got the document's account
+> number and statement period right 10 times in 14 where every other configuration got
+> 13 or 14, and it perturbed fixed-width identifiers such as account numbers. Do not use it where identifiers or amounts
+> matter ([config-guidance §2a, finding 4](./benchmarking/config-guidance.md#2a-ocr-backend-extraction-mode-and-confidence-mode)).
+> Handwritten and low-quality documents were not measured.
+
 **When to Use Bedrock OCR:**
 - Documents with complex layouts or mixed content types
-- Handwritten or low-quality documents where Textract struggles
+- Handwritten or low-quality documents where Textract struggles (not measured; test
+  on your own documents first)
 - Domain-specific documents requiring contextual understanding
 - When you want unified processing across the entire pipeline
 - For experimental or specialized use cases requiring prompt customization
@@ -337,7 +340,14 @@ To use Bedrock OCR:
 
 **Bedrock OCR Pricing:**
 - Charged per input/output token rather than per page
-- Typically higher cost per page than Textract for standard documents
+- Not necessarily dearer than Textract: on the v0.6.14 benchmark statements the
+  default OCR model (Amazon Nova 2 Lite) cost about $0.004 per page for OCR, the same
+  as Textract `LAYOUT` and about a quarter of Textract `TABLES`' $0.015 (the OCR phase
+  of `benchmarks/results/v0.6.14/core/summary.json`). On the v0.6.16 benchmark the
+  Bedrock OCR configuration was the cheapest Simple-mode cell of the grid ($0.3465
+  against $0.5592 for `TABLES`), though Advanced extraction with Textract `TABLES`
+  cost less again ($0.3020)
+  ([config-guidance §2a](./benchmarking/config-guidance.md#2a-ocr-backend-extraction-mode-and-confidence-mode))
 - Cost varies significantly by model (Nova Lite < Nova Pro < Claude models)
 - Image tokens are more expensive than text tokens
 
@@ -350,7 +360,7 @@ To use Bedrock OCR:
 
 ## OCR Configuration
 
-The OCR service in Pattern 2 supports enhanced image processing capabilities for optimal text extraction:
+The OCR service in pipeline mode supports enhanced image processing capabilities for optimal text extraction:
 
 ### DPI Configuration
 
@@ -375,11 +385,19 @@ The OCR service supports optional image resizing for processing optimization:
 # OCR configuration example
 ocr:
   image:
-    resize_config:
-      target_width: 951   # Target width for processing
-      target_height: 1268 # Target height for processing
+    target_width: 951     # Target width for processing
+    target_height: 1268   # Target height for processing
+    dpi: 400              # PDF-to-image rasterization DPI
     preprocessing: true   # Enable adaptive binarization preprocessing
 ```
+
+All four settings sit directly under `ocr.image`, and there is no
+`resize_config` level in the configuration — the service builds that dictionary
+itself from `target_width` and `target_height`. The `resize_config=` and `dpi=`
+constructor keywords in the Python example above are the deprecated
+back-compatibility path; pass the configuration instead and set the values
+there. When neither dimension is set, `OcrService` applies its own 2600×3600
+ceiling.
 
 ### OCR Image Processing Features
 
@@ -444,385 +462,51 @@ ocr:
 
 ## Customizing Classification
 
-The pattern supports two different classification methods:
-
-1. **Page-Level Classification (multimodalPageLevelClassification)**: This is the default method that classifies each page independently based on its visual layout and textual content. It outputs a simple JSON format with a single class label per page.
-
-2. **Holistic Packet Classification (textbasedHolisticClassification)**: This method examines the document as a whole to identify boundaries between different document types within a multi-document packet. It can detect logical document boundaries and identifies document types in the context of the whole document. This is especially useful for packets where individual pages may not be clearly classifiable on their own. It outputs a JSON format that identifies document segments with start and end page numbers.
-
-You can select which method to use by setting the `ClassificationMethod` parameter when deploying the stack.
-
-The classification system uses RVL-CDIP dataset categories and can be customized through the configuration files. Classification models and prompts are now managed through the configuration library rather than CloudFormation parameters.
-
-Available categories:
-- letter
-- form
-- email
-- handwritten
-- advertisement
-- scientific_report
-- scientific_publication
-- specification
-- file_folder
-- news_article
-- budget
-- invoice
-- presentation
-- questionnaire
-- resume
-- memo
+Classification runs at one of two granularities, `page` (the default) or `packet`,
+under one of two strategies, `combined` (the default) or `split_then_classify`. Both are
+configuration settings, not stack parameters: change them in the configuration (for
+example in the web UI's configuration editor). [Classification](./classification.md)
+covers both granularities, the split-then-classify strategy, their prompts, and how to
+choose between them.
 
 ## Few Shot Example Feature
 
-Pattern 2 supports few shot learning through example-based prompting to significantly improve classification and extraction accuracy. This feature allows you to provide concrete examples of documents with their expected classifications and attribute extractions.
-
-### Overview
-
-Few shot examples work by including reference documents with known classifications and expected attribute values in the prompts sent to the AI model. This helps the model understand the expected format and accuracy requirements for your specific use case.
-
-### Configuration
-
-Few shot examples are configured using JSON Schema format in the configuration files in the `config_library/unified/` directory. The `few_shot_example` configuration demonstrates how to set up examples:
-
-```yaml
-classes:
-  - $schema: "https://json-schema.org/draft/2020-12/schema"
-    $id: Letter
-    x-aws-idp-document-type: Letter
-    type: object
-    description: "A formal written correspondence..."
-    properties:
-      SenderName:
-        type: string
-        description: "The name of the person who wrote the letter..."
-    x-aws-idp-examples:
-      - x-aws-idp-class-prompt: "This is an example of the class 'Letter'"
-        name: "Letter1"
-        x-aws-idp-attributes-prompt: |
-          expected attributes are:
-              "SenderName": "Will E. Clark",
-              "SenderAddress": "206 Maple Street P.O. Box 1056 Murray Kentucky 42071-1056",
-              "RecipientName": "The Honorable Wendell H. Ford"
-        x-aws-idp-image-path: "config_library/unified/few_shot_example/example-images/letter1.jpg"
-  - $schema: "https://json-schema.org/draft/2020-12/schema"
-    $id: Email
-    x-aws-idp-document-type: Email
-    type: object
-    description: "A digital message with email headers..."
-    x-aws-idp-examples:
-      - x-aws-idp-class-prompt: "This is an example of the class 'Email'"
-        name: "Email1"
-        x-aws-idp-attributes-prompt: |
-          expected attributes are: 
-             "FromAddress": "Kelahan, Ben",
-             "ToAddress": "TI New York: 'TI Minnesota",
-             "Subject": "FW: Morning Team Notes 4/20"
-        x-aws-idp-image-path: "config_library/unified/few_shot_example/example-images/email1.jpg"
-```
-
-### Benefits
-
-Using few shot examples provides several advantages:
-
-1. **Improved Accuracy**: Models perform better when given concrete examples
-2. **Consistent Formatting**: Examples help ensure consistent output structure  
-3. **Domain Adaptation**: Examples help models understand domain-specific terminology
-4. **Reduced Hallucination**: Examples reduce the likelihood of made-up data
-5. **Better Edge Case Handling**: Examples can demonstrate how to handle unusual cases
-
-### Integration with Template Prompts
-
-The few shot examples are automatically integrated into the classification and extraction prompts using the `{FEW_SHOT_EXAMPLES}` placeholder. You can also use the `{DOCUMENT_IMAGE}` placeholder for precise image positioning:
-
-**Standard Template with Text Only:**
-```python
-# In classification task_prompt
-task_prompt: |
-  Classify this document into exactly one of these categories:
-  {CLASS_NAMES_AND_DESCRIPTIONS}
-  
-  <few_shot_examples>
-  {FEW_SHOT_EXAMPLES}
-  </few_shot_examples>
-  
-  <document_ocr_data>
-  {DOCUMENT_TEXT}
-  </document_ocr_data>
-
-# In extraction task_prompt  
-task_prompt: |
-  Extract attributes from this document.
-  
-  <few_shot_examples>
-  {FEW_SHOT_EXAMPLES}
-  </few_shot_examples>
-  
-  
-  <document_ocr_data>
-  {DOCUMENT_TEXT}
-  </document_ocr_data>
-```
-
-**Enhanced Template with Image Placement:**
-```python
-# In classification task_prompt with image positioning
-task_prompt: |
-  Classify this document into exactly one of these categories:
-  {CLASS_NAMES_AND_DESCRIPTIONS}
-  
-  <few_shot_examples>
-  {FEW_SHOT_EXAMPLES}
-  </few_shot_examples>
-  
-  Now examine this new document:
-  {DOCUMENT_IMAGE}
-  
-  <document_ocr_data>
-  {DOCUMENT_TEXT}
-  </document_ocr_data>
-  
-  Classification:
-
-# In extraction task_prompt with image positioning
-task_prompt: |
-  Extract attributes from this {DOCUMENT_CLASS} document:
-  {ATTRIBUTE_NAMES_AND_DESCRIPTIONS}
-  
-  <few_shot_examples>
-  {FEW_SHOT_EXAMPLES}
-  </few_shot_examples>
-  
-  Analyze this document image:
-  {DOCUMENT_IMAGE}
-  
-  <document_ocr_data>
-  {DOCUMENT_TEXT}
-  </document_ocr_data>
-  
-  Extract as JSON:
-```
-
-### Available Template Placeholders
-
-Pattern 2 supports several placeholders for building dynamic prompts:
-
-- **`{CLASS_NAMES_AND_DESCRIPTIONS}`**: List of document classes and their descriptions
-- **`{FEW_SHOT_EXAMPLES}`**: Examples from the configuration (class-specific for extraction, all classes for classification)
-- **`{DOCUMENT_TEXT}`**: OCR-extracted text content from the document
-- **`{DOCUMENT_IMAGE}`**: Document image(s) positioned at specific locations in the prompt
-- **`{DOCUMENT_CLASS}`**: The classified document type (used in extraction prompts)
-- **`{ATTRIBUTE_NAMES_AND_DESCRIPTIONS}`**: List of attributes to extract with their descriptions
-
-**Image Placement Benefits:**
-- **Visual Context**: Position images where they provide maximum context for the task
-- **Multimodal Understanding**: Help models correlate visual and textual information effectively
-- **Flexible Design**: Create prompts that flow naturally between different content types
-- **Enhanced Accuracy**: Strategic image placement can improve both classification and extraction performance
-
-### Using Few Shot Examples
-
-To use few shot examples in your deployment:
-
-1. **Use the example configuration**: Deploy with `ConfigurationDefaultS3Uri` pointing to `config_library/unified/few_shot_example/config.yaml`
-2. **Create custom examples**: Copy the example configuration and modify it with your own document examples
-3. **Provide example images**: Place example document images in the appropriate directory and reference them in the `imagePath` field
-
-### Best Practices
-
-1. **Quality over Quantity**: Use 1-3 high-quality examples per document class
-2. **Representative Examples**: Choose examples that represent typical documents in your use case
-3. **Clear Attribution**: Ensure examples clearly show expected attribute extractions
-4. **Diverse Coverage**: Include examples that cover different variations and edge cases
+Pipeline mode supports few shot learning through example-based prompting for
+classification and extraction: a class can carry example documents
+(`x-aws-idp-examples`) with their expected classification and attribute values, and the
+`{FEW_SHOT_EXAMPLES}` placeholder places them into the prompts. The
+`rvl-cdip-with-few-shot-examples` preset demonstrates how to set up examples.
+[Few-Shot Examples](./few-shot-examples.md) covers the configuration, example images,
+the prompt placeholders, prompt caching and best practices.
 
 ## Customizing Extraction
 
-The extraction system can be customized through the configuration files rather than CloudFormation parameters:
+The extraction system is customized through the configuration files rather than
+CloudFormation parameters: attributes are defined per document class in the `classes`
+section of the configuration, in JSON Schema format; the `system_prompt` and
+`task_prompt` carry the model's guidance; and the model is chosen from the enum in the
+configuration schema, which can be changed through the Web UI without redeployment.
+[Extraction & Confidence](./extraction-and-confidence.md#2-document-classes-attributes--prompts)
+covers document classes and attributes, per-class model and prompt overrides, and the
+prompt placeholders.
 
-1. **Attribute Definitions**: 
-   - Define attributes per document class in the `classes` section of the configuration
-   - Specify descriptions for each attribute
-   - Configure the format and structure
+## Confidence (Assessment)
 
-2. **Extraction Prompts**:
-   - Customize system behavior through the `system_prompt` in configuration
-   - Add domain expertise and guidance in the `task_prompt`
-   - Modify output formatting requirements
-
-3. **Model Selection**:
-   - Model selection is handled through enum constraints in the configuration
-   - Available models are defined in the configuration schema
-   - Changes can be made through the Web UI without redeployment
-
-Example attribute definition from the configuration using JSON Schema format:
-```yaml
-classes:
-  - $schema: "https://json-schema.org/draft/2020-12/schema"
-    $id: Invoice
-    x-aws-idp-document-type: Invoice
-    type: object
-    description: A commercial document issued by a seller to a buyer relating to a sale
-    properties:
-      InvoiceNumber:
-        type: string
-        description: The unique identifier for the invoice. Look for 'invoice no', 'invoice #', or 'bill number', typically near the top of the document.
-      InvoiceDate:
-        type: string
-        description: The date when the invoice was issued. May be labeled as 'date', 'invoice date', or 'billing date'.
-      TotalAmount:
-        type: string
-        description: The final amount to be paid including all charges. Look for 'total', 'grand total', or 'amount due', typically the last figure on the invoice.
-```
-
-## Assessment Feature
-
-Pattern 2 includes an optional assessment feature that evaluates the confidence of extraction results using LLMs. This feature provides automated quality assurance by analyzing extraction outputs against source documents.
-
-### Overview
-
-The assessment feature runs after successful extraction and provides:
-- **Confidence Scores**: Per-attribute confidence ratings (0.0-1.0)
-- **Explanatory Reasoning**: Human-readable explanations for each confidence score
-- **UI Integration**: Automatic display in the web interface visual editor
-- **Cost Optimization**: Optional deployment and efficient token usage
-- **Granular Assessment**: Advanced scalable approach for complex documents with many attributes
-
-### Enabling Assessment
-
-Assessment can now be controlled via the configuration file rather than CloudFormation stack parameters. This provides more flexibility and eliminates the need for stack redeployment when changing assessment behavior.
-
-**Configuration-based Control (Recommended):**
-```yaml
-assessment:
-  enabled: true  # Set to false to disable assessment
-  model: us.amazon.nova-lite-v1:0
-  temperature: 0.0
-  # ... other assessment settings
-```
-
-**Key Benefits:**
-- **Runtime Control**: Enable/disable without stack redeployment
-- **Cost Optimization**: Zero LLM costs when disabled (`enabled: false`)
-- **Simplified Architecture**: No conditional logic in state machines
-- **Backward Compatible**: Defaults to `enabled: true` when property is missing
-
-**Behavior When Disabled:**
-- Assessment lambda is still called (minimal overhead)
-- Service immediately returns with logging: "Assessment is disabled via configuration"
-- No LLM API calls or S3 operations are performed
-- Document processing continues to completion
-
-**Migration Note**: The previous `IsAssessmentEnabled` CloudFormation parameter has been removed in favor of this configuration-based approach.
-
-The assessment step is always called in the state machine workflow, but the service itself handles the enablement decision:
-
-```
-OCRStep → ClassificationStep → ProcessPageGroups (Map State):
-  ExtractSection → AssessSection (if enabled)
-```
-
-### State Machine Integration
-
-The assessment step integrates seamlessly into Pattern-2's ProcessSections map state:
-
-```json
-{
-  "AssessSection": {
-    "Type": "Task",
-    "Resource": "arn:aws:states:::lambda:invoke",
-    "Parameters": {
-      "FunctionName": "${AssessmentFunction}",
-      "Payload": {
-        "document.$": "$.document",
-        "section_id.$": "$.section_id"
-      }
-    },
-    "End": true
-  }
-}
-```
-
-### Configuration Options
-
-Pattern 2 supports both standard and granular assessment approaches:
-
-#### Standard Assessment
-For documents with moderate complexity:
-```yaml
-assessment:
-  model: "anthropic.claude-3-5-sonnet-20241022-v2:0"
-  temperature: 0
-  system_prompt: "You are an expert document analyst..."
-  task_prompt: |
-    Assess the confidence of extraction results for this {DOCUMENT_CLASS} document.
-    
-    Extraction Results: {EXTRACTION_RESULTS}
-    Attributes: {ATTRIBUTE_NAMES_AND_DESCRIPTIONS}
-    Document Text: {DOCUMENT_TEXT}
-    OCR Confidence: {OCR_TEXT_CONFIDENCE}
-    {DOCUMENT_IMAGE}
-```
-
-#### Granular Assessment
-For complex documents with many attributes or large lists:
-```yaml
-assessment:
-  model: "us.anthropic.claude-3-7-sonnet-20250219-v1:0"
-  temperature: 0
-  system_prompt: "You are an expert document analyst..."
-  task_prompt: |
-    Assess the confidence of extraction results for this {DOCUMENT_CLASS} document.
-    
-    Attributes to assess: {ATTRIBUTE_NAMES_AND_DESCRIPTIONS}
-    Extraction results: {EXTRACTION_RESULTS}
-    Document context: {DOCUMENT_TEXT}
-    {OCR_TEXT_CONFIDENCE}
-    {DOCUMENT_IMAGE}
-  
-  # Granular assessment configuration
-  granular:
-    max_workers: 6              # Parallel processing threads
-    simple_batch_size: 3        # Attributes per batch
-    list_batch_size: 1          # List items per batch
-```
-
-### When to Use Granular Assessment
-
-Consider granular assessment for:
-- **Bank statements** with hundreds of transactions
-- **Documents with 10+ attributes** requiring individual attention
-- **Complex nested structures** (group and list attributes)
-- **Performance-critical scenarios** where parallel processing helps
-- **Cost optimization** when prompt caching is available
-
-### Testing Assessment
-
-Use the provided assessment notebooks:
-
-```bash
-# Standard assessment testing
-jupyter notebook notebooks/e2e-example-with-assessment.ipynb
-
-# Granular assessment testing  
-jupyter notebook notebooks/examples/step4_assessment_granular.ipynb
-```
-
-### Comprehensive Documentation
-
-For detailed information about assessment configuration, output formats, confidence thresholds, UI integration, cost optimization, and troubleshooting, see the [Assessment Documentation](./assessment.md).
-
-The assessment documentation covers:
-- Complete configuration examples and placeholders
-- Attribute types and assessment formats (simple, group, list)
-- Confidence threshold configuration and UI integration
-- Granular assessment architecture and performance tuning
-- Cost optimization strategies and token reduction techniques
-- Multimodal assessment with image processing
-- Testing procedures and best practices
+As of **config format 0.6**, per-field **confidence** and **geometry** are **outputs of
+extraction**, not a separate downstream stage. Their settings live under
+`extraction.confidence.*` and `extraction.geometry.*` (there is no top-level
+`assessment.{model, geometry_mode, ...}` block anymore).
+`extraction.confidence.mode` controls where per-field confidence is produced (`separate`,
+the default, `integrated` or `off`), and long list fields are scored in batches of
+`extraction.confidence.list_batch_size` rows. The full reference is
+[Extraction & Confidence](./extraction-and-confidence.md), in particular
+[The three confidence modes](./extraction-and-confidence.md#the-three-confidence-modes)
+and [Large-list batching](./extraction-and-confidence.md#large-list-batching-list_batch_size).
 
 ## Best Practices
 
 1. **Configuration Management**:
-   - Use the configuration library for different use cases (default, medical_records, few_shot_example)
+   - Start from the configuration library preset closest to your use case (the directories under `config_library/unified/`)
    - Test configuration changes thoroughly before production deployment
    - Leverage the Web UI for configuration updates without redeployment
 
@@ -851,13 +535,7 @@ The assessment documentation covers:
    - Least privilege IAM roles
    - Secure configuration management
 
-7. **Few Shot Examples**:
-   - Use high-quality, representative examples
-   - Include examples for all document classes you expect to process
-   - Regularly review and update examples based on real-world performance
-   - Test configurations with examples before production deployment
-
-8. **Image Processing Optimization**:
+7. **Image Processing Optimization**:
    - Configure appropriate image dimensions for each service based on document complexity
    - Use higher DPI (400+) for OCR when processing documents with small text or complex layouts
    - Balance image quality with processing performance and costs

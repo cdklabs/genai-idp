@@ -8,105 +8,1079 @@ import {
   SpaceBetween,
   Box,
   Button,
+  ButtonDropdown,
   Alert,
   Spinner,
   Form,
-  SegmentedControl,
   Modal,
   FormField,
   Input,
   RadioGroup,
-  ExpandableSection,
-  Icon,
+  Badge,
 } from '@cloudscape-design/components';
 import Editor, { type OnMount } from '@monaco-editor/react';
-// eslint-disable-next-line import/no-extraneous-dependencies
+
 import yaml from 'js-yaml';
-import ReactMarkdown from 'react-markdown';
-import { generateClient } from 'aws-amplify/api';
+import { useLocation, useNavigate, useParams } from 'react-router';
+import { defineMessages, FormattedMessage, useIntl, type MessageDescriptor, type MessageTag, type NoMessageValues } from 'react-intl';
 import { ConsoleLogger } from 'aws-amplify/utils';
 import useConfiguration from '../../hooks/use-configuration';
 import useConfigurationVersions from '../../hooks/use-configuration-versions';
-import useConfigurationLibrary from '../../hooks/use-configuration-library';
 import useUserRole from '../../hooks/use-user-role';
-import useSettingsContext from '../../contexts/settings';
+import { useProfileCreateAbility } from '../common/profileCreateScope';
+import useUnsavedChangesGuard from '../../hooks/use-unsaved-changes-guard';
+import useAppContext from '../../contexts/app';
 import ConfigBuilder from './ConfigBuilder';
-import ConfigurationVersionsTable from './ConfigurationVersionsTable';
-import ConfigurationComparison from './ConfigurationComparison';
+import { EDITOR_OMITTED_KEYS } from './config-schema-text';
+import { routingRefusal } from '../config-routing/routing-types';
+import PromptPreview from './PromptPreview';
+import ConfigRevisionHistoryPanel from './ConfigRevisionHistoryPanel';
+import BdaSyncConfirmModal, {
+  projectArnInvalid,
+  projectArnPlaceholder,
+  requestBdaSync,
+  type BdaSyncDirection,
+} from './BdaSyncConfirmModal';
+import { blueprintService, blueprintServiceName, usesAwsBlueprints } from '../../utils/blueprint-mode';
+import UnrecordedChangesAlert from '../common/UnrecordedChangesAlert';
+import ViewModeDropdown, { type ViewMode } from '../common/ViewModeDropdown';
+import useConfigProfileRevisions from '../../hooks/use-config-profile-revisions';
 import { deepMerge } from '../../utils/configUtils';
-import { syncBdaIdp } from '../../graphql/generated';
-import { parseConfigurationData } from '../../graphql/awsjson-parsers';
+import { useFormatters } from '../../i18n/format';
+import { CONFIGURATION_PATH, configurationProfilePath } from '../../routes/constants';
+import { describeApiError, describeServerText } from '../../hooks/utils/graphql-error';
+import { getErrorMessage } from '../../utils/errorUtils';
 
-const client = generateClient();
+/** The `?tab=` value of the former Prompt Preview tab, kept so old links open the dialog. */
+const PROMPT_PREVIEW_TAB_PARAM = 'prompt-preview';
+
+/**
+ * What a blueprint sync reported: the server's text, one of the page's messages, or the call's own
+ * failure. Worded where it is shown.
+ */
+type SyncNote = { readonly text: string } | { readonly said: MessageDescriptor } | { readonly cause: unknown };
+
+// The start of the server's text when a class sync fails, matched and stripped to list the class errors.
+const SYNC_CLASSES_ERROR_PREFIX = 'Failed to sync classes: ';
+// The file name the export starts from when no profile is open: a file name, kept as it is in every language
+// (docs/web-ui.md, "What stays English"). The dialog shows it, so its name is not ALL-CAPS.
+const defaultExportFileName = 'configuration';
+/** The views of the profile's view switch; the first is the default. */
+const VIEW_MODES: readonly ViewMode[] = ['form', 'json', 'yaml'];
+
 const logger = new ConsoleLogger('ConfigurationLayout');
 
-// Utility function to normalize boolean values from strings (same as use-configuration.js)
-interface SchemaProperty {
-  type?: string;
-  properties?: Record<string, SchemaProperty>;
-  items?: SchemaProperty;
-}
+const messages = defineMessages<{
+  previewPrompts: NoMessageValues;
+  previewPromptsDisabledReason: NoMessageValues;
+  previewPromptsClose: NoMessageValues;
+  policySchemaError: { readonly path: string; readonly message: string };
+  unsavedChanges: NoMessageValues;
+  profileHeader: { readonly profile: string };
+  notFoundHeader: NoMessageValues;
+  notFoundBody: { readonly profile: string };
+  backToProfiles: NoMessageValues;
+  syncAction: NoMessageValues;
+}>({
+  syncAction: {
+    id: 'configuration.layout.syncAction',
+    defaultMessage: "sync this profile's blueprints",
+    description:
+      'Infinitive verb phrase completing "Failed to …" or "You do not have permission to …", when Sync blueprints from project or Sync blueprints to project on a configuration profile failed.',
+  },
+  unsavedChanges: {
+    id: 'configuration.layout.unsavedChanges',
+    defaultMessage: 'You have unsaved configuration changes. Are you sure you want to leave?',
+    description:
+      'Configuration page: text of the browser confirmation shown when a link, or the browser Back or Forward button, would leave the page with unsaved configuration changes.',
+  },
+  previewPrompts: {
+    id: 'configuration.layout.previewPrompts',
+    defaultMessage: 'Preview prompts',
+    description:
+      "Configuration page: label of the button that opens a dialog showing what each processing step's prompt includes, and the header of that dialog.",
+  },
+  previewPromptsDisabledReason: {
+    id: 'configuration.layout.previewPromptsDisabledReason',
+    defaultMessage: 'Open a configuration profile first',
+    description:
+      'Tooltip on the disabled "Preview prompts" button of the Configuration page, shown while no configuration profile is open.',
+  },
+  previewPromptsClose: {
+    id: 'configuration.layout.previewPromptsClose',
+    defaultMessage: 'Close',
+    description: 'Button that closes the "Preview prompts" dialog of the Configuration page.',
+  },
+  policySchemaError: {
+    id: 'configuration.layout.policySchemaError',
+    defaultMessage: 'Policy Schema: {path} - {message}',
+    description:
+      'Configuration page: one validation error of the Policy Schema tab. {path} is where in the schema the error is and {message} what is wrong there.',
+  },
+  profileHeader: {
+    id: 'configuration.layout.profileHeader',
+    defaultMessage: 'Configuration: {profile}',
+    description: "Header of a configuration profile's page when the profile cannot be shown. {profile} is the profile name.",
+  },
+  notFoundHeader: {
+    id: 'configuration.layout.notFoundHeader',
+    defaultMessage: 'Configuration profile not found',
+    description: "Header of the error on a configuration profile's page when no profile of that name is in the user's scope.",
+  },
+  notFoundBody: {
+    id: 'configuration.layout.notFoundBody',
+    defaultMessage: 'There is no configuration profile named "{profile}" that you can open. It may have been deleted or renamed.',
+    description:
+      "Error on a configuration profile's page when the profile is missing or outside the user's scope. {profile} is the name in the link.",
+  },
+  backToProfiles: {
+    id: 'configuration.layout.backToProfiles',
+    defaultMessage: 'Go to Configuration Profiles',
+    description: 'Button, on the error of a missing configuration profile, that opens the list of configuration profiles.',
+  },
+});
 
-interface ConfigSchema {
-  properties?: Record<string, SchemaProperty>;
-  [key: string]: unknown;
-}
+type Strong = { readonly strong: MessageTag };
 
-interface LibraryConfigItem {
-  name: string;
-  description?: string;
-  readme?: string;
-  config?: Record<string, unknown>;
-  hasReadme?: boolean;
-  path?: string;
-  configFileType?: string;
-  [key: string]: unknown;
-}
+/** The Blueprint-mode actions, banners and the Sync blueprints from project dialog. */
+const blueprintMessages = defineMessages<{
+  menuSyncFrom: NoMessageValues;
+  menuSyncTo: NoMessageValues;
+  syncedFrom: NoMessageValues;
+  syncedTo: NoMessageValues;
+  syncedBoth: NoMessageValues;
+  syncSucceededHeader: NoMessageValues;
+  syncErrorHeader: NoMessageValues;
+  creatingHeader: NoMessageValues;
+  creatingBody: { readonly service: string };
+  linkedHeader: NoMessageValues;
+  linkedNeedsSyncHeader: NoMessageValues;
+  linkedProject: { readonly service: string };
+  syncStatus: Strong & { readonly status: string };
+  lastSynced: { readonly time: string };
+  needsSyncBody: Strong;
+  noProjectHeader: NoMessageValues;
+  noProjectBody: Strong & { readonly service: string };
+  fromHeader: NoMessageValues;
+  fromCancel: NoMessageValues;
+  fromConfirm: NoMessageValues;
+  fromReplaceWarning: Strong;
+  fromModeLabel: NoMessageValues;
+  fromModeDescription: NoMessageValues;
+  fromReplaceLabel: NoMessageValues;
+  fromReplaceDescription: NoMessageValues;
+  fromMergeLabel: NoMessageValues;
+  fromMergeDescription: NoMessageValues;
+  fromNoLinkedProject: { readonly service: string };
+  fromLinkedProject: { readonly code: MessageTag; readonly arn: string };
+  fromArnLabel: NoMessageValues;
+  fromArnOptional: NoMessageValues;
+  fromArnRequired: { readonly service: string };
+}>({
+  menuSyncFrom: {
+    id: 'configuration.blueprints.menuSyncFrom',
+    defaultMessage: 'Sync blueprints from project…',
+    description:
+      "Item of the Actions menu on a configuration profile in Blueprint mode: opens the dialog that imports the blueprints of the profile's blueprint project as document classes.",
+  },
+  menuSyncTo: {
+    id: 'configuration.blueprints.menuSyncTo',
+    defaultMessage: 'Sync blueprints to project…',
+    description:
+      "Item of the Actions menu on a configuration profile in Blueprint mode: opens the dialog that syncs the profile's document classes to the blueprints of its blueprint project.",
+  },
+  syncedFrom: {
+    id: 'configuration.blueprints.syncedFrom',
+    defaultMessage: 'Document classes have been synchronized from the blueprint project.',
+    description: 'Success message after Sync blueprints from project, when the server gave no message of its own.',
+  },
+  syncedTo: {
+    id: 'configuration.blueprints.syncedTo',
+    defaultMessage: 'Document classes have been synchronized to the blueprint project.',
+    description: 'Success message after Sync blueprints to project, when the server gave no message of its own.',
+  },
+  syncedBoth: {
+    id: 'configuration.blueprints.syncedBoth',
+    defaultMessage: 'Document classes have been synchronized in both directions.',
+    description: 'Success message after a two-way blueprint sync, when the server gave no message of its own.',
+  },
+  syncSucceededHeader: {
+    id: 'configuration.blueprints.syncSucceededHeader',
+    defaultMessage: 'Blueprint sync completed successfully',
+    description: "Header of the success banner after syncing a configuration profile's document classes with its blueprint project.",
+  },
+  syncErrorHeader: {
+    id: 'configuration.blueprints.syncErrorHeader',
+    defaultMessage: 'Blueprint sync error',
+    description: "Header of the error banner when syncing a configuration profile's document classes with its blueprint project failed.",
+  },
+  creatingHeader: {
+    id: 'configuration.blueprints.creatingHeader',
+    defaultMessage: 'Blueprint project creation in progress',
+    description: 'Header of the banner shown while a blueprint project is being created for the configuration profile.',
+  },
+  creatingBody: {
+    id: 'configuration.blueprints.creatingBody',
+    defaultMessage:
+      'Creating a {service} project and syncing blueprints... This may take a few moments. The project ARN will appear once creation is complete.',
+    description:
+      'Body of the banner shown while a blueprint project is being created, beside a spinner. {service} is the AWS service the profile selects: Amazon Bedrock Data Automation or Amazon Textract Insights.',
+  },
+  linkedHeader: {
+    id: 'configuration.blueprints.linkedHeader',
+    defaultMessage: 'Blueprint project linked',
+    description: 'Header of the banner on a configuration profile in Blueprint mode that has a linked blueprint project.',
+  },
+  linkedNeedsSyncHeader: {
+    id: 'configuration.blueprints.linkedNeedsSyncHeader',
+    defaultMessage: 'Blueprint project linked — sync required',
+    description:
+      'Header of the banner on a configuration profile in Blueprint mode whose linked blueprint project may be out of sync with its document classes.',
+  },
+  linkedProject: {
+    id: 'configuration.blueprints.linkedProject',
+    defaultMessage: 'Blueprint project ({service}):',
+    description:
+      "Label before the ARN of the configuration profile's linked blueprint project, in the banner on a profile in Blueprint mode. {service} is the AWS service the profile selects: Amazon Bedrock Data Automation or Amazon Textract Insights.",
+  },
+  syncStatus: {
+    id: 'configuration.blueprints.syncStatus',
+    defaultMessage: '— Status: <strong>{status}</strong>',
+    description:
+      "Follows the linked blueprint project's ARN in the banner: the project's sync status as the server records it, for example in-sync. <strong> marks it in bold.",
+  },
+  lastSynced: {
+    id: 'configuration.blueprints.lastSynced',
+    defaultMessage: '— Last synced: {time}',
+    description: "Follows the linked blueprint project's ARN in the banner. {time} is the date and time of the last sync.",
+  },
+  needsSyncBody: {
+    id: 'configuration.blueprints.needsSyncBody',
+    defaultMessage:
+      'Configuration and blueprint project may be out of sync. Use <strong>Sync blueprints to project</strong> to push your configuration classes as blueprints, or <strong>Sync blueprints from project</strong> to import existing project blueprints as configuration classes.',
+    description:
+      'Body of the banner on a configuration profile whose blueprint project may be out of sync. Each bold text names an item of the Actions menu.',
+  },
+  noProjectHeader: {
+    id: 'configuration.blueprints.noProjectHeader',
+    defaultMessage: 'Blueprint mode on — no project linked',
+    description: 'Header of the warning on a configuration profile in Blueprint mode that has no linked blueprint project.',
+  },
+  noProjectBody: {
+    id: 'configuration.blueprints.noProjectBody',
+    defaultMessage:
+      'Blueprint mode is on, with {service}, but no blueprint project is linked to this version. Use <strong>Sync blueprints to project</strong> to create or link a project, or <strong>Sync blueprints from project</strong> to import blueprints from an existing project.',
+    description:
+      'Body of the warning on a configuration profile in Blueprint mode that has no linked blueprint project. Each bold text names an item of the Actions menu. {service} is the AWS service the profile selects: Amazon Bedrock Data Automation or Amazon Textract Insights.',
+  },
+  fromHeader: {
+    id: 'configuration.blueprints.fromHeader',
+    defaultMessage: 'Sync blueprints from project',
+    description:
+      "Header of the dialog that imports the blueprints of a blueprint project as the configuration profile's document classes, opened from the Actions menu item of the same name.",
+  },
+  fromCancel: {
+    id: 'configuration.blueprints.fromCancel',
+    defaultMessage: 'Cancel',
+    description: 'Button that closes the Sync blueprints from project dialog without syncing.',
+  },
+  fromConfirm: {
+    id: 'configuration.blueprints.fromConfirm',
+    defaultMessage: 'Sync blueprints',
+    description: "Button of the Sync blueprints from project dialog that imports the project's blueprints as document classes.",
+  },
+  fromReplaceWarning: {
+    id: 'configuration.blueprints.fromReplaceWarning',
+    defaultMessage:
+      '<strong>Replace</strong> mode will remove all document classes in this configuration profile that are not in the blueprint project.',
+    description: 'Warning in the Sync blueprints from project dialog while Replace is chosen. The bold text names that option.',
+  },
+  fromModeLabel: {
+    id: 'configuration.blueprints.fromModeLabel',
+    defaultMessage: 'Sync mode',
+    description: 'Label of the choice, in the Sync blueprints from project dialog, between Replace and Merge.',
+  },
+  fromModeDescription: {
+    id: 'configuration.blueprints.fromModeDescription',
+    defaultMessage: 'Choose how blueprints are applied to your configuration profile.',
+    description: 'Hint under the Sync mode choice in the Sync blueprints from project dialog.',
+  },
+  fromReplaceLabel: {
+    id: 'configuration.blueprints.fromReplaceLabel',
+    defaultMessage: 'Replace',
+    description: 'Sync blueprints from project dialog: the sync mode that removes classes the project does not have.',
+  },
+  fromReplaceDescription: {
+    id: 'configuration.blueprints.fromReplaceDescription',
+    defaultMessage: 'Align configuration profile with the blueprint project. Classes not in the project will be removed.',
+    description: 'Hint of the Replace sync mode in the Sync blueprints from project dialog.',
+  },
+  fromMergeLabel: {
+    id: 'configuration.blueprints.fromMergeLabel',
+    defaultMessage: 'Merge',
+    description: 'Sync blueprints from project dialog: the sync mode that keeps the existing classes.',
+  },
+  fromMergeDescription: {
+    id: 'configuration.blueprints.fromMergeDescription',
+    defaultMessage: 'Import project blueprints into configuration profile. Existing classes will be kept.',
+    description: 'Hint of the Merge sync mode in the Sync blueprints from project dialog.',
+  },
+  fromNoLinkedProject: {
+    id: 'configuration.blueprints.fromNoLinkedProject',
+    defaultMessage:
+      'No blueprint project is currently linked to this configuration profile. Enter the ARN of the {service} project to import blueprints from. The project will be linked to this version for future syncs.',
+    description:
+      'Sync blueprints from project dialog, when the profile has no linked blueprint project. {service} is the AWS service the profile selects: Amazon Bedrock Data Automation or Amazon Textract Insights.',
+  },
+  fromLinkedProject: {
+    id: 'configuration.blueprints.fromLinkedProject',
+    defaultMessage: 'Syncing from linked project: <code>{arn}</code>. You can enter a different ARN below to override.',
+    description:
+      'Sync blueprints from project dialog, when the profile has a linked blueprint project. {arn} is its ARN; <code> shows it in a code font.',
+  },
+  fromArnLabel: {
+    id: 'configuration.blueprints.fromArnLabel',
+    defaultMessage: 'Blueprint project ARN',
+    description: 'Label of the field, in the Sync blueprints from project dialog, for the ARN of the blueprint project to sync from.',
+  },
+  fromArnOptional: {
+    id: 'configuration.blueprints.fromArnOptional',
+    defaultMessage: 'Optional — leave empty to use the linked project.',
+    description: 'Hint under the Blueprint project ARN field when the profile has a linked blueprint project.',
+  },
+  fromArnRequired: {
+    id: 'configuration.blueprints.fromArnRequired',
+    defaultMessage: 'Enter the ARN of the {service} project to sync from.',
+    description:
+      'Hint under the Blueprint project ARN field when the profile has no linked blueprint project. {service} is the AWS service the profile selects: Amazon Bedrock Data Automation or Amazon Textract Insights.',
+  },
+});
 
-const normalizeBooleans = (
-  obj: Record<string, unknown> | null | undefined,
-  schema: ConfigSchema | null | undefined,
-): Record<string, unknown> | null | undefined => {
-  if (!obj || !schema) return obj;
+const strong = (chunks: React.ReactNode[]): React.JSX.Element => <strong>{chunks}</strong>;
+const inlineCode = (chunks: React.ReactNode[]): React.JSX.Element => (
+  <Box variant="code" display="inline" fontSize="body-s">
+    {chunks}
+  </Box>
+);
 
-  const normalizeValue = (value: unknown, propertySchema: SchemaProperty | undefined): unknown => {
-    if (propertySchema?.type === 'boolean') {
-      if (typeof value === 'string') {
-        if (value.toLowerCase() === 'true') return true;
-        if (value.toLowerCase() === 'false') return false;
-      }
-      return value;
-    }
+type CountValues = { readonly field: string; readonly count: number };
 
-    if (value && typeof value === 'object' && !Array.isArray(value) && propertySchema?.properties) {
-      const normalized: Record<string, unknown> = { ...(value as Record<string, unknown>) };
-      const props = propertySchema.properties;
-      Object.keys(normalized).forEach((key) => {
-        if (props[key]) {
-          normalized[key] = normalizeValue(normalized[key], props[key]);
-        }
-      });
-      return normalized;
-    }
+/** The Configuration page's own text: its header, buttons, banners, dialogs and notifications. */
+const pageMessages = defineMessages<{
+  pageHeader: NoMessageValues;
+  loading: NoMessageValues;
+  editorLoading: NoMessageValues;
+  loadErrorHeader: NoMessageValues;
+  retry: NoMessageValues;
+  unavailableHeader: NoMessageValues;
+  unavailableBody: NoMessageValues;
+  cancel: NoMessageValues;
+  resetHeader: NoMessageValues;
+  resetConfirm: NoMessageValues;
+  resetBody: NoMessageValues;
+  saveDefaultHeader: NoMessageValues;
+  saveDefaultConfirm: NoMessageValues;
+  saveDefaultBody: NoMessageValues;
+  upgradeWarningHeader: NoMessageValues;
+  upgradeWarningBody: NoMessageValues;
+  saveAsProfileHeader: NoMessageValues;
+  saveAsProfile: NoMessageValues;
+  errorHeader: NoMessageValues;
+  saveAsProfileInfo: Strong & { readonly profile: string };
+  profileNameLabel: NoMessageValues;
+  profileNameHint: NoMessageValues;
+  profileNamePlaceholder: NoMessageValues;
+  descriptionLabel: NoMessageValues;
+  descriptionHint: NoMessageValues;
+  descriptionTooLong: NoMessageValues;
+  descriptionPlaceholder: NoMessageValues;
+  exportHeader: NoMessageValues;
+  exportConfirm: NoMessageValues;
+  fileFormatLabel: NoMessageValues;
+  fileNameLabel: NoMessageValues;
+  fileNamePlaceholder: NoMessageValues;
+  formatJson: NoMessageValues;
+  formatYaml: NoMessageValues;
+  refresh: NoMessageValues;
+  menuExport: NoMessageValues;
+  menuRevisions: NoMessageValues;
+  menuRevisionsDisabledReason: NoMessageValues;
+  saveChangesFirst: NoMessageValues;
+  menuSaveAsProfile: NoMessageValues;
+  resolveValidationFirst: NoMessageValues;
+  menuRestoreDefault: NoMessageValues;
+  menuSaveAsDefault: NoMessageValues;
+  stackManagedDisabledReason: NoMessageValues;
+  actions: NoMessageValues;
+  saveChanges: NoMessageValues;
+  currentProfile: { readonly profile: string };
+  currentProfileWithDescription: { readonly profile: string; readonly description: string };
+  badgeManaged: NoMessageValues;
+  badgeCustom: NoMessageValues;
+  badgeActive: NoMessageValues;
+  tooltipManaged: NoMessageValues;
+  tooltipCustom: NoMessageValues;
+  tooltipActive: NoMessageValues;
+  syncingHeader: NoMessageValues;
+  syncingBody: NoMessageValues;
+  readOnlyHeader: NoMessageValues;
+  readOnlyBody: Strong;
+  saveErrorHeader: NoMessageValues;
+  syncFailedClasses: NoMessageValues;
+  syncFailed: NoMessageValues;
+  validationErrorsHeader: NoMessageValues;
+  discardChanges: NoMessageValues;
+  unsavedManaged: Strong;
+  unsavedCustom: Strong;
+  copyDescription: { readonly description: string };
+  noChanges: NoMessageValues;
+  savedAsDefault: NoMessageValues;
+  saved: NoMessageValues;
+  saveFailed: NoMessageValues;
+  errorWithMessage: { readonly message: string };
+  nameInvalidChars: NoMessageValues;
+  nameTooLong: NoMessageValues;
+  nameReserved: NoMessageValues;
+  nameTaken: { readonly name: string };
+  cannotSaveInvalid: NoMessageValues;
+  saveAsFailed: NoMessageValues;
+  savedAsProfile: { readonly name: string };
+  resetDone: NoMessageValues;
+  resetFailed: NoMessageValues;
+  exportFailed: { readonly message: string };
+}>({
+  pageHeader: {
+    id: 'configuration.layout.pageHeader',
+    defaultMessage: 'Configuration',
+    description: 'Header of the Configuration page while a configuration profile is loading or could not be loaded.',
+  },
+  loading: {
+    id: 'configuration.layout.loading',
+    defaultMessage: 'Loading configuration...',
+    description: 'Configuration page: shown beside a spinner while the configuration profile loads.',
+  },
+  editorLoading: {
+    id: 'configuration.layout.editorLoading',
+    defaultMessage: 'Loading...',
+    description: 'Configuration page: shown in place of the JSON or YAML editor while the editor loads.',
+  },
+  loadErrorHeader: {
+    id: 'configuration.layout.loadErrorHeader',
+    defaultMessage: 'Error loading configuration',
+    description: 'Configuration page: header of the error shown when the configuration profile could not be loaded.',
+  },
+  retry: {
+    id: 'configuration.layout.retry',
+    defaultMessage: 'Retry',
+    description: 'Configuration page: button, on a loading error, that loads the configuration profile again.',
+  },
+  unavailableHeader: {
+    id: 'configuration.layout.unavailableHeader',
+    defaultMessage: 'Configuration not available',
+    description: 'Configuration page: header of the error shown when the configuration schema or values are missing.',
+  },
+  unavailableBody: {
+    id: 'configuration.layout.unavailableBody',
+    defaultMessage: 'Unable to load configuration schema or values.',
+    description: 'Configuration page: body of the error shown when the configuration schema or values are missing.',
+  },
+  cancel: {
+    id: 'configuration.layout.cancel',
+    defaultMessage: 'Cancel',
+    description:
+      'Configuration page: button that closes a dialog (Reset All to Default, Save as New Default, Save current edits as a new profile, Export Configuration) without doing anything.',
+  },
+  resetHeader: {
+    id: 'configuration.layout.resetHeader',
+    defaultMessage: 'Reset All to Default',
+    description: 'Header of the dialog that confirms resetting every setting of the configuration profile to its default value.',
+  },
+  resetConfirm: {
+    id: 'configuration.layout.resetConfirm',
+    defaultMessage: 'Reset',
+    description: 'Button of the Reset All to Default dialog that resets the configuration profile.',
+  },
+  resetBody: {
+    id: 'configuration.layout.resetBody',
+    defaultMessage: 'Are you sure you want to reset all configuration settings to default values? This action cannot be undone.',
+    description: 'Body of the Reset All to Default dialog of the Configuration page.',
+  },
+  saveDefaultHeader: {
+    id: 'configuration.layout.saveDefaultHeader',
+    defaultMessage: 'Save as New Default',
+    description: 'Header of the dialog that confirms saving the configuration in the editor as the new default configuration.',
+  },
+  saveDefaultConfirm: {
+    id: 'configuration.layout.saveDefaultConfirm',
+    defaultMessage: 'Save as Default',
+    description: 'Button of the Save as New Default dialog that saves the configuration as the new default.',
+  },
+  saveDefaultBody: {
+    id: 'configuration.layout.saveDefaultBody',
+    defaultMessage:
+      'Are you sure you want to save the current configuration as the new default? This will replace the existing default configuration and cannot be undone.',
+    description: 'Body of the Save as New Default dialog of the Configuration page.',
+  },
+  upgradeWarningHeader: {
+    id: 'configuration.layout.upgradeWarningHeader',
+    defaultMessage: 'Important: Version upgrade considerations',
+    description: 'Header of the warning in the Save as New Default dialog about solution upgrades overwriting the default configuration.',
+  },
+  upgradeWarningBody: {
+    id: 'configuration.layout.upgradeWarningBody',
+    defaultMessage:
+      'The default configuration may be overwritten when you update the solution to a new version. We recommend using the Export button to download and save your configuration so you can easily restore it after an upgrade if needed.',
+    description: 'Body of the warning in the Save as New Default dialog. "Export" names the item of the Actions menu.',
+  },
+  saveAsProfileHeader: {
+    id: 'configuration.layout.saveAsProfileHeader',
+    defaultMessage: 'Save current edits as a new profile',
+    description: 'Header of the dialog that saves the configuration in the editor, unsaved edits included, as a new configuration profile.',
+  },
+  saveAsProfile: {
+    id: 'configuration.layout.saveAsProfile',
+    defaultMessage: 'Save as Profile',
+    description:
+      'Button that saves the configuration in the editor as a new configuration profile: the confirm button of the dialog, and the action of the read-only banner of a stack-managed profile.',
+  },
+  errorHeader: {
+    id: 'configuration.layout.errorHeader',
+    defaultMessage: 'Error',
+    description: 'Header of the error in the Save current edits as a new profile dialog, when saving the new profile failed.',
+  },
+  saveAsProfileInfo: {
+    id: 'configuration.layout.saveAsProfileInfo',
+    defaultMessage:
+      "Saves the configuration <strong>as it currently stands in the editor</strong>, including unsaved edits, to a new profile. <strong>{profile}</strong> itself is left unchanged. To copy a profile's last saved state instead, use <strong>Create profile</strong> in the Configuration Profiles table.",
+    description:
+      'Explanation in the Save current edits as a new profile dialog. {profile} is the name of the open configuration profile. <strong> marks bold text; "Create profile" names the button of the Configuration Profiles page.',
+  },
+  profileNameLabel: {
+    id: 'configuration.layout.profileNameLabel',
+    defaultMessage: 'Profile Name',
+    description: 'Label of the name field of the Save current edits as a new profile dialog.',
+  },
+  profileNameHint: {
+    id: 'configuration.layout.profileNameHint',
+    defaultMessage: 'Enter a unique name for this configuration profile',
+    description: 'Hint under the Profile Name field of the Save current edits as a new profile dialog.',
+  },
+  profileNamePlaceholder: {
+    id: 'configuration.layout.profileNamePlaceholder',
+    defaultMessage: 'e.g., my-custom-config',
+    description: 'Placeholder of the Profile Name field: an example of a profile name (letters, numbers, periods, hyphens, underscores).',
+  },
+  descriptionLabel: {
+    id: 'configuration.layout.descriptionLabel',
+    defaultMessage: 'Profile Description (Optional)',
+    description: 'Label of the description field of the Save current edits as a new profile dialog.',
+  },
+  descriptionHint: {
+    id: 'configuration.layout.descriptionHint',
+    defaultMessage: 'Optional description for this profile (max 200 characters)',
+    description: 'Hint under the Profile Description field of the Save current edits as a new profile dialog.',
+  },
+  descriptionTooLong: {
+    id: 'configuration.layout.descriptionTooLong',
+    defaultMessage: 'Description cannot exceed 200 characters',
+    description: 'Error under the Profile Description field when the description is longer than 200 characters.',
+  },
+  descriptionPlaceholder: {
+    id: 'configuration.layout.descriptionPlaceholder',
+    defaultMessage: 'Enter a description for this profile...',
+    description: 'Placeholder of the Profile Description field of the Save current edits as a new profile dialog.',
+  },
+  exportHeader: {
+    id: 'configuration.layout.exportHeader',
+    defaultMessage: 'Export Configuration',
+    description: 'Header of the dialog that downloads the configuration profile as a JSON or YAML file.',
+  },
+  exportConfirm: {
+    id: 'configuration.layout.exportConfirm',
+    defaultMessage: 'Export',
+    description: 'Button of the Export Configuration dialog that downloads the file.',
+  },
+  fileFormatLabel: {
+    id: 'configuration.layout.fileFormatLabel',
+    defaultMessage: 'File format',
+    description: 'Label of the choice between JSON and YAML in the Export Configuration dialog.',
+  },
+  fileNameLabel: {
+    id: 'configuration.layout.fileNameLabel',
+    defaultMessage: 'File name',
+    description: 'Label of the field for the name of the downloaded file in the Export Configuration dialog.',
+  },
+  fileNamePlaceholder: {
+    id: 'configuration.layout.fileNamePlaceholder',
+    defaultMessage: 'configuration',
+    description:
+      'Placeholder of the File name field in the Export Configuration dialog when no configuration profile is open: an example file name, without its extension, in lowercase. Shown only while the field is empty; the downloaded file keeps whatever name is typed.',
+  },
+  formatJson: {
+    id: 'configuration.layout.formatJson',
+    defaultMessage: 'Format JSON',
+    description: 'Configuration page: button, in the JSON view, that reformats the JSON in the editor.',
+  },
+  formatYaml: {
+    id: 'configuration.layout.formatYaml',
+    defaultMessage: 'Format YAML',
+    description: 'Configuration page: button, in the YAML view, that reformats the YAML in the editor.',
+  },
+  refresh: {
+    id: 'configuration.layout.refresh',
+    defaultMessage: 'Refresh',
+    description: 'Configuration page: button that reloads the saved configuration profile from the server.',
+  },
+  menuExport: {
+    id: 'configuration.layout.menuExport',
+    defaultMessage: 'Export…',
+    description: 'Item of the Actions menu of the Configuration page: opens the Export Configuration dialog.',
+  },
+  menuRevisions: {
+    id: 'configuration.layout.menuRevisions',
+    defaultMessage: 'Configuration revisions…',
+    description: "Item of the Actions menu of the Configuration page: opens the panel listing the profile's recorded revisions.",
+  },
+  menuRevisionsDisabledReason: {
+    id: 'configuration.layout.menuRevisionsDisabledReason',
+    defaultMessage: 'Open a configuration profile first',
+    description: 'Tooltip on the disabled Configuration revisions item of the Actions menu, while no configuration profile is open.',
+  },
+  saveChangesFirst: {
+    id: 'configuration.layout.saveChangesFirst',
+    defaultMessage: 'Save your changes first',
+    description: 'Tooltip on the disabled blueprint sync items of the Actions menu, while the profile has unsaved changes.',
+  },
+  menuSaveAsProfile: {
+    id: 'configuration.layout.menuSaveAsProfile',
+    defaultMessage: 'Save current edits as new profile…',
+    description: 'Item of the Actions menu of the Configuration page: opens the Save current edits as a new profile dialog.',
+  },
+  resolveValidationFirst: {
+    id: 'configuration.layout.resolveValidationFirst',
+    defaultMessage: 'Resolve validation errors first',
+    description: 'Tooltip on the disabled Save current edits as new profile item, while the configuration has validation errors.',
+  },
+  menuRestoreDefault: {
+    id: 'configuration.layout.menuRestoreDefault',
+    defaultMessage: 'Restore default (All)',
+    description: 'Item of the Actions menu of the Configuration page: opens the Reset All to Default dialog.',
+  },
+  menuSaveAsDefault: {
+    id: 'configuration.layout.menuSaveAsDefault',
+    defaultMessage: 'Save as default…',
+    description: 'Item of the Actions menu of the Configuration page: opens the Save as New Default dialog.',
+  },
+  stackManagedDisabledReason: {
+    id: 'configuration.layout.stackManagedDisabledReason',
+    defaultMessage: 'This is the stack-managed default profile — use Save as Profile to create an editable copy.',
+    description:
+      'Tooltip on actions of the Configuration page (Save changes, Restore default, Save as default) that cannot run on the stack-managed default profile. "Save as Profile" names a button.',
+  },
+  actions: {
+    id: 'configuration.layout.actions',
+    defaultMessage: 'Actions',
+    description:
+      'Configuration page: label of the menu holding the less frequent actions (Export, revisions, blueprint syncs, save as profile or default).',
+  },
+  saveChanges: {
+    id: 'configuration.layout.saveChanges',
+    defaultMessage: 'Save changes',
+    description: 'Configuration page: primary button that saves the unsaved changes to the open configuration profile.',
+  },
+  currentProfile: {
+    id: 'configuration.layout.currentProfile',
+    defaultMessage: 'Configuration: {profile}',
+    description: 'Configuration page: title naming the open configuration profile. {profile} is its name.',
+  },
+  currentProfileWithDescription: {
+    id: 'configuration.layout.currentProfileWithDescription',
+    defaultMessage: 'Configuration: {profile} - {description}',
+    description:
+      'Configuration page: title naming the open configuration profile, when it has a description. {profile} is its name and {description} its description.',
+  },
+  badgeManaged: {
+    id: 'configuration.layout.badgeManaged',
+    defaultMessage: 'Managed',
+    description: 'Badge beside the profile name: the profile is stack-managed (shipped with the solution).',
+  },
+  badgeCustom: {
+    id: 'configuration.layout.badgeCustom',
+    defaultMessage: 'Custom',
+    description: 'Badge beside the profile name: the profile was created by a user.',
+  },
+  badgeActive: {
+    id: 'configuration.layout.badgeActive',
+    defaultMessage: 'Active',
+    description: 'Badge beside the profile name: the profile is the one used to process newly uploaded documents.',
+  },
+  tooltipManaged: {
+    id: 'configuration.layout.tooltipManaged',
+    defaultMessage: 'Stack-managed: shipped with the solution and overwritten on stack updates; not directly editable.',
+    description: 'Tooltip on the Managed badge of the Configuration page.',
+  },
+  tooltipCustom: {
+    id: 'configuration.layout.tooltipCustom',
+    defaultMessage: 'Custom: a user-created version you can freely edit, save, and delete.',
+    description: 'Tooltip on the Custom badge of the Configuration page.',
+  },
+  tooltipActive: {
+    id: 'configuration.layout.tooltipActive',
+    defaultMessage: 'Active: the version used to process newly uploaded documents.',
+    description: 'Tooltip on the Active badge of the Configuration page.',
+  },
+  syncingHeader: {
+    id: 'configuration.layout.syncingHeader',
+    defaultMessage: 'Syncing configuration...',
+    description: 'Configuration page: header of the banner shown while the configuration profile is reloaded from the server.',
+  },
+  syncingBody: {
+    id: 'configuration.layout.syncingBody',
+    defaultMessage: 'Refreshing data from server',
+    description: 'Configuration page: text beside a spinner while the configuration profile is reloaded from the server.',
+  },
+  readOnlyHeader: {
+    id: 'configuration.layout.readOnlyHeader',
+    defaultMessage: 'Read-only — Stack-managed configuration',
+    description: 'Header of the banner on a stack-managed configuration profile, which cannot be saved directly.',
+  },
+  readOnlyBody: {
+    id: 'configuration.layout.readOnlyBody',
+    defaultMessage:
+      'This configuration is managed by the stack and cannot be saved directly. It will be overwritten on stack updates. Use <strong>Save as Profile</strong> to create an editable copy.',
+    description: 'Body of the banner on a stack-managed configuration profile. The bold text names the button beside it.',
+  },
+  saveErrorHeader: {
+    id: 'configuration.layout.saveErrorHeader',
+    defaultMessage: 'Error saving configuration',
+    description: 'Configuration page: header of the error shown when saving, resetting or exporting the configuration failed.',
+  },
+  syncFailedClasses: {
+    id: 'configuration.layout.syncFailedClasses',
+    defaultMessage: 'The following document classes failed to synchronize:',
+    description: 'In the Blueprint sync error banner, before the list of document classes the sync could not synchronize.',
+  },
+  syncFailed: {
+    id: 'configuration.layout.syncFailed',
+    defaultMessage: 'Sync operation failed',
+    description: 'Body of the Blueprint sync error banner when the server gave no reason of its own.',
+  },
+  validationErrorsHeader: {
+    id: 'configuration.layout.validationErrorsHeader',
+    defaultMessage: 'Validation errors',
+    description: 'Configuration page: header of the warning listing what is invalid in the configuration in the editor.',
+  },
+  discardChanges: {
+    id: 'configuration.layout.discardChanges',
+    defaultMessage: 'Discard changes',
+    description: 'Button of the unsaved-changes banner of the Configuration page that reloads the saved configuration, losing the edits.',
+  },
+  unsavedManaged: {
+    id: 'configuration.layout.unsavedManaged',
+    defaultMessage:
+      'You have unsaved changes to this stack-managed version, which can’t be saved directly. Use <strong>Save as Profile</strong> to keep them as an editable copy, or <strong>Discard changes</strong> to revert.',
+    description: 'Unsaved-changes banner on a stack-managed configuration profile. Each bold text names a button.',
+  },
+  unsavedCustom: {
+    id: 'configuration.layout.unsavedCustom',
+    defaultMessage:
+      'You have unsaved changes. Click <strong>Save changes</strong> to persist, or <strong>Discard changes</strong> to revert.',
+    description: 'Unsaved-changes banner on an editable configuration profile. Each bold text names a button.',
+  },
+  copyDescription: {
+    id: 'configuration.layout.copyDescription',
+    defaultMessage: '{description} - copy',
+    description:
+      'Prefilled description of the new profile in the Save current edits as a new profile dialog. {description} is the description of the open profile.',
+  },
+  noChanges: {
+    id: 'configuration.layout.noChanges',
+    defaultMessage: 'No changes to save.',
+    description: 'Configuration page: notification after Save changes when nothing differs from the saved profile.',
+  },
+  savedAsDefault: {
+    id: 'configuration.layout.savedAsDefault',
+    defaultMessage: 'Configuration saved as new default.',
+    description: 'Configuration page: notification after the configuration was saved as the new default.',
+  },
+  saved: {
+    id: 'configuration.layout.saved',
+    defaultMessage: 'Configuration saved successfully.',
+    description: 'Configuration page: notification after the configuration profile was saved.',
+  },
+  saveFailed: {
+    id: 'configuration.layout.saveFailed',
+    defaultMessage: 'Failed to save configuration. Please try again.',
+    description: 'Configuration page: error when saving the configuration profile failed and the server gave no reason.',
+  },
+  errorWithMessage: {
+    id: 'configuration.layout.errorWithMessage',
+    defaultMessage: 'Error: {message}',
+    description:
+      'Configuration page: error when saving or resetting the configuration failed unexpectedly. {message} is the technical error text.',
+  },
+  nameInvalidChars: {
+    id: 'configuration.layout.nameInvalidChars',
+    defaultMessage: 'Profile name can only contain letters, numbers, periods, hyphens, and underscores',
+    description: 'Error under the Profile Name field of the Save current edits as a new profile dialog.',
+  },
+  nameTooLong: {
+    id: 'configuration.layout.nameTooLong',
+    defaultMessage: 'Profile name cannot exceed 50 characters',
+    description: 'Error under the Profile Name field of the Save current edits as a new profile dialog.',
+  },
+  nameReserved: {
+    id: 'configuration.layout.nameReserved',
+    defaultMessage: 'Cannot use "default" as a profile name — it is reserved',
+    description: 'Error under the Profile Name field. "default" is the name of the stack-managed default profile and stays as it is.',
+  },
+  nameTaken: {
+    id: 'configuration.layout.nameTaken',
+    defaultMessage: 'A configuration profile named "{name}" already exists — choose a different name',
+    description: 'Error under the Profile Name field when a profile of that name exists. {name} is the name entered.',
+  },
+  cannotSaveInvalid: {
+    id: 'configuration.layout.cannotSaveInvalid',
+    defaultMessage: 'Cannot save: Configuration contains validation errors',
+    description: 'Configuration page: error when a save was asked for while the configuration in the editor is invalid.',
+  },
+  saveAsFailed: {
+    id: 'configuration.layout.saveAsFailed',
+    defaultMessage: 'Failed to save as version. Please try again.',
+    description: 'Error in the Save current edits as a new profile dialog when saving failed and the server gave no reason.',
+  },
+  savedAsProfile: {
+    id: 'configuration.layout.savedAsProfile',
+    defaultMessage: 'Saved as new profile "{name}".',
+    description: 'Configuration page: notification after the configuration was saved as a new profile. {name} is the new profile name.',
+  },
+  resetDone: {
+    id: 'configuration.layout.resetDone',
+    defaultMessage: 'Configuration reset to default.',
+    description: 'Configuration page: notification after Reset All to Default succeeded.',
+  },
+  resetFailed: {
+    id: 'configuration.layout.resetFailed',
+    defaultMessage: 'Failed to reset configuration. Please try again.',
+    description: 'Configuration page: error when Reset All to Default failed.',
+  },
+  exportFailed: {
+    id: 'configuration.layout.exportFailed',
+    defaultMessage: 'Export failed: {message}',
+    description: 'Configuration page: error when downloading the configuration file failed. {message} is the technical error text.',
+  },
+});
 
-    if (Array.isArray(value) && propertySchema?.items) {
-      return value.map((item) => normalizeValue(item, propertySchema.items));
-    }
-
-    return value;
-  };
-
-  const normalized = { ...obj };
-  if (schema.properties) {
-    const schemaProps = schema.properties;
-    Object.keys(normalized).forEach((key) => {
-      if (schemaProps[key]) {
-        normalized[key] = normalizeValue(normalized[key], schemaProps[key]);
-      }
-    });
-  }
-  return normalized;
-};
+/** Errors the page itself finds in the configuration being edited (JSON or YAML view, form). */
+const validationMessages = defineMessages<{
+  yamlConversionError: NoMessageValues;
+  emptyYaml: NoMessageValues;
+  requiredMissing: { readonly field: string };
+  mustBeArray: { readonly field: string };
+  mustBeNumberOrString: { readonly field: string };
+  atLeast: { readonly field: string; readonly minimum: string };
+  atMost: { readonly field: string; readonly maximum: string };
+  mustBeString: { readonly field: string };
+  minLength: CountValues;
+  maxLength: CountValues;
+  pattern: { readonly field: string };
+  mustBeBoolean: { readonly field: string };
+  minItems: CountValues;
+  maxItems: CountValues;
+  mustBeObject: { readonly field: string };
+  objectMissingField: { readonly field: string; readonly nestedField: string };
+  oneOf: { readonly field: string; readonly values: string };
+  itemMissingField: { readonly field: string; readonly index: number; readonly itemField: string };
+  itemFieldString: { readonly field: string; readonly index: number; readonly itemField: string };
+  itemFieldNumberOrString: { readonly field: string; readonly index: number; readonly itemField: string };
+  itemFieldAtLeast: { readonly field: string; readonly index: number; readonly itemField: string; readonly minimum: string };
+  itemFieldAtMost: { readonly field: string; readonly index: number; readonly itemField: string; readonly maximum: string };
+  itemFieldBoolean: { readonly field: string; readonly index: number; readonly itemField: string };
+  itemString: { readonly field: string; readonly index: number };
+  itemNumberOrString: { readonly field: string; readonly index: number };
+  itemAtLeast: { readonly field: string; readonly index: number; readonly minimum: string };
+  itemAtMost: { readonly field: string; readonly index: number; readonly maximum: string };
+  itemBoolean: { readonly field: string; readonly index: number };
+  invalidYaml: { readonly message: string };
+  invalidJson: { readonly message: string };
+  formToJson: { readonly message: string };
+  documentSchemaError: { readonly path: string; readonly message: string };
+}>({
+  yamlConversionError: {
+    id: 'configuration.validation.yamlConversionError',
+    defaultMessage: '# Error converting to YAML',
+    description:
+      'Shown as the whole content of the YAML view of the Configuration page when the configuration could not be converted to YAML. It starts with "# " so that it is a YAML comment; keep the "# ".',
+  },
+  emptyYaml: {
+    id: 'configuration.validation.emptyYaml',
+    defaultMessage: 'Empty or invalid YAML content',
+    description: 'Validation error of the YAML view of the Configuration page when the YAML is empty or is not a configuration.',
+  },
+  requiredMissing: {
+    id: 'configuration.validation.requiredMissing',
+    defaultMessage: "Required field ''{field}'' is missing",
+    description: 'Validation error of the YAML view. {field} is the configuration key, as written in the YAML.',
+  },
+  mustBeArray: {
+    id: 'configuration.validation.mustBeArray',
+    defaultMessage: "Field ''{field}'' must be an array",
+    description: 'Validation error of the YAML view. {field} is the configuration key, as written in the YAML.',
+  },
+  mustBeNumberOrString: {
+    id: 'configuration.validation.mustBeNumberOrString',
+    defaultMessage: "Field ''{field}'' must be a number or a string",
+    description: 'Validation error of the YAML view. {field} is the configuration key, as written in the YAML.',
+  },
+  atLeast: {
+    id: 'configuration.validation.atLeast',
+    defaultMessage: "Field ''{field}'' must be at least {minimum}",
+    description: 'Validation error of the YAML view. {field} is the configuration key; {minimum} is the smallest value it accepts.',
+  },
+  atMost: {
+    id: 'configuration.validation.atMost',
+    defaultMessage: "Field ''{field}'' must be at most {maximum}",
+    description: 'Validation error of the YAML view. {field} is the configuration key; {maximum} is the largest value it accepts.',
+  },
+  mustBeString: {
+    id: 'configuration.validation.mustBeString',
+    defaultMessage: "Field ''{field}'' must be a string",
+    description: 'Validation error of the YAML view. {field} is the configuration key, as written in the YAML.',
+  },
+  minLength: {
+    id: 'configuration.validation.minLength',
+    defaultMessage: "Field ''{field}'' must be at least {count, plural, one {# character} other {# characters}}",
+    description: 'Validation error of the YAML view. {field} is the configuration key; {count} is the shortest length it accepts.',
+  },
+  maxLength: {
+    id: 'configuration.validation.maxLength',
+    defaultMessage: "Field ''{field}'' must be at most {count, plural, one {# character} other {# characters}}",
+    description: 'Validation error of the YAML view. {field} is the configuration key; {count} is the longest length it accepts.',
+  },
+  pattern: {
+    id: 'configuration.validation.pattern',
+    defaultMessage: "Field ''{field}'' does not match required pattern",
+    description: 'Validation error of the YAML view: the text value does not have the required form. {field} is the configuration key.',
+  },
+  mustBeBoolean: {
+    id: 'configuration.validation.mustBeBoolean',
+    defaultMessage: "Field ''{field}'' must be a boolean",
+    description: 'Validation error of the YAML view: the value must be true or false. {field} is the configuration key.',
+  },
+  minItems: {
+    id: 'configuration.validation.minItems',
+    defaultMessage: "Field ''{field}'' must have at least {count, plural, one {# item} other {# items}}",
+    description: 'Validation error of the YAML view. {field} is the configuration key, a list; {count} is the fewest items it accepts.',
+  },
+  maxItems: {
+    id: 'configuration.validation.maxItems',
+    defaultMessage: "Field ''{field}'' must have at most {count, plural, one {# item} other {# items}}",
+    description: 'Validation error of the YAML view. {field} is the configuration key, a list; {count} is the most items it accepts.',
+  },
+  mustBeObject: {
+    id: 'configuration.validation.mustBeObject',
+    defaultMessage: "Field ''{field}'' must be an object",
+    description: 'Validation error of the YAML view: the value must be a mapping of keys. {field} is the configuration key.',
+  },
+  objectMissingField: {
+    id: 'configuration.validation.objectMissingField',
+    defaultMessage: "Object ''{field}'' is missing required field ''{nestedField}''",
+    description: 'Validation error of the YAML view. {field} is the configuration key; {nestedField} is the key missing inside it.',
+  },
+  oneOf: {
+    id: 'configuration.validation.oneOf',
+    defaultMessage: "Field ''{field}'' must be one of: {values}",
+    description:
+      'Validation error of the YAML view. {field} is the configuration key; {values} lists the accepted values, separated by commas.',
+  },
+  itemMissingField: {
+    id: 'configuration.validation.itemMissingField',
+    defaultMessage: "Item {index} in ''{field}'' is missing required field ''{itemField}''",
+    description:
+      'Validation error of the YAML view. {field} is a configuration key holding a list; {index} is the position of the item, counted from 0; {itemField} is the key missing in it.',
+  },
+  itemFieldString: {
+    id: 'configuration.validation.itemFieldString',
+    defaultMessage: "Field ''{itemField}'' in item {index} of ''{field}'' must be a string",
+    description:
+      'Validation error of the YAML view. {field} is a configuration key holding a list; {index} is the position of the item, counted from 0; {itemField} is the key in it.',
+  },
+  itemFieldNumberOrString: {
+    id: 'configuration.validation.itemFieldNumberOrString',
+    defaultMessage: "Field ''{itemField}'' in item {index} of ''{field}'' must be a number or a string",
+    description:
+      'Validation error of the YAML view. {field} is a configuration key holding a list; {index} is the position of the item, counted from 0; {itemField} is the key in it.',
+  },
+  itemFieldAtLeast: {
+    id: 'configuration.validation.itemFieldAtLeast',
+    defaultMessage: "Field ''{itemField}'' in item {index} of ''{field}'' must be at least {minimum}",
+    description:
+      'Validation error of the YAML view. {field} is a configuration key holding a list; {index} is the position of the item, counted from 0; {itemField} is the key in it; {minimum} the smallest value accepted.',
+  },
+  itemFieldAtMost: {
+    id: 'configuration.validation.itemFieldAtMost',
+    defaultMessage: "Field ''{itemField}'' in item {index} of ''{field}'' must be at most {maximum}",
+    description:
+      'Validation error of the YAML view. {field} is a configuration key holding a list; {index} is the position of the item, counted from 0; {itemField} is the key in it; {maximum} the largest value accepted.',
+  },
+  itemFieldBoolean: {
+    id: 'configuration.validation.itemFieldBoolean',
+    defaultMessage: "Field ''{itemField}'' in item {index} of ''{field}'' must be a boolean",
+    description:
+      'Validation error of the YAML view (true or false). {field} is a configuration key holding a list; {index} is the position of the item, counted from 0; {itemField} is the key in it.',
+  },
+  itemString: {
+    id: 'configuration.validation.itemString',
+    defaultMessage: "Item {index} in ''{field}'' must be a string",
+    description:
+      'Validation error of the YAML view. {field} is a configuration key holding a list; {index} is the position of the item, counted from 0.',
+  },
+  itemNumberOrString: {
+    id: 'configuration.validation.itemNumberOrString',
+    defaultMessage: "Item {index} in ''{field}'' must be a number or a string",
+    description:
+      'Validation error of the YAML view. {field} is a configuration key holding a list; {index} is the position of the item, counted from 0.',
+  },
+  itemAtLeast: {
+    id: 'configuration.validation.itemAtLeast',
+    defaultMessage: "Item {index} in ''{field}'' must be at least {minimum}",
+    description:
+      'Validation error of the YAML view. {field} is a configuration key holding a list; {index} is the position of the item, counted from 0; {minimum} the smallest value accepted.',
+  },
+  itemAtMost: {
+    id: 'configuration.validation.itemAtMost',
+    defaultMessage: "Item {index} in ''{field}'' must be at most {maximum}",
+    description:
+      'Validation error of the YAML view. {field} is a configuration key holding a list; {index} is the position of the item, counted from 0; {maximum} the largest value accepted.',
+  },
+  itemBoolean: {
+    id: 'configuration.validation.itemBoolean',
+    defaultMessage: "Item {index} in ''{field}'' must be a boolean",
+    description:
+      'Validation error of the YAML view (true or false). {field} is a configuration key holding a list; {index} is the position of the item, counted from 0.',
+  },
+  invalidYaml: {
+    id: 'configuration.validation.invalidYaml',
+    defaultMessage: 'Invalid YAML: {message}',
+    description: "Validation error of the YAML view when the YAML cannot be read. {message} is the YAML parser's technical error text.",
+  },
+  invalidJson: {
+    id: 'configuration.validation.invalidJson',
+    defaultMessage: 'Invalid JSON: {message}',
+    description: "Validation error of the JSON view when the JSON cannot be read. {message} is the JSON parser's technical error text.",
+  },
+  formToJson: {
+    id: 'configuration.validation.formToJson',
+    defaultMessage: 'Error converting form values to JSON: {message}',
+    description: 'Validation error of the form view of the Configuration page. {message} is the technical error text.',
+  },
+  documentSchemaError: {
+    id: 'configuration.validation.documentSchemaError',
+    defaultMessage: 'Document Schema: {path} - {message}',
+    description:
+      'Configuration page: one validation error of the Document Schema tab. {path} is where in the schema the error is and {message} what is wrong there.',
+  },
+});
 
 // Utility function to check if two values are numerically equivalent
 // Handles cases where 5 and 5.0, or "5" and 5 should be considered equal
@@ -138,80 +1112,81 @@ const isNumericValue = (val: unknown): boolean => {
 };
 
 const ConfigurationLayout = (): React.JSX.Element => {
-  // Version selection state - declare first
-  const [selectedVersionsForCompare, setSelectedVersionsForCompare] = useState<string[]>([]);
-  const [selectedVersion, setSelectedVersion] = useState<string | null>(null);
-  const [versionsTableExpanded, setVersionsTableExpanded] = useState(false);
+  const intl = useIntl();
+  const { formatDateTime } = useFormatters();
+  const navigate = useNavigate();
+  const location = useLocation();
+  // The profile this page edits, from its route (/documents/config/<profile>). The list
+  // of profiles, and comparing, activating, importing, creating and deleting them, is
+  // ConfigurationProfilesPage.
+  const { profile: currentVersionName = '' } = useParams();
+  // Set while this profile's revision history is open.
+  const [historyProfile, setHistoryProfile] = useState<string | null>(null);
 
-  // Import as new version state
-  const [importedConfigForNewVersion, setImportedConfigForNewVersion] = useState<Record<string, unknown> | null>(null);
-  const [newVersionName, setNewVersionName] = useState('');
-  const [newVersionDescription, setNewVersionDescription] = useState('');
-  const [importSource, setImportSource] = useState<string | null>(null); // Track import source: 'file', 'library', 'migration'
+  const { versions, loaded: versionsLoaded, error: versionsError, fetchVersions, saveAsNewVersion } = useConfigurationVersions();
 
-  // Configuration Library state
-  const [showLibraryBrowserModal, setShowLibraryBrowserModal] = useState(false);
-  const [showReadmeModal, setShowReadmeModal] = useState(false);
-  const [libraryConfigs, setLibraryConfigs] = useState<LibraryConfigItem[]>([]);
-  const [selectedLibraryConfig, setSelectedLibraryConfig] = useState<LibraryConfigItem | null>(null);
-  const [readmeContent, setReadmeContent] = useState('');
-  const [libraryLoading, setLibraryLoading] = useState(false);
-
-  // Add versions hook for the table
-  const {
-    versions,
-    loading: versionsLoading,
-    fetchVersions,
-    fetchVersion,
-    setActiveVersion,
-    deleteVersion,
-    saveAsNewVersion,
-  } = useConfigurationVersions();
-
-  // Get user role for scope and permissions
+  // Get user role for permissions
   const { isAdmin, canWrite } = useUserRole();
+  // Who may create a profile: an Admin, or an Author within their scope (#2366).
+  const createAbility = useProfileCreateAbility();
 
-  // Get active version name — prefer first scoped version over system active
-  const activeVersionName = useMemo(() => {
-    if (versions.length > 0) {
-      // If versions are scope-filtered, prefer the first one (or the active one if in scope)
-      const activeVersion = versions.find((v) => v.isActive);
-      return activeVersion?.versionName || versions[0].versionName;
-    }
-    return 'default';
-  }, [versions]);
+  // App-wide success toast (sticky Flashbar region) so save confirmation is
+  // visible even when the user is scrolled deep into a long config form (C1).
+  const { setSuccessMessage } = useAppContext();
 
   // Version description state
-  const currentVersionName = selectedVersion || activeVersionName;
+  // Whether the open profile's configuration is the revision new documents run.
+  // Re-checked whenever the profile list reports the open profile changed (a
+  // save moves updatedAt and the revision counters), so the warning clears once
+  // a save records a matching revision.
+  const { profileMatchesPublished, loadRevisions: loadOpenProfileRevisions } = useConfigProfileRevisions();
   const currentVersion = versions.find((v) => v.versionName === currentVersionName);
+  useEffect(() => {
+    if (currentVersionName && currentVersion?.publishedRevision) loadOpenProfileRevisions(currentVersionName);
+  }, [currentVersionName, currentVersion?.updatedAt, currentVersion?.publishedRevision, loadOpenProfileRevisions]);
   const [versionDescription, setVersionDescription] = useState(currentVersion?.description || '');
 
   // Update description when version changes
   useEffect(() => {
     setVersionDescription(currentVersion?.description || '');
-    setExportFileName(currentVersionName || 'configuration'); // Update export filename when version changes
+    setExportFileName(currentVersionName || defaultExportFileName); // Update export filename when version changes
   }, [currentVersion?.description, currentVersionName]);
 
   // Handle URL query parameter for version selection
-  useEffect(() => {
-    // For hash routing, get parameters from the hash part
-    const hash = window.location.hash;
-    const urlParams = new URLSearchParams(hash.split('?')[1] || '');
-    const versionParam = urlParams.get('version');
-
-    if (versionParam && versions.length > 0 && !selectedVersion) {
-      const versionExists = versions.some((v) => v.versionName === versionParam);
-      if (versionExists) {
-        setSelectedVersion(versionParam);
-      }
+  // ConfigBuilder tab state - lifted up to preserve across refreshes
+  const [configBuilderActiveTab, setConfigBuilderActiveTab] = useState('configuration');
+  // Preview prompts: what each step's prompt includes, from the values in the editor.
+  const [showPromptPreview, setShowPromptPreview] = useState(false);
+  // Open the tab a `?tab=` link names. The prompt preview was a tab; a link that still
+  // names it opens the Preview prompts dialog over Processing Settings.
+  const openTabParam = (tab: string) => {
+    if (tab === PROMPT_PREVIEW_TAB_PARAM) {
+      setConfigBuilderActiveTab('configuration');
+      setShowPromptPreview(true);
+    } else {
+      setConfigBuilderActiveTab(tab);
     }
-  }, [versions, selectedVersion]);
+  };
+
+  // Open the tab, and highlight the class, that a `?tab=` / `?highlight=` link names,
+  // also when the link changes while the page is open.
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    const tabParam = params.get('tab');
+    setHighlightClassName(params.get('highlight'));
+    if (tabParam) {
+      openTabParam(tabParam);
+      // Store in ref so the mergedConfig useEffect can respect it
+      urlTabParamRef.current = tabParam;
+    }
+  }, [location.search]);
 
   const {
     schema,
     mergedConfig,
     defaultConfig,
     customConfig,
+    policyRuleFindings,
     loading,
     refreshing,
     error,
@@ -219,225 +1194,15 @@ const ConfigurationLayout = (): React.JSX.Element => {
     fetchConfiguration,
     isCustomized,
     resetToDefault,
-  } = useConfiguration(selectedVersion || activeVersionName); // Pass version to hook
-
-  // Handle version selection
-  const handleVersionSelect = async (versionName: string): Promise<void> => {
-    logger.info('Selecting version:', versionName);
-    setSelectedVersion(versionName);
-    await fetchConfiguration(versionName); // Load selected version data into form
-  };
-
-  // Handle version selection for comparison
-  const handleVersionSelectForCompare = (versionName: string, selected: boolean): void => {
-    if (selected) {
-      setSelectedVersionsForCompare((prev) => [...prev, versionName]);
-    } else {
-      setSelectedVersionsForCompare((prev) => prev.filter((v) => v !== versionName));
-    }
-  };
-
-  // Version comparison state
-  const [showCompareModal, setShowCompareModal] = useState(false);
-  const [compareData, setCompareData] = useState<{ versions: string[]; configs: Record<string, Record<string, unknown>> } | null>(null);
-  const [_comparingVersions, setComparingVersions] = useState(false);
-
-  // Handle version comparison
-  const handleCompareVersions = async () => {
-    if (selectedVersionsForCompare.length < 2) return;
-
-    setComparingVersions(true);
-    try {
-      // Fetch raw configurations and merge them using same logic as fetchConfiguration
-      const configPromises = selectedVersionsForCompare.map(async (versionName) => {
-        const rawConfig = await fetchVersion(versionName);
-
-        // Parse the configs (same logic as fetchConfiguration)
-        let schemaObj = rawConfig.schema;
-        let defaultObj = rawConfig.default;
-        let customObj = rawConfig.custom;
-
-        // Parse schema if it's a string
-        if (typeof rawConfig.schema === 'string') {
-          schemaObj = parseConfigurationData(rawConfig.schema);
-        }
-
-        // Unwrap nested Schema object if present
-        if (schemaObj && (schemaObj as Record<string, unknown>).Schema) {
-          schemaObj = (schemaObj as Record<string, unknown>).Schema;
-        }
-
-        // Parse default config if it's a string
-        if (typeof rawConfig.default === 'string') {
-          defaultObj = parseConfigurationData(rawConfig.default);
-        }
-
-        // Parse custom config if it's a string
-        if (typeof rawConfig.custom === 'string' && rawConfig.custom) {
-          customObj = parseConfigurationData(rawConfig.custom);
-        } else if (!rawConfig.custom) {
-          customObj = {};
-        }
-
-        // Normalize boolean values (same as fetchConfiguration)
-        const normalizedDefaultObj = normalizeBooleans(defaultObj as Record<string, unknown>, schemaObj as ConfigSchema);
-        const normalizedCustomObj = normalizeBooleans(customObj as Record<string, unknown>, schemaObj as ConfigSchema);
-
-        // Return merged config (same as fetchConfiguration)
-        return deepMerge(normalizedDefaultObj ?? {}, normalizedCustomObj);
-      });
-
-      const configs = await Promise.all(configPromises);
-
-      // Create comparison data
-      const comparisonData = {
-        versions: selectedVersionsForCompare,
-        configs: configs.reduce<Record<string, Record<string, unknown>>>((acc, config, index) => {
-          acc[selectedVersionsForCompare[index]] = config as Record<string, unknown>;
-          return acc;
-        }, {}),
-      };
-
-      setCompareData(comparisonData);
-      setShowCompareModal(true);
-    } catch (err) {
-      console.error('Failed to fetch configurations for comparison:', err);
-    } finally {
-      setComparingVersions(false);
-    }
-  };
-
-  // Handle activate version
-  const handleActivateVersion = async (versionName: string, skipSyncConfirmation = false): Promise<void> => {
-    // Validate versionName
-    if (!versionName) {
-      console.error('Cannot activate version: versionName is null or undefined');
-      return;
-    }
-
-    // Check if BDA-enabled pattern and show confirmation for auto-sync to BDA (unless skipping)
-    if ((isPattern1 || mergedConfig?.use_bda) && !skipSyncConfirmation) {
-      setActivateVersionTarget(versionName);
-      setShowActivateVersionConfirmModal(true);
-      return;
-    }
-
-    // Direct activation for non-BDA or when skipping confirmation
-    await performActivateVersion(versionName);
-  };
-
-  // Perform the actual activation
-  const performActivateVersion = async (versionName: string): Promise<void> => {
-    if (!versionName) {
-      console.error('Cannot activate version: versionName is null or undefined');
-      return;
-    }
-
-    try {
-      await setActiveVersion(versionName);
-
-      // Small delay to ensure backend consistency before fetching config
-      await new Promise((resolve) => setTimeout(resolve, 500));
-
-      setSelectedVersion(versionName); // Select the activated version (useEffect will fetch config)
-    } catch (err) {
-      console.error('Failed to activate version:', err);
-    }
-  };
-
-  // Perform sync to BDA then activate version
-  const performSyncThenActivate = async (versionName: string): Promise<void> => {
-    if (!versionName) {
-      console.error('Cannot sync and activate: versionName is null or undefined');
-      return;
-    }
-
-    try {
-      // First sync to BDA
-      await handleSyncBdaIdp('idp_to_bda');
-      logger.debug(`Synced to BDA before activating version ${versionName}`);
-
-      // Then activate the version (but don't sync again since we just did)
-      await setActiveVersion(versionName);
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      setSelectedVersion(versionName);
-    } catch (err) {
-      console.error('Failed to sync and activate version:', err);
-    }
-  };
-
-  // Handle import as new version
-  const handleImportAsNewVersion = () => {
-    setImportError(null); // Clear any previous errors
-    setShowImportSourceModal(true);
-  };
-
-  // Handle creating new version from imported config
-  const handleCreateVersionFromImport = async () => {
-    if (!importedConfigForNewVersion) {
-      return;
-    }
-
-    try {
-      const versionName = newVersionName.trim() || 'New imported version';
-      const description = newVersionDescription.trim();
-
-      logger.info(`Creating version from ${importSource || 'unknown'}: ${versionName} with description: "${description}"`);
-      logger.info('Version creation params:', { versionName, description, hasConfig: !!importedConfigForNewVersion });
-
-      const result = await saveAsNewVersion(importedConfigForNewVersion, versionName, description);
-
-      if (!result.success) {
-        setImportError(result.error || 'Failed to create version from import');
-        return;
-      }
-
-      // Small delay to ensure backend consistency before fetching
-      await new Promise((resolve) => setTimeout(resolve, 500));
-
-      setSelectedVersion(versionName); // Highlight the new version in table
-      await fetchVersions();
-      logger.info(`Version ${versionName} created successfully from ${importSource}`);
-
-      // Force close modal after all operations complete
-      setImportedConfigForNewVersion(null);
-      setImportSource(null);
-      setNewVersionName('');
-      setNewVersionDescription('');
-      setShowImportSourceModal(false); // Also close import source modal
-    } catch (err) {
-      logger.error('Create version error:', err);
-      console.error('Create version error:', err);
-    }
-  };
-
-  // Handle delete versions
-  const handleDeleteVersions = async (versionNames: string[]): Promise<void> => {
-    try {
-      for (const versionName of versionNames) {
-        await deleteVersion(versionName, true); // Skip individual refresh
-      }
-      await fetchVersions(); // Single refresh after all deletions
-      setSelectedVersionsForCompare([]); // Clear selection
-
-      // If currently selected version was deleted, clear selection
-      if (selectedVersion && versionNames.includes(selectedVersion)) {
-        setSelectedVersion(null);
-      }
-    } catch (err) {
-      console.error('Failed to delete versions:', err);
-    }
-  };
+  } = useConfiguration(currentVersionName || null); // Pass version to hook
 
   const [formValues, setFormValues] = useState<Record<string, unknown>>({});
   const [jsonContent, setJsonContent] = useState('');
   const [yamlContent, setYamlContent] = useState('');
   const [isSaving, setIsSaving] = useState(false);
-  const [saveSuccess, setSaveSuccess] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [importSuccess, setImportSuccess] = useState(false);
   const [validationErrors, setValidationErrors] = useState<{ message: string; path?: string }[]>([]);
-  const [viewMode, setViewMode] = useState('form'); // Form view as default
+  const [viewMode, setViewMode] = useState<ViewMode>('form');
   const [showResetModal, setShowResetModal] = useState(false);
   const [showSaveAsDefaultModal, setShowSaveAsDefaultModal] = useState(false);
   const [showSaveAsVersionModal, setShowSaveAsVersionModal] = useState(false);
@@ -446,37 +1211,43 @@ const ConfigurationLayout = (): React.JSX.Element => {
   const [saveAsVersionError, setSaveAsVersionError] = useState<string | null>(null);
   const [showExportModal, setShowExportModal] = useState(false);
   const [exportFormat, setExportFormat] = useState('json');
-  const [exportFileName, setExportFileName] = useState(currentVersionName || 'configuration');
-  const [importError, setImportError] = useState<string | null>(null);
+  const [exportFileName, setExportFileName] = useState(currentVersionName || defaultExportFileName);
   const [extractionSchema, setExtractionSchema] = useState<unknown[] | null>(null);
   const [ruleSchema, setRuleSchema] = useState<unknown[] | null>(null);
-  const [showMigrationModal, setShowMigrationModal] = useState(false);
-  const [pendingImportConfig, setPendingImportConfig] = useState<Record<string, unknown> | null>(null);
-  const [pendingImportSource, setPendingImportSource] = useState<{ type: string; name: string } | null>(null); // Track import source for version naming
-
-  // Configuration Library state
-  const [showImportSourceModal, setShowImportSourceModal] = useState(false);
-
-  // ConfigBuilder tab state - lifted up to preserve across refreshes
-  const [configBuilderActiveTab, setConfigBuilderActiveTab] = useState('configuration');
+  const [highlightClassName, setHighlightClassName] = useState<string | null>(() => {
+    const hash = window.location.hash;
+    const params = new URLSearchParams(hash.split('?')[1] || '');
+    return params.get('highlight');
+  });
 
   // BDA/IDP Sync state
   const [syncingDirection, setSyncingDirection] = useState<string | null>(null); // Track which sync is running
   const [syncSuccess, setSyncSuccess] = useState(false);
-  const [syncSuccessMessage, setSyncSuccessMessage] = useState('');
-  const [syncError, setSyncError] = useState<string | null>(null);
+  // What a sync reported, kept unworded and worded where it is shown, so it follows a language switch.
+  const [syncSuccessMessage, setSyncSuccessMessage] = useState<SyncNote | null>(null);
+  const [syncError, setSyncError] = useState<SyncNote | null>(null);
+  const [bdaProjectCreating, setBdaProjectCreating] = useState(false); // Track if BDA project is being created
   const [showSyncToBdaConfirmModal, setShowSyncToBdaConfirmModal] = useState(false);
-  const [showActivateVersionConfirmModal, setShowActivateVersionConfirmModal] = useState(false);
-  const [activateVersionTarget, setActivateVersionTarget] = useState<string | null>(null); // Track which version to activate
 
   // BDA project selection modal state
-  const [bdaSyncMode, setBdaSyncMode] = useState<string>('create'); // 'linked', 'create', or 'existing'
-  const [bdaProjectArnInput, setBdaProjectArnInput] = useState('');
   const [showSyncFromBdaModal, setShowSyncFromBdaModal] = useState(false);
   const [syncFromBdaArnInput, setSyncFromBdaArnInput] = useState('');
   const [syncFromBdaMode, setSyncFromBdaMode] = useState<string>('replace'); // 'replace' or 'merge'
 
   const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
+  // Track URL tab param to prevent mergedConfig useEffect from overriding it
+  const urlTabParamRef = useRef<string | null>(null);
+
+  // The schema the form renders: every setting but the document classes, which the
+  // Document Schema tab edits. Memoised so the form's translation of it (issue #3061)
+  // runs when the schema changes, not on every render of this page.
+  const editorSchema = useMemo(
+    () => ({
+      ...schema,
+      properties: Object.fromEntries(Object.entries(schema?.properties || {}).filter(([key]) => !EDITOR_OMITTED_KEYS.includes(key))),
+    }),
+    [schema],
+  );
 
   // Compute whether there are unsaved changes by comparing formValues with mergedConfig
   const hasUnsavedChanges = useMemo(() => {
@@ -491,33 +1262,11 @@ const ConfigurationLayout = (): React.JSX.Element => {
     return formChanged || descriptionChanged;
   }, [formValues, mergedConfig, versionDescription, currentVersion?.description]);
 
-  // Warn user before leaving page with unsaved changes
-  // Both beforeunload (browser close/refresh) and hashchange (SPA navigation)
-  useEffect(() => {
-    const handleBeforeUnload = (e: BeforeUnloadEvent): void => {
-      if (hasUnsavedChanges) {
-        e.preventDefault();
-        e.returnValue = '';
-      }
-    };
-    const handleHashChange = (): void => {
-      // For SPA hash-based routing, intercept navigation when there are unsaved changes
-      if (hasUnsavedChanges) {
-        // eslint-disable-next-line no-alert
-        const confirmed = window.confirm('You have unsaved configuration changes. Are you sure you want to leave?');
-        if (!confirmed) {
-          // Restore the hash to the config page
-          window.history.pushState(null, '', `${window.location.pathname}#/documents/config`);
-        }
-      }
-    };
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    window.addEventListener('hashchange', handleHashChange);
-    return () => {
-      window.removeEventListener('beforeunload', handleBeforeUnload);
-      window.removeEventListener('hashchange', handleHashChange);
-    };
-  }, [hasUnsavedChanges]);
+  // Ask before tab close, an in-app link, or browser Back or Forward would lose the
+  // unsaved changes, on every attempt until they are saved or discarded. A
+  // `hashchange` listener could not: it fires after the router has already rendered
+  // the next page, so declining put the old URL back over a page that had gone.
+  useUnsavedChangesGuard(hasUnsavedChanges, intl.formatMessage(messages.unsavedChanges));
 
   // Discard unsaved changes by re-loading the current config from server
   const handleDiscardChanges = useCallback(async () => {
@@ -525,43 +1274,26 @@ const ConfigurationLayout = (): React.JSX.Element => {
     setVersionDescription(currentVersion?.description || '');
   }, [currentVersionName, currentVersion?.description, fetchConfiguration]);
 
-  // Hooks for configuration library
-  const { listConfigurations, getFile } = useConfigurationLibrary();
-  const { settings } = useSettingsContext();
+  // Blueprint sync actions are only relevant when this is a Blueprint-mode configuration.
+  const isBdaConfigActive = usesAwsBlueprints(mergedConfig) || usesAwsBlueprints(formValues);
+  // The service the saved profile selects: a sync runs on the saved configuration only.
+  const selectedBlueprintService = blueprintService(mergedConfig);
+  const selectedBlueprintServiceName = blueprintServiceName(selectedBlueprintService, intl);
 
-  // Helper function to map IDPPattern to directory name
-  const getPatternDirectory = (idpPattern: string | undefined): string | null => {
-    if (!idpPattern) return null;
+  // What the server refused about the routing table on the last save, for the Routing tab.
+  const routingServerError = routingRefusal(saveError);
 
-    // Handle "Unified" pattern
-    if (idpPattern.toLowerCase().includes('unified')) {
-      return 'unified';
-    }
+  // Explains, on hover, why the primary Save changes button is disabled for
+  // stack-managed / default versions (mirrors the button's disabled condition).
+  const saveChangesDisabledReason =
+    currentVersionName === 'default' || currentVersion?.managed === true
+      ? intl.formatMessage(pageMessages.stackManagedDisabledReason)
+      : undefined;
 
-    // Extract pattern number from string like "Pattern1 - Description" or "Pattern2 - Description"
-    const match = idpPattern.match(/Pattern(\d+)/i);
-    if (match) {
-      return `pattern-${match[1]}`;
-    }
-
-    return null;
-  };
-
-  // Helper function to detect legacy format
-  const isLegacyFormat = (config: Record<string, unknown>): boolean => {
-    if (!config || !config.classes || !Array.isArray(config.classes)) return false;
-    if (config.classes.length === 0) return false;
-
-    // Check if first class has legacy attributes format (array instead of object with properties)
-    const firstClass = config.classes[0];
-    return firstClass.attributes && Array.isArray(firstClass.attributes);
-  };
-
-  // Helper function to check if Pattern-1 is selected
-  const isPattern1 = (settings?.IDPPattern as string | undefined)?.includes('Pattern1');
-
-  // Rule Schema/Validation is available in all modes (Unified, Pattern2, etc.) - only excluded for Pattern1-only
-  const showRuleSchema = !isPattern1;
+  // `default` and the stack-managed profiles cannot be saved here, so their settings are
+  // shown read-only rather than as controls that respond and then cannot be kept; the
+  // read-only alert above the form says why and offers Save as Profile.
+  const canEditProfile = canWrite && !(currentVersionName === 'default' || currentVersion?.managed === true);
 
   // Initialize form values from merged config
   useEffect(() => {
@@ -573,8 +1305,16 @@ const ConfigurationLayout = (): React.JSX.Element => {
       setExtractionSchema(null);
       setRuleSchema(null);
 
-      // Switch to configuration tab when version changes to avoid stale schema display
-      setConfigBuilderActiveTab('configuration');
+      // Switch to configuration tab when version changes — unless a URL tab param was specified
+      // Check URL directly each time to handle async version loading (multiple mergedConfig updates)
+      const currentHash = window.location.hash;
+      const currentUrlParams = new URLSearchParams(currentHash.split('?')[1] || '');
+      const currentTabParam = currentUrlParams.get('tab');
+      if (currentTabParam) {
+        openTabParam(currentTabParam);
+      } else {
+        setConfigBuilderActiveTab('configuration');
+      }
 
       const formData = JSON.parse(JSON.stringify(mergedConfig));
       setFormValues(formData);
@@ -584,9 +1324,9 @@ const ConfigurationLayout = (): React.JSX.Element => {
         setExtractionSchema(mergedConfig.classes as unknown[]);
       }
 
-      // Initialize rule schema from config (stored in rule_classes field)
-      if (mergedConfig.rule_classes) {
-        setRuleSchema(mergedConfig.rule_classes as unknown[]);
+      // Initialize rule schema from config (stored in policy_classes field)
+      if (mergedConfig.policy_classes) {
+        setRuleSchema(mergedConfig.policy_classes as unknown[]);
       }
 
       // Set both JSON and YAML content
@@ -598,7 +1338,7 @@ const ConfigurationLayout = (): React.JSX.Element => {
         setYamlContent(yamlString);
       } catch (e) {
         console.error('Error converting to YAML:', e);
-        setYamlContent('# Error converting to YAML');
+        setYamlContent(intl.formatMessage(validationMessages.yamlConversionError));
       }
     }
   }, [mergedConfig]);
@@ -691,7 +1431,7 @@ const ConfigurationLayout = (): React.JSX.Element => {
     try {
       // Convert YAML to JSON object
       const parsedYaml = yaml.load(yamlString);
-      if (!parsedYaml) return [{ message: 'Empty or invalid YAML content' }];
+      if (!parsedYaml) return [{ message: intl.formatMessage(validationMessages.emptyYaml) }];
 
       // Perform schema validation manually
       const errors: { message: string }[] = [];
@@ -700,7 +1440,7 @@ const ConfigurationLayout = (): React.JSX.Element => {
       if (schema.required) {
         (schema.required as string[]).forEach((field) => {
           if ((parsedYaml as Record<string, unknown>)[field] === undefined) {
-            errors.push({ message: `Required field '${field}' is missing` });
+            errors.push({ message: intl.formatMessage(validationMessages.requiredMissing, { field }) });
           }
         });
       }
@@ -713,11 +1453,11 @@ const ConfigurationLayout = (): React.JSX.Element => {
           // Skip validation if value is undefined (already handled by required check)
           if (value === undefined) return;
 
-          // Skip deep validation for classes and rule_classes fields - they have their own complex JSON Schema structure
+          // Skip deep validation for classes and policy_classes fields - they have their own complex JSON Schema structure
           // Just check they're arrays if present
-          if (key === 'classes' || key === 'rule_classes') {
+          if (key === 'classes' || key === 'policy_classes') {
             if (!Array.isArray(value)) {
-              errors.push({ message: `Field '${key}' must be an array` });
+              errors.push({ message: intl.formatMessage(validationMessages.mustBeArray, { field: key }) });
             }
             return;
           }
@@ -728,7 +1468,7 @@ const ConfigurationLayout = (): React.JSX.Element => {
             // We'll accept any string or number, but we'll still validate constraints
             // if the value can be converted to a number
             if (typeof value !== 'number' && typeof value !== 'string') {
-              errors.push({ message: `Field '${key}' must be a number or a string` });
+              errors.push({ message: intl.formatMessage(validationMessages.mustBeNumberOrString, { field: key }) });
             } else {
               // Try to convert to number for constraint validation
               let numValue: number | undefined;
@@ -746,42 +1486,42 @@ const ConfigurationLayout = (): React.JSX.Element => {
               // Only check constraints if it's a valid number
               if (isValidNumber && numValue !== undefined) {
                 if (prop.minimum !== undefined && numValue < Number(prop.minimum)) {
-                  errors.push({ message: `Field '${key}' must be at least ${prop.minimum}` });
+                  errors.push({ message: intl.formatMessage(validationMessages.atLeast, { field: key, minimum: String(prop.minimum) }) });
                 }
                 if (prop.maximum !== undefined && numValue > Number(prop.maximum)) {
-                  errors.push({ message: `Field '${key}' must be at most ${prop.maximum}` });
+                  errors.push({ message: intl.formatMessage(validationMessages.atMost, { field: key, maximum: String(prop.maximum) }) });
                 }
               }
             }
           } else if (prop.type === 'string') {
             if (typeof value !== 'string') {
-              errors.push({ message: `Field '${key}' must be a string` });
+              errors.push({ message: intl.formatMessage(validationMessages.mustBeString, { field: key }) });
             } else {
               // Check string constraints
               if (prop.minLength !== undefined && value.length < Number(prop.minLength)) {
-                errors.push({ message: `Field '${key}' must be at least ${prop.minLength} characters` });
+                errors.push({ message: intl.formatMessage(validationMessages.minLength, { field: key, count: Number(prop.minLength) }) });
               }
               if (prop.maxLength !== undefined && value.length > Number(prop.maxLength)) {
-                errors.push({ message: `Field '${key}' must be at most ${prop.maxLength} characters` });
+                errors.push({ message: intl.formatMessage(validationMessages.maxLength, { field: key, count: Number(prop.maxLength) }) });
               }
               if (prop.pattern && !new RegExp(String(prop.pattern)).test(value)) {
-                errors.push({ message: `Field '${key}' does not match required pattern` });
+                errors.push({ message: intl.formatMessage(validationMessages.pattern, { field: key }) });
               }
             }
           } else if (prop.type === 'boolean') {
             if (typeof value !== 'boolean') {
-              errors.push({ message: `Field '${key}' must be a boolean` });
+              errors.push({ message: intl.formatMessage(validationMessages.mustBeBoolean, { field: key }) });
             }
           } else if (prop.type === 'array' || prop.type === 'list') {
             if (!Array.isArray(value)) {
-              errors.push({ message: `Field '${key}' must be an array` });
+              errors.push({ message: intl.formatMessage(validationMessages.mustBeArray, { field: key }) });
             } else {
               // Check array constraints
               if (prop.minItems !== undefined && value.length < Number(prop.minItems)) {
-                errors.push({ message: `Field '${key}' must have at least ${prop.minItems} items` });
+                errors.push({ message: intl.formatMessage(validationMessages.minItems, { field: key, count: Number(prop.minItems) }) });
               }
               if (prop.maxItems !== undefined && value.length > Number(prop.maxItems)) {
-                errors.push({ message: `Field '${key}' must have at most ${prop.maxItems} items` });
+                errors.push({ message: intl.formatMessage(validationMessages.maxItems, { field: key, count: Number(prop.maxItems) }) });
               }
 
               // Validate array items if schema is provided
@@ -795,18 +1535,26 @@ const ConfigurationLayout = (): React.JSX.Element => {
 
                       // Check if required
                       if (propItems.required && (propItems.required as string[]).includes(itemKey) && itemValue === undefined) {
-                        errors.push({ message: `Item ${index} in '${key}' is missing required field '${itemKey}'` });
+                        errors.push({
+                          message: intl.formatMessage(validationMessages.itemMissingField, { field: key, index, itemField: itemKey }),
+                        });
                       }
 
                       // Type validation for item properties
                       if (itemValue !== undefined) {
                         if (itemProp.type === 'string' && typeof itemValue !== 'string') {
-                          errors.push({ message: `Field '${itemKey}' in item ${index} of '${key}' must be a string` });
+                          errors.push({
+                            message: intl.formatMessage(validationMessages.itemFieldString, { field: key, index, itemField: itemKey }),
+                          });
                         } else if (itemProp.type === 'number' || itemProp.type === 'integer') {
                           // For YAML validation, we'll be more permissive
                           if (typeof itemValue !== 'number' && typeof itemValue !== 'string') {
                             errors.push({
-                              message: `Field '${itemKey}' in item ${index} of '${key}' must be a number or a string`,
+                              message: intl.formatMessage(validationMessages.itemFieldNumberOrString, {
+                                field: key,
+                                index,
+                                itemField: itemKey,
+                              }),
                             });
                           } else {
                             // Try to convert to number for constraint validation
@@ -830,7 +1578,12 @@ const ConfigurationLayout = (): React.JSX.Element => {
                               numValue < Number(itemProp.minimum)
                             ) {
                               errors.push({
-                                message: `Field '${itemKey}' in item ${index} of '${key}' must be ` + `at least ${itemProp.minimum}`,
+                                message: intl.formatMessage(validationMessages.itemFieldAtLeast, {
+                                  field: key,
+                                  index,
+                                  itemField: itemKey,
+                                  minimum: String(itemProp.minimum),
+                                }),
                               });
                             }
                             if (
@@ -840,22 +1593,29 @@ const ConfigurationLayout = (): React.JSX.Element => {
                               numValue > Number(itemProp.maximum)
                             ) {
                               errors.push({
-                                message: `Field '${itemKey}' in item ${index} of '${key}' must be ` + `at most ${itemProp.maximum}`,
+                                message: intl.formatMessage(validationMessages.itemFieldAtMost, {
+                                  field: key,
+                                  index,
+                                  itemField: itemKey,
+                                  maximum: String(itemProp.maximum),
+                                }),
                               });
                             }
                           }
                         } else if (itemProp.type === 'boolean' && typeof itemValue !== 'boolean') {
-                          errors.push({ message: `Field '${itemKey}' in item ${index} of '${key}' must be a boolean` });
+                          errors.push({
+                            message: intl.formatMessage(validationMessages.itemFieldBoolean, { field: key, index, itemField: itemKey }),
+                          });
                         }
                       }
                     });
                   } else if (propItems.type === 'string' && typeof item !== 'string') {
-                    errors.push({ message: `Item ${index} in '${key}' must be a string` });
+                    errors.push({ message: intl.formatMessage(validationMessages.itemString, { field: key, index }) });
                   } else if (propItems.type === 'number' || propItems.type === 'integer') {
                     // For YAML validation, we'll be more permissive
                     if (typeof item !== 'number' && typeof item !== 'string') {
                       errors.push({
-                        message: `Item ${index} in '${key}' must be a number or a string`,
+                        message: intl.formatMessage(validationMessages.itemNumberOrString, { field: key, index }),
                       });
                     } else {
                       // Try to convert to number for constraint validation
@@ -879,7 +1639,11 @@ const ConfigurationLayout = (): React.JSX.Element => {
                         numValue < Number((propItems as Record<string, unknown>).minimum)
                       ) {
                         errors.push({
-                          message: `Item ${index} in '${key}' must be at least ${(propItems as Record<string, unknown>).minimum}`,
+                          message: intl.formatMessage(validationMessages.itemAtLeast, {
+                            field: key,
+                            index,
+                            minimum: String((propItems as Record<string, unknown>).minimum),
+                          }),
                         });
                       }
                       if (
@@ -889,19 +1653,23 @@ const ConfigurationLayout = (): React.JSX.Element => {
                         numValue > Number((propItems as Record<string, unknown>).maximum)
                       ) {
                         errors.push({
-                          message: `Item ${index} in '${key}' must be at most ${(propItems as Record<string, unknown>).maximum}`,
+                          message: intl.formatMessage(validationMessages.itemAtMost, {
+                            field: key,
+                            index,
+                            maximum: String((propItems as Record<string, unknown>).maximum),
+                          }),
                         });
                       }
                     }
                   } else if (propItems?.type === 'boolean' && typeof item !== 'boolean') {
-                    errors.push({ message: `Item ${index} in '${key}' must be a boolean` });
+                    errors.push({ message: intl.formatMessage(validationMessages.itemBoolean, { field: key, index }) });
                   }
                 });
               }
             }
           } else if (prop.type === 'object') {
             if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-              errors.push({ message: `Field '${key}' must be an object` });
+              errors.push({ message: intl.formatMessage(validationMessages.mustBeObject, { field: key }) });
             } else if (prop.properties) {
               // Validate nested object properties
               Object.entries(prop.properties).forEach(([nestedKey]) => {
@@ -909,7 +1677,9 @@ const ConfigurationLayout = (): React.JSX.Element => {
 
                 // Check if required
                 if (prop.required && (prop.required as string[]).includes(nestedKey) && nestedValue === undefined) {
-                  errors.push({ message: `Object '${key}' is missing required field '${nestedKey}'` });
+                  errors.push({
+                    message: intl.formatMessage(validationMessages.objectMissingField, { field: key, nestedField: nestedKey }),
+                  });
                 }
               });
             }
@@ -917,14 +1687,16 @@ const ConfigurationLayout = (): React.JSX.Element => {
 
           // Check enum values
           if (prop.enum && !(prop.enum as unknown[]).includes(value)) {
-            errors.push({ message: `Field '${key}' must be one of: ${(prop.enum as string[]).join(', ')}` });
+            errors.push({
+              message: intl.formatMessage(validationMessages.oneOf, { field: key, values: (prop.enum as string[]).join(', ') }),
+            });
           }
         });
       }
 
       return errors;
     } catch (e) {
-      return [{ message: `Invalid YAML: ${(e as Error).message}` }];
+      return [{ message: intl.formatMessage(validationMessages.invalidYaml, { message: getErrorMessage(e, intl) }) }];
     }
   };
 
@@ -988,7 +1760,7 @@ const ConfigurationLayout = (): React.JSX.Element => {
 
       setValidationErrors([]);
     } catch (e) {
-      setValidationErrors([{ message: `Invalid JSON: ${(e as Error).message}` }]);
+      setValidationErrors([{ message: intl.formatMessage(validationMessages.invalidJson, { message: getErrorMessage(e, intl) }) }]);
     }
   };
 
@@ -1015,7 +1787,7 @@ const ConfigurationLayout = (): React.JSX.Element => {
         setValidationErrors([]);
       }
     } catch (e) {
-      setValidationErrors([{ message: `Invalid YAML: ${(e as Error).message}` }]);
+      setValidationErrors([{ message: intl.formatMessage(validationMessages.invalidYaml, { message: getErrorMessage(e, intl) }) }]);
     }
   };
 
@@ -1036,7 +1808,13 @@ const ConfigurationLayout = (): React.JSX.Element => {
       }
       return [];
     } catch (e) {
-      return [{ message: `Invalid ${viewMode.toUpperCase()}: ${(e as Error).message}` }];
+      return [
+        {
+          message: intl.formatMessage(validationMessages[viewMode === 'json' ? 'invalidJson' : 'invalidYaml'], {
+            message: getErrorMessage(e, intl),
+          }),
+        },
+      ];
     }
   };
 
@@ -1046,12 +1824,11 @@ const ConfigurationLayout = (): React.JSX.Element => {
 
     if (currentErrors.length > 0) {
       setValidationErrors(currentErrors);
-      setSaveError('Cannot save: Configuration contains validation errors');
+      setSaveError(intl.formatMessage(pageMessages.cannotSaveInvalid));
       return;
     }
 
     setIsSaving(true);
-    setSaveSuccess(false);
     setSaveError(null);
 
     try {
@@ -1246,8 +2023,12 @@ const ConfigurationLayout = (): React.JSX.Element => {
         console.log('DEBUG: About to compare formValues with mergedConfig:', {
           formValues,
           mergedConfig,
-          granularInFormValues: (formValues?.assessment as Record<string, unknown> | undefined)?.granular,
-          granularInMergedConfig: (mergedConfig?.assessment as Record<string, unknown> | undefined)?.granular,
+          granularInFormValues: (
+            (formValues?.extraction as Record<string, unknown> | undefined)?.confidence as Record<string, unknown> | undefined
+          )?.granular,
+          granularInMergedConfig: (
+            (mergedConfig?.extraction as Record<string, unknown> | undefined)?.confidence as Record<string, unknown> | undefined
+          )?.granular,
         });
         const differences = compareWithDefault(formValues, mergedConfig ?? {});
         console.log('DEBUG: Differences found by compareWithDefault:', differences);
@@ -1345,18 +2126,18 @@ const ConfigurationLayout = (): React.JSX.Element => {
           }
         }
 
-        // CRITICAL: Always include the current rule schema (rule_classes) if it exists OR is explicitly empty
+        // CRITICAL: Always include the current rule schema (policy_classes) if it exists OR is explicitly empty
         // This ensures empty arrays are saved (to wipe all rule classes) and prevents schema loss
-        if (formValues.rule_classes && Array.isArray(formValues.rule_classes)) {
-          builtObject.rule_classes = formValues.rule_classes;
-          console.log('DEBUG: Including rule schema (rule_classes) in save:', formValues.rule_classes);
+        if (formValues.policy_classes && Array.isArray(formValues.policy_classes)) {
+          builtObject.policy_classes = formValues.policy_classes;
+          console.log('DEBUG: Including rule schema (policy_classes) in save:', formValues.policy_classes);
         }
 
-        // CRITICAL: Always include the current rule schema (rule_classes) if it exists OR is explicitly empty
+        // CRITICAL: Always include the current rule schema (policy_classes) if it exists OR is explicitly empty
         // This ensures empty arrays are saved (to wipe all rule classes) and prevents schema loss
-        if (formValues.rule_classes && Array.isArray(formValues.rule_classes)) {
-          builtObject.rule_classes = formValues.rule_classes;
-          console.log('DEBUG: Including rule schema (rule_classes) in save:', formValues.rule_classes);
+        if (formValues.policy_classes && Array.isArray(formValues.policy_classes)) {
+          builtObject.policy_classes = formValues.policy_classes;
+          console.log('DEBUG: Including rule schema (policy_classes) in save:', formValues.policy_classes);
         }
 
         // CRITICAL: If there are no differences AND no schema changes AND no description changes, don't send update to backend
@@ -1364,8 +2145,7 @@ const ConfigurationLayout = (): React.JSX.Element => {
         const descriptionChanged = versionDescription !== (currentVersion?.description || '');
         if (Object.keys(builtObject).length === 0 && !descriptionChanged) {
           console.log('No changes detected, skipping save');
-          setSaveSuccess(true);
-          setTimeout(() => setSaveSuccess(false), 3000);
+          setSuccessMessage(intl.formatMessage(pageMessages.noChanges));
           return;
         }
 
@@ -1380,25 +2160,51 @@ const ConfigurationLayout = (): React.JSX.Element => {
       }
 
       console.log('Save parameters:', { currentVersionName, configToSave, versionDescription });
-      const success = await updateConfiguration(currentVersionName, configToSave, versionDescription);
+      // The server's reason for refusing the save (a hook-only profile that names a
+      // Bedrock model, a routing rule) is shown in the save's alert, above the editor,
+      // which stays as it is so the user can correct what it names.
+      let refusal: string | null = null;
+      const success = await updateConfiguration(currentVersionName, configToSave, versionDescription, {
+        onError: (message) => {
+          refusal = message;
+        },
+      });
 
       if (success) {
-        setSaveSuccess(true);
+        setSuccessMessage(intl.formatMessage(pageMessages[saveAsDefault ? 'savedAsDefault' : 'saved']));
         if (saveAsDefault) {
           setShowSaveAsDefaultModal(false);
         }
         // Refresh versions list after successful save
         await fetchVersions();
       } else {
-        setSaveError('Failed to save configuration. Please try again.');
+        setSaveError(refusal || intl.formatMessage(pageMessages.saveFailed));
       }
     } catch (err) {
       console.error('Save error:', err);
-      setSaveError(`Error: ${(err as Error).message}`);
+      setSaveError(intl.formatMessage(pageMessages.errorWithMessage, { message: getErrorMessage(err, intl) }));
     } finally {
       setIsSaving(false);
     }
   };
+
+  // Inline validation for the "save current edits as a new profile" name. The
+  // name is prefilled with `<profile>-copy`, which may already exist after the
+  // first copy — and saving onto an existing profile overwrites it, so the
+  // collision has to be caught before the user clicks Save, not after.
+  const saveAsVersionNameError = useMemo(() => {
+    const name = saveAsVersionName.trim();
+    if (!name) return '';
+    if (!/^[a-zA-Z0-9._-]+$/.test(name)) {
+      return intl.formatMessage(pageMessages.nameInvalidChars);
+    }
+    if (name.length > 50) return intl.formatMessage(pageMessages.nameTooLong);
+    if (name === 'default') return intl.formatMessage(pageMessages.nameReserved);
+    if (versions.some((v) => v.versionName === name)) {
+      return intl.formatMessage(pageMessages.nameTaken, { name });
+    }
+    return createAbility.nameError(name);
+  }, [saveAsVersionName, versions, createAbility, intl]);
 
   const handleSaveAsVersion = async () => {
     // Validate content before saving
@@ -1406,36 +2212,47 @@ const ConfigurationLayout = (): React.JSX.Element => {
 
     if (currentErrors.length > 0) {
       setValidationErrors(currentErrors);
-      setSaveError('Cannot save: Configuration contains validation errors');
+      setSaveError(intl.formatMessage(pageMessages.cannotSaveInvalid));
       return;
     }
 
     setIsSaving(true);
-    setSaveSuccess(false);
     setSaveError(null);
 
     try {
       // Send merged config like "Save as default" - ensures all fields are captured
       const builtObject = deepMerge(customConfig || {}, formValues);
 
-      const result = await saveAsNewVersion(builtObject, saveAsVersionName, saveAsVersionDescription);
+      // `copyOf` names the open profile. The server checks it is within the caller's
+      // scope, judges the copy's routing rules against that profile's (an Author may
+      // not change them, and would otherwise be refused for differing from
+      // `default`'s), and relaxes the save checks only when the routing section is
+      // that profile's unchanged (#2365, #2366).
+      const result = await saveAsNewVersion({ ...builtObject, copyOf: currentVersionName }, saveAsVersionName, saveAsVersionDescription);
 
       if (result.success) {
-        setSaveSuccess(true);
+        // Replaces the save's own message, so its warnings are repeated here.
+        setSuccessMessage(
+          [
+            intl.formatMessage(pageMessages.savedAsProfile, { name: saveAsVersionName }),
+            ...(result.warnings ?? []).map((w) => describeServerText(w, intl)),
+          ].join(' '),
+        );
         setShowSaveAsVersionModal(false);
         setSaveAsVersionName('');
         setSaveAsVersionDescription('');
 
         // Select the new version and refresh
-        setSelectedVersion(saveAsVersionName);
+        // Open the new profile, which holds these edits now, so there is nothing to confirm leaving.
+        navigate(configurationProfilePath(saveAsVersionName));
         await fetchVersions();
         await fetchConfiguration(saveAsVersionName);
       } else {
-        setSaveAsVersionError(result.error || 'Failed to save as version. Please try again.');
+        setSaveAsVersionError(result.error || intl.formatMessage(pageMessages.saveAsFailed));
       }
     } catch (err) {
       console.error('Save as version error:', err);
-      setSaveError(`Error: ${(err as Error).message}`);
+      setSaveError(intl.formatMessage(pageMessages.errorWithMessage, { message: getErrorMessage(err, intl) }));
     } finally {
       setIsSaving(false);
     }
@@ -1457,7 +2274,7 @@ const ConfigurationLayout = (): React.JSX.Element => {
 
       setValidationErrors([]);
     } catch (e) {
-      setValidationErrors([{ message: `Error converting form values to JSON: ${(e as Error).message}` }]);
+      setValidationErrors([{ message: intl.formatMessage(validationMessages.formToJson, { message: getErrorMessage(e, intl) }) }]);
     }
   };
 
@@ -1481,7 +2298,6 @@ const ConfigurationLayout = (): React.JSX.Element => {
 
   const handleResetAllToDefault = async () => {
     setIsSaving(true);
-    setSaveSuccess(false);
     setSaveError(null);
 
     try {
@@ -1490,76 +2306,83 @@ const ConfigurationLayout = (): React.JSX.Element => {
       const success = await updateConfiguration(currentVersionName, { resetToDefault: true });
 
       if (success) {
-        setSaveSuccess(true);
+        setSuccessMessage(intl.formatMessage(pageMessages.resetDone));
         setShowResetModal(false);
         // Refresh to show the restored default configuration
         await fetchConfiguration(currentVersionName);
         // Reset description to current version's description
         setVersionDescription(currentVersion?.description || '');
+        // A reset can turn the profile's hook-only setting off, which the app reads from the list.
+        await fetchVersions();
       } else {
-        setSaveError('Failed to reset configuration. Please try again.');
+        setSaveError(intl.formatMessage(pageMessages.resetFailed));
       }
     } catch (err) {
       console.error('Reset error:', err);
-      setSaveError(`Error: ${(err as Error).message}`);
+      setSaveError(intl.formatMessage(pageMessages.errorWithMessage, { message: getErrorMessage(err, intl) }));
     } finally {
       setIsSaving(false);
     }
   };
 
   // Handler for BDA/IDP sync with direction support and optional BDA project ARN
-  const handleSyncBdaIdp = async (direction = 'bidirectional', bdaProjectArn?: string, syncMode = 'replace'): Promise<void> => {
+  // Handler for BDA/IDP sync with direction support and optional BDA project ARN
+  const handleSyncBdaIdp = async (
+    direction: BdaSyncDirection = 'bidirectional',
+    bdaProjectArn?: string,
+    syncMode = 'replace',
+  ): Promise<void> => {
     setSyncingDirection(direction);
     setSyncSuccess(false);
-    setSyncSuccessMessage('');
+    setSyncSuccessMessage(null);
     setSyncError(null);
 
     try {
       logger.debug(`Starting BDA/IDP sync with direction: ${direction}, mode: ${syncMode}, bdaProjectArn: ${bdaProjectArn || 'auto'}...`);
 
-      // Build variables - always pass saveArn: true to persist the project ARN
-      const variables: Record<string, unknown> = {
-        versionName: currentVersionName,
-        direction,
-        syncMode,
-        saveArn: true,
-      };
-      if (bdaProjectArn) {
-        variables.bdaProjectArn = bdaProjectArn;
+      // Check if BDA project ARN exists before syncing (for new projects)
+      const hadBdaProject = currentVersion?.bdaProjectArn;
+
+      // If syncing to BDA and no project existed, show creating status BEFORE the sync call
+      // This provides user feedback while waiting for backend to create and save ARN
+      if (direction === 'idp_to_bda' && !hadBdaProject) {
+        setBdaProjectCreating(true);
       }
 
-      const result = await client.graphql({
-        query: syncBdaIdp,
-        variables,
-      });
+      const response = await requestBdaSync({ versionName: currentVersionName, direction, syncMode, bdaProjectArn });
 
-      logger.debug('Sync API response:', result);
-
-      const response = result.data.syncBdaIdp;
+      logger.debug('Sync API response:', response);
 
       if (response?.success) {
         setSyncSuccess(true);
-        const directionLabel =
-          (
-            {
-              bda_to_idp: 'from BDA to IDP',
-              idp_to_bda: 'from IDP to BDA',
-              bidirectional: 'bidirectionally',
-            } as Record<string, string>
-          )[direction] || direction;
-        setSyncSuccessMessage(String(response.message || `Document classes have been synchronized ${directionLabel}.`));
+        const syncedMessage = {
+          bda_to_idp: blueprintMessages.syncedFrom,
+          idp_to_bda: blueprintMessages.syncedTo,
+          bidirectional: blueprintMessages.syncedBoth,
+        }[direction];
+        setSyncSuccessMessage(response.message ? { text: String(response.message) } : { said: syncedMessage });
 
         // If there are partial failures, also show the error details
         const syncErr = response.error;
         if (syncErr && syncErr.type === 'PARTIAL_SYNC_ERROR') {
           // Show both success and error for partial failures
           setTimeout(() => {
-            setSyncError(syncErr.message ?? null);
+            setSyncError(syncErr.message ? { text: syncErr.message } : null);
           }, 100); // Small delay to show success first
         }
 
         // Refresh configuration to show any new classes
         await fetchConfiguration(currentVersionName);
+
+        // Refresh versions list to update BDA project ARN metadata
+        await fetchVersions();
+
+        // If we showed creating status, keep it visible for a moment then clear
+        if (direction === 'idp_to_bda' && !hadBdaProject) {
+          // Small delay to ensure state updates complete and user sees the status
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+          setBdaProjectCreating(false);
+        }
 
         // Only auto-dismiss if there are no warnings in the message
         // Warnings indicate BDA limitations that users should read
@@ -1567,18 +2390,20 @@ const ConfigurationLayout = (): React.JSX.Element => {
         if (!hasWarnings) {
           setTimeout(() => {
             setSyncSuccess(false);
-            setSyncSuccessMessage('');
+            setSyncSuccessMessage(null);
           }, 5000);
         }
         logger.debug('BDA/IDP sync completed successfully');
       } else {
-        const errorMsg = String(response?.error?.message || response?.message || 'Sync operation failed');
-        setSyncError(errorMsg);
-        logger.error('Sync failed:', errorMsg);
+        const serverText = response?.error?.message || response?.message;
+        setSyncError(serverText ? { text: String(serverText) } : { said: pageMessages.syncFailed });
+        setBdaProjectCreating(false); // Clear creating status on error
+        logger.error('Sync failed:', serverText ?? 'no reason given');
       }
     } catch (err) {
       logger.error('Sync error:', err);
-      setSyncError(`Sync failed: ${(err as Error).message}`);
+      setSyncError({ cause: err });
+      setBdaProjectCreating(false); // Clear creating status on error
     } finally {
       setSyncingDirection(null);
     }
@@ -1611,187 +2436,42 @@ const ConfigurationLayout = (): React.JSX.Element => {
       URL.revokeObjectURL(url);
       setShowExportModal(false);
     } catch (err) {
-      setSaveError(`Export failed: ${(err as Error).message}`);
+      setSaveError(intl.formatMessage(pageMessages.exportFailed, { message: getErrorMessage(err, intl) }));
     }
   };
 
-  const handleImport = (event: React.ChangeEvent<HTMLInputElement>): void => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = async (e) => {
-      try {
-        setImportError(null);
-        const content = e.target?.result as string;
-
-        const importedConfig = file.name.endsWith('.yaml') || file.name.endsWith('.yml') ? yaml.load(content) : JSON.parse(content);
-
-        if (importedConfig && typeof importedConfig === 'object') {
-          // Check if config is in legacy format
-          if (isLegacyFormat(importedConfig)) {
-            // Show migration modal and store config for later
-            setPendingImportConfig(importedConfig);
-            setPendingImportSource({ type: 'file', name: file.name });
-            setShowMigrationModal(true);
-          } else {
-            // Set imported config for new version creation
-            setImportedConfigForNewVersion(importedConfig);
-            setImportSource('file');
-            const baseName = file.name.replace(/\.(json|yaml|yml)$/, '');
-            setNewVersionName(baseName);
-            setNewVersionDescription('');
-          }
-        } else {
-          setImportError('Invalid configuration file format');
-        }
-      } catch (err) {
-        setImportError(`Import failed: ${(err as Error).message}`);
-      }
-    };
-    reader.readAsText(file);
-    // Clear the input value to allow re-importing the same file
-    event.target.value = '';
-  };
-
-  const handleMigrationConfirm = async () => {
-    if (!pendingImportConfig || !pendingImportSource) return;
-
-    // Generate version name based on import source
-    let baseName;
-    if (pendingImportSource.type === 'file') {
-      baseName = pendingImportSource.name.replace(/\.(json|yaml|yml)$/, '');
-    } else {
-      baseName = pendingImportSource.name.split('/').pop() ?? pendingImportSource.name;
-    }
-
-    // Set up for new version creation with migration
-    setImportedConfigForNewVersion(pendingImportConfig);
-    setImportSource('migration');
-    setNewVersionName(baseName);
-    setNewVersionDescription('Migrated from legacy format');
-    setShowMigrationModal(false);
-    setPendingImportConfig(null);
-    setPendingImportSource(null);
-  };
-
-  const handleMigrationCancel = () => {
-    setShowMigrationModal(false);
-    setPendingImportConfig(null);
-    setPendingImportSource(null);
-  };
-
-  // Handler for Import button click - show source selection modal
-  // NOTE: Original JS referenced out-of-scope variables; fixed during TS migration
-  const _handleImportClick = () => {
-    setShowImportSourceModal(true);
-  };
-
-  // Handler for local file import
-  const handleLocalFileImport = () => {
-    document.getElementById('import-file')?.click();
-  };
-
-  // Handler for library import
-  const handleLibraryImport = async () => {
-    setLibraryLoading(true);
-
-    try {
-      const patternDir = getPatternDirectory(settings?.IDPPattern as string | undefined);
-      if (!patternDir) {
-        setImportError('Pattern not configured in settings');
-        setLibraryLoading(false);
-        return;
-      }
-
-      const configs = await listConfigurations(patternDir);
-      setLibraryConfigs(configs as LibraryConfigItem[]);
-      setShowImportSourceModal(false);
-      setShowLibraryBrowserModal(true);
-    } catch (err) {
-      setImportError(`Failed to load library: ${(err as Error).message}`);
-    } finally {
-      setLibraryLoading(false);
-    }
-  };
-
-  // Handler for selecting a library config
-  const handleSelectLibraryConfig = async (config: LibraryConfigItem): Promise<void> => {
-    setSelectedLibraryConfig(config);
-
-    if (config.hasReadme) {
-      // Fetch and show README
-      const patternDir = getPatternDirectory(settings?.IDPPattern as string | undefined);
-      if (!patternDir) return;
-      const file = await getFile(patternDir, config.name, 'README.md');
-
-      if (file) {
-        setReadmeContent(file.content);
-        setShowLibraryBrowserModal(false);
-        setShowReadmeModal(true);
-      } else {
-        // No README or error, import directly
-        await importFromLibrary(config);
-      }
-    } else {
-      // No README, import directly
-      await importFromLibrary(config);
-    }
-  };
-
-  // Handler to import configuration from library
-  const importFromLibrary = async (config: LibraryConfigItem): Promise<void> => {
-    setShowReadmeModal(false);
-    setShowLibraryBrowserModal(false);
-
-    try {
-      const patternDir = getPatternDirectory(settings?.IDPPattern as string | undefined);
-      if (!patternDir) {
-        setImportError('Pattern not configured in settings');
-        return;
-      }
-
-      // Use the detected file type from the config object
-      const fileName = config.configFileType === 'json' ? 'config.json' : 'config.yaml';
-      logger.debug('Importing from library:', { patternDir, configName: config.name, fileName });
-      const file = await getFile(patternDir, config.name, fileName);
-
-      if (!file) {
-        setImportError(`Failed to load configuration file: ${patternDir}/${config.name}/${fileName}`);
-        return;
-      }
-
-      // Parse based on file type
-      const importedConfig = fileName.endsWith('.json') ? JSON.parse(file.content) : yaml.load(file.content);
-
-      if (importedConfig && typeof importedConfig === 'object') {
-        // Check if config is in legacy format
-        if (isLegacyFormat(importedConfig)) {
-          setPendingImportConfig(importedConfig);
-          setPendingImportSource({ type: 'library', name: config.name });
-          setShowMigrationModal(true);
-        } else {
-          // Set imported config for new version creation
-          setImportedConfigForNewVersion(importedConfig);
-          setImportSource('library');
-          const baseName = config.name.split('/').pop() ?? config.name;
-          setNewVersionName(baseName);
-          setNewVersionDescription('');
-        }
-      } else {
-        setImportError('Invalid configuration format');
-      }
-    } catch (err) {
-      setImportError(`Import failed: ${(err as Error).message}`);
-    }
-  };
+  // A link to a profile that does not exist, or that this user's scope does not include
+  // (the list holds only the profiles in scope). The stack-managed default always exists.
+  const profileMissing =
+    versionsLoaded && !versionsError && currentVersionName !== 'default' && !versions.some((v) => v.versionName === currentVersionName);
+  if (profileMissing) {
+    return (
+      <Container header={<Header variant="h1">{intl.formatMessage(messages.profileHeader, { profile: currentVersionName })}</Header>}>
+        <Alert
+          type="error"
+          header={intl.formatMessage(messages.notFoundHeader)}
+          action={<Button href={`#${CONFIGURATION_PATH}`}>{intl.formatMessage(messages.backToProfiles)}</Button>}
+        >
+          {intl.formatMessage(messages.notFoundBody, { profile: currentVersionName })}
+        </Alert>
+      </Container>
+    );
+  }
 
   if (loading) {
     return (
-      <Container header={<Header variant="h2">Configuration</Header>}>
+      <Container
+        header={
+          <Header variant="h2">
+            <FormattedMessage {...pageMessages.pageHeader} />
+          </Header>
+        }
+      >
         <Box textAlign="center" padding="l">
           <Spinner size="large" />
-          <Box padding="s">Loading configuration...</Box>
+          <Box padding="s">
+            <FormattedMessage {...pageMessages.loading} />
+          </Box>
         </Box>
       </Container>
     );
@@ -1799,13 +2479,19 @@ const ConfigurationLayout = (): React.JSX.Element => {
 
   if (error) {
     return (
-      <Container header={<Header variant="h2">Configuration</Header>}>
-        <Alert type="error" header="Error loading configuration">
+      <Container
+        header={
+          <Header variant="h2">
+            <FormattedMessage {...pageMessages.pageHeader} />
+          </Header>
+        }
+      >
+        <Alert type="error" header={intl.formatMessage(pageMessages.loadErrorHeader)}>
           <SpaceBetween size="s">
             <div>{error}</div>
             <Box>
               <Button {...({ onClick: fetchConfiguration } as Record<string, unknown>)} variant="primary">
-                Retry
+                <FormattedMessage {...pageMessages.retry} />
               </Button>
             </Box>
           </SpaceBetween>
@@ -1816,13 +2502,21 @@ const ConfigurationLayout = (): React.JSX.Element => {
 
   if (!schema || !mergedConfig) {
     return (
-      <Container header={<Header variant="h2">Configuration</Header>}>
-        <Alert type="error" header="Configuration not available">
+      <Container
+        header={
+          <Header variant="h2">
+            <FormattedMessage {...pageMessages.pageHeader} />
+          </Header>
+        }
+      >
+        <Alert type="error" header={intl.formatMessage(pageMessages.unavailableHeader)}>
           <SpaceBetween size="s">
-            <div>Unable to load configuration schema or values.</div>
+            <div>
+              <FormattedMessage {...pageMessages.unavailableBody} />
+            </div>
             <Box>
               <Button {...({ onClick: fetchConfiguration } as Record<string, unknown>)} variant="primary">
-                Retry
+                <FormattedMessage {...pageMessages.retry} />
               </Button>
             </Box>
           </SpaceBetween>
@@ -1831,62 +2525,65 @@ const ConfigurationLayout = (): React.JSX.Element => {
     );
   }
 
+  const sayNote = (note: SyncNote): string =>
+    'text' in note
+      ? describeServerText(note.text, intl)
+      : 'said' in note
+        ? intl.formatMessage(note.said)
+        : describeApiError(note.cause, messages.syncAction, intl);
+  const syncErrorText = syncError ? sayNote(syncError) : '';
+
   return (
     <SpaceBetween size="s">
-      {/* Configuration Versions Table */}
-      <ExpandableSection
-        headerText="Configuration Versions"
-        headingTagOverride="h1"
-        expanded={versionsTableExpanded}
-        onChange={({ detail }) => setVersionsTableExpanded(detail.expanded)}
-      >
-        <ConfigurationVersionsTable
-          versions={versions}
-          loading={versionsLoading}
-          onVersionSelect={handleVersionSelect}
-          selectedVersionsForCompare={selectedVersionsForCompare}
-          currentlyOpenVersion={selectedVersion || activeVersionName}
-          onVersionSelectForCompare={handleVersionSelectForCompare}
-          onCompareVersions={handleCompareVersions}
-          onActivateVersion={handleActivateVersion}
-          onDeleteVersions={handleDeleteVersions}
-          onImportAsNewVersion={handleImportAsNewVersion}
-          isAdmin={isAdmin}
+      {historyProfile && (
+        <ConfigRevisionHistoryPanel
+          profileName={historyProfile}
+          adminOnly={historyProfile === 'default' || currentVersion?.managed === true}
+          visible={historyProfile !== null}
+          onDismiss={() => setHistoryProfile(null)}
+          onRestored={() => {
+            // The restored configuration is now the profile's current one, so reload the
+            // editor and the profile list (revision counters moved).
+            fetchVersions();
+            fetchConfiguration(currentVersionName);
+          }}
         />
-      </ExpandableSection>
+      )}
 
       <Modal
         visible={showResetModal}
         onDismiss={() => setShowResetModal(false)}
-        header="Reset All to Default"
+        header={intl.formatMessage(pageMessages.resetHeader)}
         footer={
           <Box float="right">
             <SpaceBetween direction="horizontal" size="xs">
               <Button variant="link" onClick={() => setShowResetModal(false)}>
-                Cancel
+                <FormattedMessage {...pageMessages.cancel} />
               </Button>
               <Button variant="primary" onClick={handleResetAllToDefault} loading={isSaving}>
-                Reset
+                <FormattedMessage {...pageMessages.resetConfirm} />
               </Button>
             </SpaceBetween>
           </Box>
         }
       >
-        <Box variant="span">Are you sure you want to reset all configuration settings to default values? This action cannot be undone.</Box>
+        <Box variant="span">
+          <FormattedMessage {...pageMessages.resetBody} />
+        </Box>
       </Modal>
 
       <Modal
         visible={showSaveAsDefaultModal}
         onDismiss={() => setShowSaveAsDefaultModal(false)}
-        header="Save as New Default"
+        header={intl.formatMessage(pageMessages.saveDefaultHeader)}
         footer={
           <Box float="right">
             <SpaceBetween direction="horizontal" size="xs">
               <Button variant="link" onClick={() => setShowSaveAsDefaultModal(false)}>
-                Cancel
+                <FormattedMessage {...pageMessages.cancel} />
               </Button>
               <Button variant="primary" onClick={() => handleSave(true)} loading={isSaving}>
-                Save as Default
+                <FormattedMessage {...pageMessages.saveDefaultConfirm} />
               </Button>
             </SpaceBetween>
           </Box>
@@ -1894,12 +2591,10 @@ const ConfigurationLayout = (): React.JSX.Element => {
       >
         <SpaceBetween direction="vertical" size="m">
           <Box variant="span">
-            Are you sure you want to save the current configuration as the new default? This will replace the existing default configuration
-            and cannot be undone.
+            <FormattedMessage {...pageMessages.saveDefaultBody} />
           </Box>
-          <Alert type="warning" header="Important: Version upgrade considerations">
-            The default configuration may be overwritten when you update the solution to a new version. We recommend using the Export button
-            to download and save your configuration so you can easily restore it after an upgrade if needed.
+          <Alert type="warning" header={intl.formatMessage(pageMessages.upgradeWarningHeader)}>
+            <FormattedMessage {...pageMessages.upgradeWarningBody} />
           </Alert>
         </SpaceBetween>
       </Modal>
@@ -1907,15 +2602,20 @@ const ConfigurationLayout = (): React.JSX.Element => {
       <Modal
         visible={showSaveAsVersionModal}
         onDismiss={() => setShowSaveAsVersionModal(false)}
-        header="Save as New Version"
+        header={intl.formatMessage(pageMessages.saveAsProfileHeader)}
         footer={
           <Box float="right">
             <SpaceBetween direction="horizontal" size="xs">
               <Button variant="link" onClick={() => setShowSaveAsVersionModal(false)}>
-                Cancel
+                <FormattedMessage {...pageMessages.cancel} />
               </Button>
-              <Button variant="primary" onClick={handleSaveAsVersion} loading={isSaving} disabled={!saveAsVersionName.trim()}>
-                Save as Version
+              <Button
+                variant="primary"
+                onClick={handleSaveAsVersion}
+                loading={isSaving}
+                disabled={!saveAsVersionName.trim() || !!saveAsVersionNameError}
+              >
+                <FormattedMessage {...pageMessages.saveAsProfile} />
               </Button>
             </SpaceBetween>
           </Box>
@@ -1923,34 +2623,40 @@ const ConfigurationLayout = (): React.JSX.Element => {
       >
         <SpaceBetween size="m">
           {saveAsVersionError && (
-            <Alert type="error" dismissible onDismiss={() => setSaveAsVersionError(null)} header="Error">
+            <Alert
+              type="error"
+              dismissible
+              onDismiss={() => setSaveAsVersionError(null)}
+              header={intl.formatMessage(pageMessages.errorHeader)}
+            >
               {saveAsVersionError}
             </Alert>
           )}
+          <Alert type="info">
+            <FormattedMessage {...pageMessages.saveAsProfileInfo} values={{ profile: currentVersionName, strong }} />
+          </Alert>
           <FormField
-            label="Version Name"
-            description="Enter a unique name for this configuration version"
-            errorText={
-              saveAsVersionName && !/^[a-zA-Z0-9_-]+$/.test(saveAsVersionName)
-                ? 'Version name can only contain letters, numbers, hyphens, and underscores'
-                : ''
-            }
+            label={intl.formatMessage(pageMessages.profileNameLabel)}
+            description={createAbility.hint ?? intl.formatMessage(pageMessages.profileNameHint)}
+            errorText={saveAsVersionNameError}
           >
             <Input
               value={saveAsVersionName}
               onChange={({ detail }) => setSaveAsVersionName(detail.value)}
-              placeholder="e.g., my-custom-config"
+              placeholder={intl.formatMessage(pageMessages.profileNamePlaceholder)}
             />
           </FormField>
           <FormField
-            label="Version Description (Optional)"
-            description="Optional description for this version (max 200 characters)"
-            errorText={saveAsVersionDescription && saveAsVersionDescription.length > 200 ? 'Description cannot exceed 200 characters' : ''}
+            label={intl.formatMessage(pageMessages.descriptionLabel)}
+            description={intl.formatMessage(pageMessages.descriptionHint)}
+            errorText={
+              saveAsVersionDescription && saveAsVersionDescription.length > 200 ? intl.formatMessage(pageMessages.descriptionTooLong) : ''
+            }
           >
             <Input
               value={saveAsVersionDescription}
               onChange={({ detail }) => setSaveAsVersionDescription(detail.value)}
-              placeholder="Enter a description for this version..."
+              placeholder={intl.formatMessage(pageMessages.descriptionPlaceholder)}
             />
           </FormField>
         </SpaceBetween>
@@ -1959,22 +2665,22 @@ const ConfigurationLayout = (): React.JSX.Element => {
       <Modal
         visible={showExportModal}
         onDismiss={() => setShowExportModal(false)}
-        header="Export Configuration"
+        header={intl.formatMessage(pageMessages.exportHeader)}
         footer={
           <Box float="right">
             <SpaceBetween direction="horizontal" size="xs">
               <Button variant="link" onClick={() => setShowExportModal(false)}>
-                Cancel
+                <FormattedMessage {...pageMessages.cancel} />
               </Button>
               <Button variant="primary" onClick={handleExport}>
-                Export
+                <FormattedMessage {...pageMessages.exportConfirm} />
               </Button>
             </SpaceBetween>
           </Box>
         }
       >
         <SpaceBetween direction="vertical" size="l">
-          <FormField label="File format">
+          <FormField label={intl.formatMessage(pageMessages.fileFormatLabel)}>
             <RadioGroup
               value={exportFormat}
               onChange={({ detail }) => setExportFormat(detail.value)}
@@ -1984,156 +2690,30 @@ const ConfigurationLayout = (): React.JSX.Element => {
               ]}
             />
           </FormField>
-          <FormField label="File name">
+          <FormField label={intl.formatMessage(pageMessages.fileNameLabel)}>
             <Input
               value={exportFileName}
               onChange={({ detail }) => setExportFileName(detail.value)}
-              placeholder={currentVersionName || 'configuration'}
+              placeholder={currentVersionName || intl.formatMessage(pageMessages.fileNamePlaceholder)}
             />
           </FormField>
         </SpaceBetween>
       </Modal>
 
       <Modal
-        visible={showMigrationModal}
-        onDismiss={handleMigrationCancel}
-        header="Configuration Migration Required"
+        visible={showPromptPreview}
+        onDismiss={() => setShowPromptPreview(false)}
+        size="max"
+        header={intl.formatMessage(messages.previewPrompts)}
         footer={
           <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={handleMigrationCancel}>
-                Cancel
-              </Button>
-              <Button variant="primary" onClick={handleMigrationConfirm} loading={isSaving}>
-                Save and Migrate
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween direction="vertical" size="m">
-          <Box variant="span">
-            The configuration file you are importing uses a legacy format that needs to be migrated to the current JSON Schema format.
-          </Box>
-          <Alert type="info" header="What will happen">
-            <ul>
-              <li>The configuration will be automatically converted to the new format</li>
-              <li>All your settings and document classes will be preserved</li>
-              <li>The migrated configuration will be saved to the database</li>
-              <li>You can review the changes after migration</li>
-            </ul>
-          </Alert>
-          <Box variant="span">
-            Click &quot;Save and Migrate&quot; to proceed with the migration, or &quot;Cancel&quot; to abort the import.
-          </Box>
-        </SpaceBetween>
-      </Modal>
-
-      {/* Import Source Selection Modal */}
-      <Modal
-        visible={showImportSourceModal}
-        onDismiss={() => {
-          setImportError(null);
-          setShowImportSourceModal(false);
-        }}
-        header="Import as New Version"
-        footer={
-          <Box float="right">
-            <Button variant="link" onClick={() => setShowImportSourceModal(false)}>
-              Cancel
+            <Button variant="primary" onClick={() => setShowPromptPreview(false)}>
+              <FormattedMessage {...messages.previewPromptsClose} />
             </Button>
           </Box>
         }
       >
-        <SpaceBetween size="l">
-          <Button variant="primary" onClick={handleLocalFileImport} iconName="upload" fullWidth>
-            Import from Local File
-          </Button>
-          <Button variant="normal" onClick={handleLibraryImport} iconName="folder" fullWidth loading={libraryLoading}>
-            Import from Configuration Library
-          </Button>
-        </SpaceBetween>
-      </Modal>
-
-      {/* Configuration Library Browser Modal */}
-      <Modal
-        visible={showLibraryBrowserModal}
-        onDismiss={() => setShowLibraryBrowserModal(false)}
-        header={`Configuration Library - ${(settings?.IDPPattern as string) || 'Pattern'}`}
-        size="large"
-        footer={
-          <Box float="right">
-            <Button variant="link" onClick={() => setShowLibraryBrowserModal(false)}>
-              Cancel
-            </Button>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          {libraryConfigs.length === 0 && (
-            <Alert type="info">No configurations found for {settings?.IDPPattern as string} in the Config Library</Alert>
-          )}
-
-          {libraryConfigs.map((config) => (
-            <Container key={config.name}>
-              <SpaceBetween size="xs">
-                <Box fontSize="heading-m" fontWeight="bold">
-                  {config.name}
-                </Box>
-                <SpaceBetween size="xs" direction="horizontal">
-                  <Box fontSize="body-s" color="text-body-secondary">
-                    Format: {config.configFileType?.toUpperCase() || 'YAML'}
-                  </Box>
-                  {config.hasReadme && (
-                    <Box fontSize="body-s" color="text-status-info">
-                      <Icon name="file" /> README available
-                    </Box>
-                  )}
-                </SpaceBetween>
-                <Box float="right">
-                  <Button variant="primary" onClick={() => handleSelectLibraryConfig(config)}>
-                    Select
-                  </Button>
-                </Box>
-              </SpaceBetween>
-            </Container>
-          ))}
-        </SpaceBetween>
-      </Modal>
-
-      {/* README Preview Modal */}
-      <Modal
-        visible={showReadmeModal}
-        onDismiss={() => setShowReadmeModal(false)}
-        header={`Configuration: ${selectedLibraryConfig?.name}`}
-        size="large"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button
-                variant="link"
-                onClick={() => {
-                  setShowReadmeModal(false);
-                  setShowLibraryBrowserModal(true);
-                }}
-              >
-                Go Back
-              </Button>
-              <Button
-                variant="primary"
-                onClick={() => {
-                  if (selectedLibraryConfig) importFromLibrary(selectedLibraryConfig);
-                }}
-              >
-                Import This Configuration
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <Box padding="l">
-          <ReactMarkdown>{readmeContent}</ReactMarkdown>
-        </Box>
+        {showPromptPreview && <PromptPreview formValues={formValues} />}
       </Modal>
 
       <Container
@@ -2142,130 +2722,240 @@ const ConfigurationLayout = (): React.JSX.Element => {
             variant="h3"
             actions={
               <SpaceBetween direction="horizontal" size="xs">
-                <SegmentedControl
-                  selectedId={viewMode}
-                  onChange={({ detail }) => setViewMode(detail.selectedId)}
-                  options={[
-                    { id: 'form', text: 'Form View' },
-                    { id: 'json', text: 'JSON View' },
-                    { id: 'yaml', text: 'YAML View' },
-                  ]}
-                />
+                <ViewModeDropdown value={viewMode} modes={VIEW_MODES} onChange={setViewMode} />
                 {viewMode === 'json' && (
                   <Button onClick={formatJson} iconName="file">
-                    Format JSON
+                    <FormattedMessage {...pageMessages.formatJson} />
                   </Button>
                 )}
                 {viewMode === 'yaml' && (
                   <Button onClick={formatYaml} iconName="file">
-                    Format YAML
+                    <FormattedMessage {...pageMessages.formatYaml} />
                   </Button>
                 )}
-                <Button variant="normal" onClick={() => setShowExportModal(true)}>
-                  Export
-                </Button>
-                <input id="import-file" type="file" accept=".json,.yaml,.yml" style={{ display: 'none' }} onChange={handleImport} />
                 <Button variant="normal" onClick={() => fetchConfiguration(currentVersionName)} loading={refreshing} iconName="refresh">
-                  Refresh
+                  <FormattedMessage {...pageMessages.refresh} />
                 </Button>
-                {Boolean(isPattern1 || mergedConfig?.use_bda || formValues?.use_bda) && (
-                  <>
-                    <span title={hasUnsavedChanges ? 'Save your changes first' : undefined}>
-                      <Button
-                        variant="normal"
-                        onClick={() => {
-                          setSyncFromBdaArnInput('');
-                          setSyncFromBdaMode('replace');
-                          setShowSyncFromBdaModal(true);
-                        }}
-                        loading={syncingDirection === 'bda_to_idp'}
-                        disabled={hasUnsavedChanges}
-                      >
-                        Sync from BDA
-                      </Button>
-                    </span>
-                    <span title={hasUnsavedChanges ? 'Save your changes first' : undefined}>
-                      <Button
-                        variant="normal"
-                        onClick={() => {
-                          setBdaSyncMode(currentVersion?.bdaProjectArn ? 'linked' : 'create');
-                          setShowSyncToBdaConfirmModal(true);
-                        }}
-                        loading={syncingDirection === 'idp_to_bda'}
-                        disabled={hasUnsavedChanges}
-                      >
-                        Sync to BDA
-                      </Button>
-                    </span>
-                  </>
-                )}
+                <Button
+                  onClick={() => setShowPromptPreview(true)}
+                  disabled={Object.keys(formValues).length === 0}
+                  disabledReason={intl.formatMessage(messages.previewPromptsDisabledReason)}
+                >
+                  <FormattedMessage {...messages.previewPrompts} />
+                </Button>
+                {/* Secondary / less-frequent actions grouped into a single menu to keep the
+                    action bar scannable. Disabled items carry a disabledReason tooltip. */}
+                <ButtonDropdown
+                  items={[
+                    { id: 'export', text: intl.formatMessage(pageMessages.menuExport) },
+                    {
+                      id: 'revision-history',
+                      text: intl.formatMessage(pageMessages.menuRevisions),
+                      disabled: !currentVersionName,
+                      disabledReason: intl.formatMessage(pageMessages.menuRevisionsDisabledReason),
+                    },
+                    // Both directions call syncBlueprints, which writes the profile, so a role
+                    // that cannot write it is not offered them.
+                    ...(isBdaConfigActive && canWrite
+                      ? [
+                          {
+                            id: 'sync-from-bda',
+                            text: intl.formatMessage(blueprintMessages.menuSyncFrom),
+                            disabled: hasUnsavedChanges,
+                            disabledReason: intl.formatMessage(pageMessages.saveChangesFirst),
+                          },
+                          {
+                            id: 'sync-to-bda',
+                            text: intl.formatMessage(blueprintMessages.menuSyncTo),
+                            disabled: hasUnsavedChanges,
+                            disabledReason: intl.formatMessage(pageMessages.saveChangesFirst),
+                          },
+                        ]
+                      : []),
+                    ...(createAbility.offered
+                      ? [
+                          {
+                            id: 'save-as-version',
+                            // Distinguished from the table's "Create profile", which
+                            // copies a profile's last SAVED state; this one snapshots
+                            // whatever is in the editor right now. Offered to an
+                            // Admin and to an Author within their scope (#2366).
+                            text: intl.formatMessage(pageMessages.menuSaveAsProfile),
+                            disabled: !createAbility.enabled || validationErrors.length > 0,
+                            disabledReason: createAbility.enabled
+                              ? intl.formatMessage(pageMessages.resolveValidationFirst)
+                              : createAbility.disabledReason,
+                          },
+                        ]
+                      : []),
+                    ...(canWrite
+                      ? [
+                          {
+                            id: 'restore-default-all',
+                            text: intl.formatMessage(pageMessages.menuRestoreDefault),
+                            disabled: currentVersionName === 'default',
+                            disabledReason: intl.formatMessage(pageMessages.stackManagedDisabledReason),
+                          },
+                        ]
+                      : []),
+                    ...(isAdmin
+                      ? [
+                          {
+                            id: 'save-as-default',
+                            text: intl.formatMessage(pageMessages.menuSaveAsDefault),
+                            disabled: currentVersionName === 'default',
+                            disabledReason: intl.formatMessage(pageMessages.stackManagedDisabledReason),
+                          },
+                        ]
+                      : []),
+                  ]}
+                  onItemClick={({ detail }) => {
+                    switch (detail.id) {
+                      case 'export':
+                        setShowExportModal(true);
+                        break;
+                      case 'sync-from-bda':
+                        setSyncFromBdaArnInput('');
+                        setSyncFromBdaMode('replace');
+                        setShowSyncFromBdaModal(true);
+                        break;
+                      case 'sync-to-bda':
+                        setShowSyncToBdaConfirmModal(true);
+                        break;
+                      case 'revision-history':
+                        setHistoryProfile(currentVersionName);
+                        break;
+                      case 'save-as-version':
+                        setSaveAsVersionName(`${currentVersionName}-copy`);
+                        setSaveAsVersionDescription(
+                          currentVersion?.description
+                            ? intl.formatMessage(pageMessages.copyDescription, { description: currentVersion.description })
+                            : '',
+                        );
+                        setShowSaveAsVersionModal(true);
+                        break;
+                      case 'restore-default-all':
+                        setShowResetModal(true);
+                        break;
+                      case 'save-as-default':
+                        setShowSaveAsDefaultModal(true);
+                        break;
+                      default:
+                        break;
+                    }
+                  }}
+                >
+                  <FormattedMessage {...pageMessages.actions} />
+                </ButtonDropdown>
+                {/* Save changes - hidden for read-only users, disabled on default or managed versions.
+                    A title tooltip explains why it's disabled on stack-managed versions. */}
                 {canWrite && (
-                  <Button variant="normal" onClick={() => setShowResetModal(true)} disabled={currentVersionName === 'default'}>
-                    Restore default (All)
-                  </Button>
-                )}
-                {/* Save as default - Admin only */}
-                {isAdmin && (
-                  <Button variant="normal" onClick={() => setShowSaveAsDefaultModal(true)} disabled={currentVersionName === 'default'}>
-                    Save as default
-                  </Button>
-                )}
-                {isAdmin && (
-                  <Button variant="normal" onClick={() => setShowSaveAsVersionModal(true)} disabled={validationErrors.length > 0}>
-                    Save as Version
-                  </Button>
-                )}
-                {/* Save changes - hidden for read-only users, disabled on default version */}
-                {canWrite && (
-                  <Button
-                    variant="primary"
-                    onClick={() => handleSave(false)}
-                    loading={isSaving}
-                    disabled={!hasUnsavedChanges || validationErrors.length > 0 || currentVersionName === 'default'}
-                  >
-                    Save changes
-                  </Button>
+                  <span title={saveChangesDisabledReason}>
+                    <Button
+                      variant="primary"
+                      onClick={() => handleSave(false)}
+                      loading={isSaving}
+                      disabled={
+                        !hasUnsavedChanges ||
+                        validationErrors.length > 0 ||
+                        currentVersionName === 'default' ||
+                        currentVersion?.managed === true
+                      }
+                    >
+                      <FormattedMessage {...pageMessages.saveChanges} />
+                    </Button>
+                  </span>
                 )}
               </SpaceBetween>
             }
           >
-            Configuration:{' '}
-            {selectedVersion || (activeVersionName && currentVersion?.isActive ? `${activeVersionName} (Active)` : activeVersionName)}
-            {currentVersion?.description ? ` - ${currentVersion.description}` : ''}
+            <SpaceBetween direction="horizontal" size="xs">
+              <span>
+                {currentVersion?.description ? (
+                  <FormattedMessage
+                    {...pageMessages.currentProfileWithDescription}
+                    values={{ profile: currentVersionName, description: currentVersion.description }}
+                  />
+                ) : (
+                  <FormattedMessage {...pageMessages.currentProfile} values={{ profile: currentVersionName }} />
+                )}
+              </span>
+              {currentVersion?.managed || currentVersionName === 'default' ? (
+                <span title={intl.formatMessage(pageMessages.tooltipManaged)}>
+                  <Badge color="blue">
+                    <FormattedMessage {...pageMessages.badgeManaged} />
+                  </Badge>
+                </span>
+              ) : (
+                <span title={intl.formatMessage(pageMessages.tooltipCustom)}>
+                  <Badge color="grey">
+                    <FormattedMessage {...pageMessages.badgeCustom} />
+                  </Badge>
+                </span>
+              )}
+              {currentVersion?.isActive && (
+                <span title={intl.formatMessage(pageMessages.tooltipActive)}>
+                  <Badge color="green">
+                    <FormattedMessage {...pageMessages.badgeActive} />
+                  </Badge>
+                </span>
+              )}
+            </SpaceBetween>
           </Header>
         }
       >
         <Form>
           {refreshing && (
-            <Alert type="info" header="Syncing configuration...">
+            <Alert type="info" header={intl.formatMessage(pageMessages.syncingHeader)}>
               <Box {...({ display: 'flex', alignItems: 'center' } as Record<string, unknown>)}>
                 <Spinner size="normal" />
-                <Box margin={{ left: 's' }}>Refreshing data from server</Box>
+                <Box margin={{ left: 's' }}>
+                  <FormattedMessage {...pageMessages.syncingBody} />
+                </Box>
               </Box>
             </Alert>
           )}
 
-          {saveSuccess && (
-            <Alert type="success" dismissible onDismiss={() => setSaveSuccess(false)} header="Configuration saved successfully">
-              Your configuration changes have been saved.
+          {(currentVersion?.managed === true || currentVersionName === 'default') && (
+            <Alert
+              type="warning"
+              header={intl.formatMessage(pageMessages.readOnlyHeader)}
+              action={
+                createAbility.offered ? (
+                  <Button
+                    variant="normal"
+                    disabled={!createAbility.enabled}
+                    disabledReason={createAbility.disabledReason}
+                    onClick={() => {
+                      setSaveAsVersionName(`${currentVersionName}-copy`);
+                      setSaveAsVersionDescription(
+                        currentVersion?.description
+                          ? intl.formatMessage(pageMessages.copyDescription, { description: currentVersion.description })
+                          : '',
+                      );
+                      setShowSaveAsVersionModal(true);
+                    }}
+                  >
+                    <FormattedMessage {...pageMessages.saveAsProfile} />
+                  </Button>
+                ) : undefined
+              }
+            >
+              <FormattedMessage {...pageMessages.readOnlyBody} values={{ strong }} />
             </Alert>
           )}
 
-          {importSuccess && (
-            <Alert type="success" dismissible onDismiss={() => setImportSuccess(false)} header="Configuration imported successfully">
-              The configuration has been imported from the library and loaded into the editor.
-            </Alert>
-          )}
+          {currentVersionName && currentVersion?.publishedRevision ? (
+            <UnrecordedChangesAlert
+              profileName={currentVersionName}
+              publishedRevision={Number(currentVersion.publishedRevision)}
+              profileMatchesPublished={profileMatchesPublished}
+            />
+          ) : null}
 
           {saveError && (
-            <Alert type="error" dismissible onDismiss={() => setSaveError(null)} header="Error saving configuration">
+            <Alert type="error" dismissible onDismiss={() => setSaveError(null)} header={intl.formatMessage(pageMessages.saveErrorHeader)}>
               {saveError}
-            </Alert>
-          )}
-
-          {importError && !importedConfigForNewVersion && (
-            <Alert type="error" dismissible onDismiss={() => setImportError(null)} header="Import Error">
-              {importError}
             </Alert>
           )}
 
@@ -2275,23 +2965,32 @@ const ConfigurationLayout = (): React.JSX.Element => {
               dismissible
               onDismiss={() => {
                 setSyncSuccess(false);
-                setSyncSuccessMessage('');
+                setSyncSuccessMessage(null);
               }}
-              header="BDA/IDP sync completed successfully"
+              header={intl.formatMessage(blueprintMessages.syncSucceededHeader)}
             >
-              {syncSuccessMessage}
+              {syncSuccessMessage && sayNote(syncSuccessMessage)}
             </Alert>
           )}
 
           {syncError && (
-            <Alert type="error" dismissible onDismiss={() => setSyncError(null)} header="BDA/IDP sync error">
+            <Alert
+              type="error"
+              dismissible
+              onDismiss={() => setSyncError(null)}
+              header={intl.formatMessage(blueprintMessages.syncErrorHeader)}
+            >
               <SpaceBetween size="s">
-                {syncError.includes('Failed to sync classes:') ? (
+                {/* SYNC_CLASSES_ERROR_PREFIX is the prefix of the server's error text, matched
+                    and stripped here; only the class list after it is shown, under a message. */}
+                {syncErrorText.includes(SYNC_CLASSES_ERROR_PREFIX.trim()) ? (
                   <div>
-                    <div>The following document classes failed to synchronize:</div>
+                    <div>
+                      <FormattedMessage {...pageMessages.syncFailedClasses} />
+                    </div>
                     <ul style={{ marginTop: '8px', paddingLeft: '20px' }}>
-                      {syncError
-                        .replace('Failed to sync classes: ', '')
+                      {syncErrorText
+                        .replace(SYNC_CLASSES_ERROR_PREFIX, '')
                         .split(', ')
                         .map((classError) => (
                           <li key={`sync-error-${classError.replace(/[^a-zA-Z0-9]/g, '-')}`} style={{ marginBottom: '4px' }}>
@@ -2301,14 +3000,14 @@ const ConfigurationLayout = (): React.JSX.Element => {
                     </ul>
                   </div>
                 ) : (
-                  <div>{syncError}</div>
+                  <div>{syncErrorText}</div>
                 )}
               </SpaceBetween>
             </Alert>
           )}
 
           {validationErrors.length > 0 && (
-            <Alert type="warning" header="Validation errors">
+            <Alert type="warning" header={intl.formatMessage(pageMessages.validationErrorsHeader)}>
               <ul>
                 {validationErrors.map((e, index) => (
                   // eslint-disable-next-line react/no-array-index-key
@@ -2318,15 +3017,26 @@ const ConfigurationLayout = (): React.JSX.Element => {
             </Alert>
           )}
 
-          {/* BDA Project Status Banner */}
-          {Boolean(isPattern1 || mergedConfig?.use_bda || formValues?.use_bda) && currentVersion && (
+          {/* Blueprint project status banner: the project and the service the profile selects. */}
+          {isBdaConfigActive && currentVersion && (
             <>
-              {currentVersion.bdaProjectArn ? (
+              {bdaProjectCreating ? (
+                <Alert type="info" header={intl.formatMessage(blueprintMessages.creatingHeader)}>
+                  <Box variant="p">
+                    <Spinner size="normal" />{' '}
+                    <FormattedMessage {...blueprintMessages.creatingBody} values={{ service: selectedBlueprintServiceName }} />
+                  </Box>
+                </Alert>
+              ) : currentVersion.bdaProjectArn ? (
                 <Alert
                   type={currentVersion.bdaSyncStatus === 'needs-sync' ? 'warning' : 'info'}
-                  header={currentVersion.bdaSyncStatus === 'needs-sync' ? 'BDA Project Linked — Sync Required' : 'BDA Project Linked'}
+                  header={intl.formatMessage(
+                    currentVersion.bdaSyncStatus === 'needs-sync'
+                      ? blueprintMessages.linkedNeedsSyncHeader
+                      : blueprintMessages.linkedHeader,
+                  )}
                 >
-                  BDA project:{' '}
+                  <FormattedMessage {...blueprintMessages.linkedProject} values={{ service: selectedBlueprintServiceName }} />{' '}
                   <Box variant="code" display="inline" fontSize="body-s">
                     {currentVersion.bdaProjectArn as string}
                   </Box>
@@ -2334,43 +3044,53 @@ const ConfigurationLayout = (): React.JSX.Element => {
                     <>
                       <br />
                       <br />
-                      Configuration and BDA project blueprints may be out of sync. Use <strong>Sync to BDA</strong> to push your
-                      configuration classes as BDA blueprints, or <strong>Sync from BDA</strong> to import existing project blueprints as
-                      configuration classes.
+                      <FormattedMessage {...blueprintMessages.needsSyncBody} values={{ strong }} />
                     </>
                   ) : (
                     <>
                       {currentVersion.bdaSyncStatus && (
                         <>
                           {' '}
-                          &mdash; Status: <strong>{currentVersion.bdaSyncStatus as string}</strong>
+                          <FormattedMessage
+                            {...blueprintMessages.syncStatus}
+                            values={{ status: currentVersion.bdaSyncStatus as string, strong }}
+                          />
                         </>
                       )}
                       {currentVersion.bdaLastSyncedAt && (
-                        <> &mdash; Last synced: {new Date(currentVersion.bdaLastSyncedAt as string).toLocaleString()}</>
+                        <>
+                          {' '}
+                          <FormattedMessage
+                            {...blueprintMessages.lastSynced}
+                            values={{ time: formatDateTime(new Date(currentVersion.bdaLastSyncedAt as string)) }}
+                          />
+                        </>
                       )}
                     </>
                   )}
                 </Alert>
               ) : (
-                <Alert type="warning" header="BDA Enabled — No Project Linked">
-                  BDA is enabled but no BDA project is linked to this version. Use <strong>Sync to BDA</strong> to create or link a project,
-                  or <strong>Sync from BDA</strong> to import blueprints from an existing project.
+                <Alert type="warning" header={intl.formatMessage(blueprintMessages.noProjectHeader)}>
+                  <FormattedMessage {...blueprintMessages.noProjectBody} values={{ service: selectedBlueprintServiceName, strong }} />
                 </Alert>
               )}
             </>
           )}
 
-          {hasUnsavedChanges && currentVersionName !== 'default' && (
+          {hasUnsavedChanges && (
             <Alert
               type="info"
               action={
                 <Button variant="normal" onClick={handleDiscardChanges} loading={refreshing}>
-                  Discard changes
+                  <FormattedMessage {...pageMessages.discardChanges} />
                 </Button>
               }
             >
-              You have unsaved changes. Click <strong>Save changes</strong> to persist, or <strong>Discard changes</strong> to revert.
+              {currentVersionName === 'default' || currentVersion?.managed === true ? (
+                <FormattedMessage {...pageMessages.unsavedManaged} values={{ strong }} />
+              ) : (
+                <FormattedMessage {...pageMessages.unsavedCustom} values={{ strong }} />
+              )}
             </Alert>
           )}
 
@@ -2378,21 +3098,36 @@ const ConfigurationLayout = (): React.JSX.Element => {
             {viewMode === 'form' && (
               <SpaceBetween size="l">
                 <ConfigBuilder
-                  schema={{
-                    ...schema,
-                    properties: Object.fromEntries(Object.entries(schema?.properties || {}).filter(([key]) => key !== 'classes')),
-                  }}
+                  key={currentVersionName}
+                  schema={editorSchema}
                   formValues={formValues}
                   defaultConfig={defaultConfig}
                   mergedConfig={mergedConfig}
                   isCustomized={isCustomized}
-                  onResetToDefault={!canWrite || currentVersionName === 'default' ? null : resetToDefault}
-                  onChange={canWrite ? handleFormChange : undefined}
+                  onResetToDefault={canEditProfile ? resetToDefault : null}
+                  onChange={canEditProfile ? handleFormChange : undefined}
+                  readOnly={!canEditProfile}
                   extractionSchema={extractionSchema}
                   currentVersionName={currentVersionName}
                   activeTabId={configBuilderActiveTab}
                   onTabChange={setConfigBuilderActiveTab}
-                  showRuleSchema={showRuleSchema}
+                  showRuleSchema
+                  showRoutingTab
+                  routing={formValues.routing}
+                  routingReadOnly={!isAdmin || !canEditProfile}
+                  classes={formValues.classes}
+                  policyClasses={formValues.policy_classes}
+                  routingServerError={routingServerError}
+                  onRoutingChange={(routing) => {
+                    const updatedConfig = { ...formValues, routing };
+                    setFormValues(updatedConfig);
+                    setJsonContent(JSON.stringify(updatedConfig, null, 2));
+                    try {
+                      setYamlContent(yaml.dump(updatedConfig));
+                    } catch (e) {
+                      console.error('Error converting to YAML:', e);
+                    }
+                  }}
                   versionDescription={versionDescription}
                   onDescriptionChange={setVersionDescription}
                   onSchemaChange={(schemaData: unknown, isDirty: boolean) => {
@@ -2420,7 +3155,10 @@ const ConfigurationLayout = (): React.JSX.Element => {
                     if (!valid) {
                       setValidationErrors(
                         errors.map((e) => ({
-                          message: `Document Schema: ${(e as Record<string, string>).path} - ${(e as Record<string, string>).message}`,
+                          message: intl.formatMessage(validationMessages.documentSchemaError, {
+                            path: (e as Record<string, string>).path,
+                            message: (e as Record<string, string>).message,
+                          }),
                         })),
                       );
                     } else {
@@ -2428,16 +3166,18 @@ const ConfigurationLayout = (): React.JSX.Element => {
                     }
                   }}
                   ruleSchema={ruleSchema}
+                  policyRuleFindings={policyRuleFindings}
+                  highlightClassName={highlightClassName}
                   onRuleSchemaChange={(schemaData: unknown, isDirty: boolean) => {
                     setRuleSchema(schemaData as unknown[] | null);
                     if (isDirty) {
                       const updatedConfig = { ...formValues };
-                      // CRITICAL: Always set rule_classes, even if empty array
+                      // CRITICAL: Always set policy_classes, even if empty array
                       if (schemaData === null) {
-                        updatedConfig.rule_classes = [];
+                        updatedConfig.policy_classes = [];
                       } else if (Array.isArray(schemaData)) {
-                        // Store as 'rule_classes' field with JSON Schema content
-                        updatedConfig.rule_classes = schemaData;
+                        // Store as 'policy_classes' field with JSON Schema content
+                        updatedConfig.policy_classes = schemaData;
                       }
                       setFormValues(updatedConfig);
                       setJsonContent(JSON.stringify(updatedConfig, null, 2));
@@ -2452,7 +3192,10 @@ const ConfigurationLayout = (): React.JSX.Element => {
                     if (!valid) {
                       setValidationErrors(
                         errors.map((e) => ({
-                          message: `Rule Schema: ${(e as Record<string, string>).path} - ${(e as Record<string, string>).message}`,
+                          message: intl.formatMessage(messages.policySchemaError, {
+                            path: (e as Record<string, string>).path,
+                            message: (e as Record<string, string>).message,
+                          }),
                         })),
                       );
                     } else {
@@ -2467,8 +3210,9 @@ const ConfigurationLayout = (): React.JSX.Element => {
               <Editor
                 height="70vh"
                 defaultLanguage="json"
+                loading={intl.formatMessage(pageMessages.editorLoading)}
                 value={jsonContent}
-                onChange={canWrite ? handleJsonEditorChange : undefined}
+                onChange={canEditProfile ? handleJsonEditorChange : undefined}
                 onMount={handleEditorDidMount}
                 options={{
                   minimap: { enabled: false },
@@ -2480,7 +3224,7 @@ const ConfigurationLayout = (): React.JSX.Element => {
                   lineNumbers: 'on',
                   renderLineHighlight: 'all',
                   tabSize: 2,
-                  readOnly: !canWrite,
+                  readOnly: !canEditProfile,
                 }}
               />
             )}
@@ -2490,8 +3234,9 @@ const ConfigurationLayout = (): React.JSX.Element => {
                 <Editor
                   height="70vh"
                   defaultLanguage="yaml"
+                  loading={intl.formatMessage(pageMessages.editorLoading)}
                   value={yamlContent}
-                  onChange={canWrite ? handleYamlEditorChange : undefined}
+                  onChange={canEditProfile ? handleYamlEditorChange : undefined}
                   onMount={handleEditorDidMount}
                   options={{
                     minimap: { enabled: false },
@@ -2503,7 +3248,7 @@ const ConfigurationLayout = (): React.JSX.Element => {
                     lineNumbers: 'on',
                     renderLineHighlight: 'all',
                     tabSize: 2,
-                    readOnly: !canWrite,
+                    readOnly: !canEditProfile,
                   }}
                 />
               </Box>
@@ -2512,350 +3257,123 @@ const ConfigurationLayout = (): React.JSX.Element => {
         </Form>
       </Container>
 
-      {/* Version Form Modal */}
-      <Modal
-        visible={!!importedConfigForNewVersion}
-        onDismiss={() => {
-          setImportedConfigForNewVersion(null);
-          setImportSource(null);
-          setNewVersionName('');
-          setNewVersionDescription('');
-        }}
-        header="Create New Version"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button
-                variant="link"
-                onClick={() => {
-                  setImportedConfigForNewVersion(null);
-                  setImportSource(null);
-                  setNewVersionName('');
-                  setNewVersionDescription('');
-                }}
-              >
-                Cancel
-              </Button>
-              <Button
-                variant="primary"
-                onClick={handleCreateVersionFromImport}
-                disabled={
-                  !newVersionName.trim() ||
-                  newVersionName.length > 50 ||
-                  !/^[a-zA-Z0-9_-]+$/.test(newVersionName) ||
-                  !!(newVersionDescription && newVersionDescription.length > 200)
-                }
-              >
-                Create Version
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          {importError && (
-            <Alert type="error" dismissible onDismiss={() => setImportError(null)} header="Import Error">
-              {importError}
-            </Alert>
-          )}
-          <Alert type="success" header="Configuration Loaded">
-            Configuration successfully loaded and ready to be saved as a new version.
-          </Alert>
+      {/* Both sync dialogs send syncBlueprints, which the API admits for a role that can write
+          the profile only; the menu items that open them are gated the same way. */}
+      {canWrite && (
+        <>
+          <BdaSyncConfirmModal
+            visible={showSyncToBdaConfirmModal}
+            purpose="sync"
+            profileName={currentVersionName}
+            linkedProjectArn={(currentVersion?.bdaProjectArn as string | undefined) ?? null}
+            service={selectedBlueprintService}
+            loading={syncingDirection === 'idp_to_bda'}
+            onDismiss={() => setShowSyncToBdaConfirmModal(false)}
+            onConfirm={(arn) => {
+              setShowSyncToBdaConfirmModal(false);
+              void handleSyncBdaIdp('idp_to_bda', arn);
+            }}
+          />
 
-          <FormField
-            label="Version Name"
-            errorText={
-              newVersionName &&
-              (newVersionName.length > 50
-                ? 'Version name cannot exceed 50 characters'
-                : !/^[a-zA-Z0-9_-]+$/.test(newVersionName)
-                ? 'Version name can only contain letters, numbers, hyphens, and underscores'
-                : '')
-            }
-          >
-            <Input
-              value={newVersionName}
-              onChange={({ detail }) => setNewVersionName(detail.value)}
-              placeholder="Version name"
-              invalid={!!newVersionName && (newVersionName.length > 50 || !/^[a-zA-Z0-9_-]+$/.test(newVersionName))}
-            />
-          </FormField>
-          <FormField
-            label="Description (Optional)"
-            errorText={newVersionDescription && newVersionDescription.length > 200 ? 'Description cannot exceed 200 characters' : ''}
-          >
-            <Input
-              value={newVersionDescription}
-              onChange={({ detail }) => setNewVersionDescription(detail.value)}
-              placeholder="Optional description"
-              invalid={!!newVersionDescription && newVersionDescription.length > 200}
-            />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
-
-      {/* Configuration Comparison Modal */}
-      <Modal
-        visible={showCompareModal}
-        onDismiss={() => setShowCompareModal(false)}
-        header="Configuration Comparison"
-        size="max"
-        footer={
-          <Box float="right">
-            <Button onClick={() => setShowCompareModal(false)}>Close</Button>
-          </Box>
-        }
-      >
-        {showCompareModal && compareData && <ConfigurationComparison versions={compareData.versions} configs={compareData.configs} />}
-      </Modal>
-
-      {/* Sync to BDA Project Selection Modal */}
-      <Modal
-        visible={showSyncToBdaConfirmModal}
-        onDismiss={() => {
-          setShowSyncToBdaConfirmModal(false);
-          setBdaSyncMode(currentVersion?.bdaProjectArn ? 'linked' : 'create');
-          setBdaProjectArnInput('');
-        }}
-        header="Sync to BDA"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button
-                variant="link"
-                onClick={() => {
-                  setShowSyncToBdaConfirmModal(false);
-                  setBdaSyncMode(currentVersion?.bdaProjectArn ? 'linked' : 'create');
-                  setBdaProjectArnInput('');
-                }}
-              >
-                Cancel
-              </Button>
-              <Button
-                variant="primary"
-                onClick={() => {
-                  setShowSyncToBdaConfirmModal(false);
-                  let arnToUse: string;
-                  if (bdaSyncMode === 'linked') {
-                    arnToUse = currentVersion?.bdaProjectArn as string;
-                  } else if (bdaSyncMode === 'existing') {
-                    arnToUse = bdaProjectArnInput.trim();
-                  } else {
-                    arnToUse = 'CREATE_NEW';
-                  }
-                  handleSyncBdaIdp('idp_to_bda', arnToUse);
-                  setBdaSyncMode(currentVersion?.bdaProjectArn ? 'linked' : 'create');
-                  setBdaProjectArnInput('');
-                }}
-                loading={syncingDirection === 'idp_to_bda'}
-                disabled={bdaSyncMode === 'existing' && !bdaProjectArnInput.trim()}
-              >
-                Confirm Sync
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <Alert type="info">
-            This will sync your IDP document classes as BDA blueprints for version <strong>{currentVersionName}</strong>.
-          </Alert>
-          <FormField label="BDA Project" description="Choose how to sync your configuration to BDA.">
-            <RadioGroup
-              value={bdaSyncMode}
-              onChange={({ detail }) => {
-                setBdaSyncMode(detail.value);
-                // If switching to existing and there's already a linked ARN, pre-fill it
-                if (detail.value === 'existing' && currentVersion?.bdaProjectArn && !bdaProjectArnInput) {
-                  setBdaProjectArnInput(currentVersion.bdaProjectArn as string);
-                }
-              }}
-              items={[
-                {
-                  value: 'linked',
-                  label: 'Sync to linked project',
-                  description: currentVersion?.bdaProjectArn
-                    ? `Update blueprints in the linked project: ${currentVersion.bdaProjectArn}`
-                    : 'No BDA project is linked to this version.',
-                  disabled: !currentVersion?.bdaProjectArn,
-                },
-                {
-                  value: 'create',
-                  label: 'Create a new BDA project',
-                  description: 'A new BDA project will be automatically created for this config version.',
-                },
-                {
-                  value: 'existing',
-                  label: 'Use a different BDA project',
-                  description: 'Enter the ARN of an existing BDA project to sync to.',
-                },
-              ]}
-            />
-          </FormField>
-          {bdaSyncMode === 'existing' && (
-            <FormField
-              label="BDA Project ARN"
-              description="Enter the ARN of the existing BDA Data Automation project."
-              errorText={bdaProjectArnInput && !bdaProjectArnInput.startsWith('arn:aws') ? 'ARN must start with arn:aws' : ''}
-            >
-              <Input
-                value={bdaProjectArnInput}
-                onChange={({ detail }) => setBdaProjectArnInput(detail.value)}
-                placeholder="arn:aws:bedrock:us-east-1:123456789012:data-automation-project/..."
-              />
-            </FormField>
-          )}
-        </SpaceBetween>
-      </Modal>
-
-      {/* Sync from BDA — Choose mode and optionally provide ARN */}
-      <Modal
-        visible={showSyncFromBdaModal}
-        onDismiss={() => {
-          setShowSyncFromBdaModal(false);
-          setSyncFromBdaArnInput('');
-          setSyncFromBdaMode('replace');
-        }}
-        header="Sync from BDA"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button
-                variant="link"
-                onClick={() => {
-                  setShowSyncFromBdaModal(false);
-                  setSyncFromBdaArnInput('');
-                  setSyncFromBdaMode('replace');
-                }}
-              >
-                Cancel
-              </Button>
-              <Button
-                variant="primary"
-                onClick={() => {
-                  setShowSyncFromBdaModal(false);
-                  const arnToUse = syncFromBdaArnInput.trim() || (currentVersion?.bdaProjectArn as string) || '';
-                  handleSyncBdaIdp('bda_to_idp', arnToUse, syncFromBdaMode);
-                  setSyncFromBdaArnInput('');
-                  setSyncFromBdaMode('replace');
-                }}
-                loading={syncingDirection === 'bda_to_idp'}
-                disabled={!currentVersion?.bdaProjectArn && (!syncFromBdaArnInput.trim() || !syncFromBdaArnInput.startsWith('arn:aws'))}
-              >
-                Sync from BDA
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          {syncFromBdaMode === 'replace' && (
-            <Alert type="warning">
-              <strong>Replace</strong> mode will remove all document classes in this config version that are not in the BDA project.
-            </Alert>
-          )}
-          <FormField label="Sync Mode" description="Choose how BDA blueprints are applied to your config version.">
-            <RadioGroup
-              value={syncFromBdaMode}
-              onChange={({ detail }) => setSyncFromBdaMode(detail.value)}
-              items={[
-                {
-                  value: 'replace',
-                  label: 'Replace',
-                  description: 'Align config version with BDA project. Classes not in BDA will be removed.',
-                },
-                {
-                  value: 'merge',
-                  label: 'Merge',
-                  description: 'Import BDA blueprints into config version. Existing classes will be kept.',
-                },
-              ]}
-            />
-          </FormField>
-          {!currentVersion?.bdaProjectArn && (
-            <Box>
-              No BDA project is currently linked to this config version. Enter the ARN of the BDA project to import blueprints from. The
-              project will be linked to this version for future syncs.
-            </Box>
-          )}
-          {Boolean(currentVersion?.bdaProjectArn) && (
-            <Box>
-              Syncing from linked project:{' '}
-              <Box variant="code" display="inline" fontSize="body-s">
-                {currentVersion?.bdaProjectArn as string}
+          {/* Sync blueprints from project — choose the mode and optionally give an ARN */}
+          <Modal
+            visible={showSyncFromBdaModal}
+            onDismiss={() => {
+              setShowSyncFromBdaModal(false);
+              setSyncFromBdaArnInput('');
+              setSyncFromBdaMode('replace');
+            }}
+            header={intl.formatMessage(blueprintMessages.fromHeader)}
+            footer={
+              <Box float="right">
+                <SpaceBetween direction="horizontal" size="xs">
+                  <Button
+                    variant="link"
+                    onClick={() => {
+                      setShowSyncFromBdaModal(false);
+                      setSyncFromBdaArnInput('');
+                      setSyncFromBdaMode('replace');
+                    }}
+                  >
+                    <FormattedMessage {...blueprintMessages.fromCancel} />
+                  </Button>
+                  <Button
+                    variant="primary"
+                    onClick={() => {
+                      setShowSyncFromBdaModal(false);
+                      const arnToUse = syncFromBdaArnInput.trim() || (currentVersion?.bdaProjectArn as string) || '';
+                      handleSyncBdaIdp('bda_to_idp', arnToUse, syncFromBdaMode);
+                      setSyncFromBdaArnInput('');
+                      setSyncFromBdaMode('replace');
+                    }}
+                    loading={syncingDirection === 'bda_to_idp'}
+                    disabled={!currentVersion?.bdaProjectArn && (!syncFromBdaArnInput.trim() || !syncFromBdaArnInput.startsWith('arn:aws'))}
+                  >
+                    <FormattedMessage {...blueprintMessages.fromConfirm} />
+                  </Button>
+                </SpaceBetween>
               </Box>
-              . You can enter a different ARN below to override.
-            </Box>
-          )}
-          <FormField
-            label="BDA Project ARN"
-            description={
-              currentVersion?.bdaProjectArn
-                ? 'Optional — leave empty to use the linked project.'
-                : 'Enter the ARN of the BDA Data Automation project to sync from.'
             }
-            errorText={syncFromBdaArnInput && !syncFromBdaArnInput.startsWith('arn:aws') ? 'ARN must start with arn:aws' : ''}
           >
-            <Input
-              value={syncFromBdaArnInput}
-              onChange={({ detail }) => setSyncFromBdaArnInput(detail.value)}
-              placeholder="arn:aws:bedrock:us-east-1:123456789012:data-automation-project/..."
-            />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
-
-      {/* Activate Version Confirmation Modal (with BDA sync) */}
-      <Modal
-        visible={showActivateVersionConfirmModal}
-        onDismiss={() => {
-          setShowActivateVersionConfirmModal(false);
-          setActivateVersionTarget(null);
-        }}
-        header="Confirm Activate Version"
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button
-                variant="link"
-                onClick={() => {
-                  setShowActivateVersionConfirmModal(false);
-                  setActivateVersionTarget(null);
-                }}
+            <SpaceBetween size="m">
+              {syncFromBdaMode === 'replace' && (
+                <Alert type="warning">
+                  <FormattedMessage {...blueprintMessages.fromReplaceWarning} values={{ strong }} />
+                </Alert>
+              )}
+              <FormField
+                label={intl.formatMessage(blueprintMessages.fromModeLabel)}
+                description={intl.formatMessage(blueprintMessages.fromModeDescription)}
               >
-                Cancel
-              </Button>
-              <Button
-                variant="primary"
-                onClick={() => {
-                  setShowActivateVersionConfirmModal(false);
-                  if (activateVersionTarget) {
-                    performSyncThenActivate(activateVersionTarget);
-                  }
-                  setActivateVersionTarget(null);
-                }}
-                loading={syncingDirection === 'idp_to_bda'}
-                disabled={!activateVersionTarget}
+                <RadioGroup
+                  value={syncFromBdaMode}
+                  onChange={({ detail }) => setSyncFromBdaMode(detail.value)}
+                  items={[
+                    {
+                      value: 'replace',
+                      label: intl.formatMessage(blueprintMessages.fromReplaceLabel),
+                      description: intl.formatMessage(blueprintMessages.fromReplaceDescription),
+                    },
+                    {
+                      value: 'merge',
+                      label: intl.formatMessage(blueprintMessages.fromMergeLabel),
+                      description: intl.formatMessage(blueprintMessages.fromMergeDescription),
+                    },
+                  ]}
+                />
+              </FormField>
+              {!currentVersion?.bdaProjectArn && (
+                <Box>
+                  <FormattedMessage {...blueprintMessages.fromNoLinkedProject} values={{ service: selectedBlueprintServiceName }} />
+                </Box>
+              )}
+              {Boolean(currentVersion?.bdaProjectArn) && (
+                <Box>
+                  <FormattedMessage
+                    {...blueprintMessages.fromLinkedProject}
+                    values={{ arn: currentVersion?.bdaProjectArn as string, code: inlineCode }}
+                  />
+                </Box>
+              )}
+              <FormField
+                label={intl.formatMessage(blueprintMessages.fromArnLabel)}
+                description={
+                  currentVersion?.bdaProjectArn
+                    ? intl.formatMessage(blueprintMessages.fromArnOptional)
+                    : intl.formatMessage(blueprintMessages.fromArnRequired, { service: selectedBlueprintServiceName })
+                }
+                errorText={syncFromBdaArnInput && !syncFromBdaArnInput.startsWith('arn:aws') ? projectArnInvalid(intl) : ''}
               >
-                Confirm Activate
-              </Button>
+                <Input
+                  value={syncFromBdaArnInput}
+                  onChange={({ detail }) => setSyncFromBdaArnInput(detail.value)}
+                  placeholder={projectArnPlaceholder(selectedBlueprintService, intl)}
+                />
+              </FormField>
             </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <Alert type="warning">
-            {activateVersionTarget ? (
-              <>
-                Activating version <strong>{activateVersionTarget}</strong> will first sync your IDP document classes to BDA blueprints,
-                then set it as the active configuration version.
-              </>
-            ) : (
-              <>No version selected. Please select a version to activate.</>
-            )}
-          </Alert>
-        </SpaceBetween>
-      </Modal>
+          </Modal>
+        </>
+      )}
     </SpaceBetween>
   );
 };

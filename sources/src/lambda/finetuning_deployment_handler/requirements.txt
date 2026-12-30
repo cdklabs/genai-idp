@@ -1,0 +1,1 @@
+# No dependencies beyond boto3, which the Lambda base image provides.

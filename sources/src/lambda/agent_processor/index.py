@@ -14,14 +14,26 @@ from datetime import datetime
 from io import StringIO  # Used for capturing stdout during agent execution
 
 import boto3
-import requests
-from aws_requests_auth.aws_auth import AWSRequestsAuth
 from botocore.exceptions import ClientError
 
 # Import the analytics agent and configuration utilities from idp_common
 from idp_common.agents.analytics import get_analytics_config, parse_agent_response
-from idp_common.agents.factory import agent_factory
+from idp_common.agents.common.caller_context import (
+    caller_claims_from_identity,
+    caller_scope,
+)
 from idp_common.agents.common.config import configure_logging
+from idp_common.agents.common.response_utils import RESULT_FORMAT_AGENT_IDS
+from idp_common.agents.factory import agent_factory
+from idp_common.api_adapter import caller_safe_error_summary
+from idp_common.chat_session_agents import orchestrator_selection, requested_agents
+from idp_common.config.hook_only import (
+    HookOnlyFeatureRefused,
+    HookOnlyPolicyUnconfirmed,
+    refuse_if_active_profile_is_hook_only,
+)
+from idp_common.ui_language import resolve_ui_locale
+from idp_common.utils.log_sanitizer import sanitize_event_for_logging
 
 # Configure logging for both application and Strands framework
 # This will respect both LOG_LEVEL and STRANDS_LOG_LEVEL environment variables
@@ -33,11 +45,27 @@ logger = logging.getLogger(__name__)
 # Initialize AWS clients
 dynamodb = boto3.resource("dynamodb")
 session = boto3.Session()
-credentials = session.get_credentials()
 
 # Get environment variables
 AGENT_TABLE = os.environ.get("AGENT_TABLE")
-APPSYNC_API_URL = os.environ.get("APPSYNC_API_URL")
+QUICK_START_AGENT_ID = "Quick-Start-Agent"
+ERROR_ANALYZER_AGENT_ID = "Error-Analyzer-Agent"
+
+
+def _refuse_if_hook_only(agent_ids):
+    """Raise ``HookOnlyFeatureRefused`` while the active profile is hook-only.
+
+    Every agent a job can name calls Bedrock through Strands, which cannot go
+    through a LambdaHook. A job naming only the Error Analyzer is the Troubleshoot
+    dialog's, and is refused as the error analyzer; any other is refused as the
+    agent companion chat.
+    """
+    feature = (
+        "error_analyzer"
+        if set(agent_ids) == {ERROR_ANALYZER_AGENT_ID}
+        else "agent_companion_chat"
+    )
+    refuse_if_active_profile_is_hook_only(feature)
 
 
 def validate_job_ownership(table, user_id, job_id):
@@ -78,7 +106,13 @@ def validate_job_ownership(table, user_id, job_id):
         raise ValueError(error_msg)
 
 
-def process_agent_query(query: str, agent_ids: list, job_id: str = None, user_id: str = None) -> dict:
+def process_agent_query(
+    query: str,
+    agent_ids: list,
+    job_id: str = None,
+    user_id: str = None,
+    ui_locale: str = None,
+) -> dict:
     """
     Process an agent query using either a single agent or orchestrator.
     
@@ -87,6 +121,9 @@ def process_agent_query(query: str, agent_ids: list, job_id: str = None, user_id
         agent_ids: List of agent IDs to use
         job_id: Agent job ID for monitoring (optional)
         user_id: User ID for monitoring (optional)
+        ui_locale: The language the caller's web UI is in, already resolved with
+            ``resolve_ui_locale`` (optional; ``None``, the default, is English and
+            leaves every prompt unchanged)
         
     Returns:
         Dict containing the agent result
@@ -96,37 +133,77 @@ def process_agent_query(query: str, agent_ids: list, job_id: str = None, user_id
         # Validate agent_ids is not empty
         if not agent_ids:
             raise ValueError("At least one agent ID is required")
-            
+        if QUICK_START_AGENT_ID in agent_ids:
+            raise ValueError("Quick Start runs from its own panel, not as an analytics agent")
+        # Before the configuration is read or any agent is built.
+        _refuse_if_hook_only(agent_ids)
+
         logger.info(f"Processing query with agent IDs: {agent_ids}")
         
         # Get analytics configuration
         config = get_analytics_config()
         logger.info("Analytics configuration loaded successfully")
         
+        # The same selection and session gate the Agent Chat processors apply.
+        # A job is a single turn with no conversation memory, so it starts
+        # holding no data-agent results; naming an opt-in agent (Code
+        # Intelligence, an External MCP agent) is the opt-in to it. Within the
+        # turn, once a data agent (Analytics, Error Analyzer) has returned a
+        # result, an opt-in agent the orchestrator was built with answers that it
+        # is not available instead of running.
+        named_agents, opt_ins = requested_agents(
+            agent_factory.list_available_agents(), agent_ids
+        )
+        agent_ids, session_gate = orchestrator_selection(
+            named_agents, opt_ins=opt_ins, holds_data_results=False
+        )
+        # Naming an agent opts in to it, so the selection keeps every named
+        # agent and this check cannot fire today: it is a tripwire against a
+        # future change to the selection. The single-agent path below is chosen on what the request
+        # named, so a selection that dropped one could never turn a multi-agent
+        # job into an ungated single-agent run.
+        if len(agent_ids) != len(named_agents):
+            raise ValueError("Agent selection dropped a requested agent")
+
         # Determine whether to use single agent or orchestrator
-        if len(agent_ids) == 1:
-            # Single agent - use directly
+        if len(named_agents) == 1:
+            # Single agent - use directly. No gate is needed: a job that names
+            # one agent has no other agent whose result could reach it, so an
+            # opt-in agent run alone holds no data-agent result, and a data
+            # agent run alone hands its result to nothing else.
             agent_id = agent_ids[0]
             logger.info(f"Using single agent: {agent_id}")
-            
+            # Only an agent told the result format has its reply searched for
+            # the result object; another agent's prose may quote an example.
+            find_result_anywhere = agent_id in RESULT_FORMAT_AGENT_IDS
+
             agent = agent_factory.create_agent(
                 agent_id=agent_id,
                 config=config,
                 session=session,
                 job_id=job_id,
-                user_id=user_id
+                user_id=user_id,
+                ui_locale=ui_locale,
             )
             logger.info("Single agent created successfully")
         else:
             # Multiple agents - use orchestrator
             logger.info(f"Using orchestrator with {len(agent_ids)} agents: {agent_ids}")
-            
+            # Not searched: the orchestrator writes a text answer as prose, which
+            # can relay a format example another agent quoted. Its prompt tells
+            # it to pass a table or chart through as the raw JSON, which the
+            # default path parses; a reply that puts a sentence before that JSON
+            # is still shown as text.
+            find_result_anywhere = False
+
             agent = agent_factory.create_orchestrator_agent(
                 agent_ids=agent_ids,
                 config=config,
                 session=session,
                 job_id=job_id,
-                user_id=user_id
+                user_id=user_id,
+                session_gate=session_gate,
+                ui_locale=ui_locale,
             )
             logger.info("Orchestrator agent created successfully")
         
@@ -165,7 +242,9 @@ def process_agent_query(query: str, agent_ids: list, job_id: str = None, user_id
         
         # Parse the response using the new parsing function
         try:
-            result = parse_agent_response(response)
+            result = parse_agent_response(
+                response, find_result_anywhere=find_result_anywhere
+            )
             logger.info(f"Parsed response with type: {result.get('responseType', 'unknown')}")
             return result
         except (json.JSONDecodeError, ValueError) as e:
@@ -183,112 +262,58 @@ def process_agent_query(query: str, agent_ids: list, job_id: str = None, user_id
         raise
 
 
-def update_job_status_in_appsync(job_id, status, user_id, result=None):
+_AGENT_TERMINAL_STATUSES = {"COMPLETED", "FAILED"}
+
+
+def update_job_status(job_id, status, user_id, result=None, error=None):
     """
-    Update the job status in AppSync via GraphQL mutation.
-    
-    NOTE: This function uses AppSync GraphQL mutations instead of direct DynamoDB updates
-    for a specific reason: to enable real-time subscriptions in the frontend. The original
-    plan was to have the frontend subscribe to job completion events so users wouldn't
-    need to wait for polling intervals to see results.
-    
-    However, implementing proper AppSync subscriptions proved more complex than anticipated.
-    The current implementation returns a Boolean from the mutation rather than the full
-    AnalyticsJob object, which means subscriptions receive a simple true/false notification
-    rather than the complete job data. This requires the frontend to make a separate query
-    to fetch the actual job details when notified.
-    
-    TODO: Implement proper AppSync subscriptions that return the full AnalyticsJob object
-    so the frontend can receive complete job data in real-time without additional queries.
-    This would require:
-    1. Changing the mutation return type from Boolean to AnalyticsJob
-    2. Updating the AppSync resolver to return the updated DynamoDB item
-    3. Ensuring the subscription properly receives and handles the job data
-    
-    For now, the frontend relies on polling every 30 seconds as a fallback mechanism,
-    with the subscription serving as a potential optimization that isn't fully utilized.
-    
+    Persist the job status/result to the Agent DynamoDB table.
+
+    This is the authoritative status write: the UI reads job status by polling
+    getAgentJobStatus, which reads this DynamoDB item. (AppSync — previously the
+    only status-persistence path — was removed as part of the AppSync->REST
+    migration.)
+
     Args:
-        job_id: The ID of the job to update
-        status: The new status of the job
-        user_id: The user ID who owns the job
-        result: The result data (optional)
+        job_id: The ID of the job to update.
+        status: The new status (PROCESSING / COMPLETED / FAILED).
+        user_id: The user who owns the job (part of the DynamoDB key).
+        result: The result payload (JSON string or serializable object), optional.
+        error: The error message, optional.
+
+    Returns:
+        True if the DynamoDB write succeeded, else False.
     """
     try:
-        # Prepare the simplified mutation
-        mutation = """
-        mutation UpdateAgentJobStatus($jobId: ID!, $status: String!, $userId: String!, $result: String) {
-            updateAgentJobStatus(jobId: $jobId, status: $status, userId: $userId, result: $result)
-        }
-        """
-        
-        logger.info(f"Updating AppSync for job {job_id}, user {user_id}, status {status}")
-        
-        # Prepare the variables
-        variables = {
-            "jobId": job_id,
-            "status": status,
-            "userId": user_id
-        }
-        
-        # Serialize result to JSON string if it's provided
-        if result:
-            if isinstance(result, str):
-                variables["result"] = result
-            else:
-                variables["result"] = json.dumps(result)
-        
-        # Set up AWS authentication
-        region = session.region_name or os.environ.get('AWS_REGION', 'us-east-1')
-        auth = AWSRequestsAuth(
-            aws_access_key=credentials.access_key,
-            aws_secret_access_key=credentials.secret_key,
-            aws_token=credentials.token,
-            aws_host=APPSYNC_API_URL.replace('https://', '').replace('/graphql', ''),
-            aws_region=region,
-            aws_service='appsync'
+        table = dynamodb.Table(AGENT_TABLE)
+
+        names = {"#status": "status"}
+        values = {":status": status}
+        expr = "SET #status = :status"
+
+        if result is not None:
+            names["#result"] = "result"
+            values[":result"] = result if isinstance(result, str) else json.dumps(result)
+            expr += ", #result = :result"
+        if error is not None:
+            names["#error"] = "error"
+            values[":error"] = error if isinstance(error, str) else str(error)
+            expr += ", #error = :error"
+        if status in _AGENT_TERMINAL_STATUSES:
+            names["#completedAt"] = "completedAt"
+            values[":completedAt"] = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            expr += ", #completedAt = :completedAt"
+
+        table.update_item(
+            Key={"PK": f"agent#{user_id}", "SK": job_id},
+            UpdateExpression=expr,
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues=values,
         )
-        
-        # Prepare the request
-        headers = {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json'
-        }
-        
-        payload = {
-            'query': mutation,
-            'variables': variables
-        }
-        
-        logger.info(f"Publishing analytics job update to AppSync for job: {job_id}")
-        logger.debug(f"Mutation payload: {json.dumps(payload)}")
-        
-        # Make the request
-        response = requests.post(
-            APPSYNC_API_URL,
-            json=payload,
-            headers=headers,
-            auth=auth,
-            timeout=30
-        )
-        
-        # Check for successful response
-        if response.status_code == 200:
-            response_json = response.json()
-            if "errors" not in response_json:
-                logger.info(f"Successfully published analytics job update for: {job_id}, user: {user_id}")
-                logger.debug(f"Response: {response.text}")
-                return True
-            else:
-                logger.error(f"GraphQL errors in response: {json.dumps(response_json.get('errors'))}")
-                logger.error(f"Full mutation payload: {json.dumps(payload)}")
-                return False
-        else:
-            logger.error(f"Failed to publish analytics job update. Status: {response.status_code}, Response: {response.text}")
-            return False
-        
+        logger.info(f"Persisted job status to DynamoDB: {job_id} -> {status}")
+        return True
     except Exception as e:
-        logger.error(f"Error updating job status in AppSync: {str(e)}")
+        logger.error(f"Failed to persist job status to DynamoDB for job {job_id}: {str(e)}")
         import traceback
         logger.error(f"Error traceback: {traceback.format_exc()}")
         return False
@@ -305,8 +330,9 @@ def handler(event, context):
     Returns:
         The updated job record
     """
-    logger.info(f"Received event: {json.dumps(event)}")
-    
+    # Redacted: the event carries the caller's question and identity attributes.
+    logger.info(f"Received event: {json.dumps(sanitize_event_for_logging(event))}")
+
     try:
         # Extract user ID and job ID from the event
         user_id = event.get("userId")
@@ -332,8 +358,14 @@ def handler(event, context):
                 "body": str(e)
             }
         
+        # The language the caller's web UI is in. The event is built from an
+        # untrusted request, so only an exact member of the translated UI
+        # languages is used; any other value, English or none included, leaves
+        # the agents' prompts as they are.
+        ui_locale = resolve_ui_locale(event.get("locale"))
+
         # Update the job status to PROCESSING
-        update_job_status_in_appsync(job_id, "PROCESSING", user_id)
+        update_job_status(job_id, "PROCESSING", user_id)
         logger.info(f"Updated job status to PROCESSING: {job_id}")
         
         # Process the agent query using the agent with retry logic
@@ -360,16 +392,45 @@ def handler(event, context):
                 if not agent_ids:
                     raise ValueError("No agentIds provided - at least one agent ID is required")
                 
-                # Process the query using the agent
-                result = process_agent_query(
-                    job_record.get("query"), 
-                    agent_ids, 
-                    job_id, 
-                    user_id
-                )
+                # Process the query using the agent, on behalf of the caller
+                # whose verified claims the request handler forwarded: the
+                # agents' document, log and trace tools apply that user's limits,
+                # and refuse when no caller was forwarded.
+                with caller_scope(caller_claims_from_identity(event.get("identity"))):
+                    result = process_agent_query(
+                        job_record.get("query"),
+                        agent_ids,
+                        job_id,
+                        user_id,
+                        ui_locale=ui_locale,
+                    )
                 logger.info(f"Successfully processed agent query on attempt {attempt + 1}: {job_id}")
                 break  # Success, exit retry loop
-                
+
+            except HookOnlyFeatureRefused as refused:
+                unconfirmed = isinstance(refused, HookOnlyPolicyUnconfirmed)
+                if unconfirmed and attempt < max_retries - 1:
+                    # The profile could not be read and no earlier reading is
+                    # known: retried like any transient failure.
+                    logger.warning(
+                        f"Model-routing policy unconfirmed on attempt "
+                        f"{attempt + 1}/{max_retries} for job {job_id}; retrying"
+                    )
+                    time.sleep(retry_delay) # semgrep-ignore: arbitrary-sleep - Intentional delay. Duration is hardcoded and not user-controlled.
+                    continue
+                # The active profile is hook-only: not retried, since a retry
+                # would be refused the same way, and stored with its own message,
+                # which names the setting rather than an error class. An
+                # unconfirmed policy that outlasted the retries is stored the
+                # same way; its message says to retry.
+                update_job_status(
+                    job_id=job_id,
+                    status="FAILED",
+                    user_id=user_id,
+                    error=str(refused),
+                )
+                return {"statusCode": 503 if unconfirmed else 409, "body": str(refused)}
+
             except Exception as e:
                 logger.warning(f"Agent query processing failed on attempt {attempt + 1}/{max_retries} for job {job_id}: {str(e)}")
                 processing_error = e
@@ -405,19 +466,20 @@ def handler(event, context):
                 # Serialize the analytics_result to a JSON string
                 analytics_result_json = json.dumps(analytics_result)
                 
-                # Update the job status to COMPLETED with result via AppSync
-                # This will handle DynamoDB update, completedAt timestamp, and subscription notification
-                success = update_job_status_in_appsync(
-                    job_id=job_id, 
-                    status="COMPLETED", 
+                # Update the job status to COMPLETED with result. Writes to
+                # DynamoDB (authoritative, polled by the UI) with completedAt,
+                # and best-effort notifies AppSync if still configured.
+                success = update_job_status(
+                    job_id=job_id,
+                    status="COMPLETED",
                     user_id=user_id,
                     result=analytics_result_json
                 )
-                
+
                 if success:
                     logger.info(f"Successfully updated job status to COMPLETED with result: {job_id}")
                 else:
-                    logger.error(f"Failed to update job status via AppSync for job: {job_id}")
+                    logger.error(f"Failed to update job status for job: {job_id}")
                 
                 # Return the updated job record (without exposing userId)
                 return {
@@ -436,21 +498,32 @@ def handler(event, context):
         
         # Failure path - all retries failed or result processing failed
         if processing_error:
-            error_msg = f"Agent query processing failed: {str(processing_error)}"
-            logger.error(error_msg)
-            
-            # Update the job status to FAILED via AppSync
-            # This will handle DynamoDB update, completedAt timestamp, and subscription notification
-            success = update_job_status_in_appsync(
-                job_id=job_id, 
-                status="FAILED", 
-                user_id=user_id
+            # Stored on the job, which its owner reads back: the exception's class
+            # or AWS error code, not its text, which for an AWS error names this
+            # function's role. The full text is logged here.
+            logger.error(
+                f"Agent query processing failed for job {job_id}: {processing_error}"
+            )
+            error_msg = (
+                "Agent query processing failed: "
+                f"{caller_safe_error_summary(processing_error)}. "
+                f"The detail is logged under job {job_id}."
             )
             
+            # Update the job status to FAILED. Writes to DynamoDB (authoritative,
+            # polled by the UI) with completedAt, and best-effort notifies AppSync
+            # if still configured.
+            success = update_job_status(
+                job_id=job_id,
+                status="FAILED",
+                user_id=user_id,
+                error=error_msg
+            )
+
             if success:
                 logger.info(f"Successfully updated job status to FAILED: {job_id}")
             else:
-                logger.error(f"Failed to update job status via AppSync for job: {job_id}")
+                logger.error(f"Failed to update job status for job: {job_id}")
             
             return {
                 "statusCode": 500,

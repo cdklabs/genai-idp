@@ -1,28 +1,62 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ConsoleLogger } from 'aws-amplify/utils';
+import { defineMessages, useIntl, type NoMessageValues } from 'react-intl';
 
 import useAppContext from '../contexts/app';
 import { Notification } from '../types/common';
 
 const logger = new ConsoleLogger('useNotifications');
 
+const messages = defineMessages<{ welcome: NoMessageValues; dismiss: NoMessageValues }>({
+  welcome: {
+    id: 'common.notifications.welcome',
+    defaultMessage: 'Welcome to GenAI IDP (GenAIIDP)',
+    description: 'Banner at the top of the app until the user dismisses it. GenAI IDP (GenAIIDP) is the name of the product.',
+  },
+  dismiss: {
+    id: 'common.notifications.dismiss',
+    defaultMessage: 'Dismiss message',
+    description:
+      'Screen-reader label of the button that closes a message at the top of the page (the welcome banner, an error or a confirmation).',
+  },
+});
+
 const dismissedInitialNotificationsStorageKey = 'dismissedInitialNotifications';
+
+/** The welcome banner's id, which also records its dismissal; its text is worded when returned. */
+export const WELCOME_NOTIFICATION_ID = 'welcome-1';
+
+// The state holds no UI text of its own: the welcome banner and every dismiss label are
+// worded where the hook returns them, in the UI's language.
 const initialNotifications: Omit<Notification, 'onDismiss'>[] = [
   {
     type: 'info',
-    content: 'Welcome to GenAI IDP (GenAIIDP)',
+    content: '',
     dismissible: true,
-    dismissLabel: 'Dismiss message',
-    id: 'welcome-1',
+    id: WELCOME_NOTIFICATION_ID,
   },
 ];
 
 const useNotifications = (): Notification[] => {
-  const { errorMessage, setErrorMessage } = useAppContext();
+  const intl = useIntl();
+  const { errorMessage, setErrorMessage, successMessage, setSuccessMessage } = useAppContext();
 
   const [notifications, setNotifications] = useState<Notification[]>([]);
+
+  // Pending auto-dismiss timers, cleared only on unmount. They cannot live in an
+  // effect cleanup: the success effect resets successMessage as it fires, so the
+  // very next render re-runs it, and a cleanup would clear the timeout it just set
+  // — which is why success toasts used to linger on screen indefinitely.
+  const dismissTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  useEffect(
+    () => () => {
+      dismissTimersRef.current.forEach(clearTimeout);
+      dismissTimersRef.current = [];
+    },
+    [],
+  );
 
   useEffect(() => {
     // sets initial notifications and persists state of dismissed notifications in local storage
@@ -98,7 +132,6 @@ const useNotifications = (): Notification[] => {
       type: 'error',
       content: errorMessage,
       dismissible: true,
-      dismissLabel: 'Dismiss message',
       id,
       onDismiss: () => {
         setNotifications((current) => current.filter((i) => i.id !== id));
@@ -108,7 +141,44 @@ const useNotifications = (): Notification[] => {
     setErrorMessage('');
   }, [errorMessage, notifications]);
 
-  return notifications;
+  useEffect(() => {
+    // adds success messages to notifications; auto-dismisses after a few seconds
+    // so transient confirmations (e.g. "Configuration saved") don't linger.
+    if (!successMessage) {
+      return undefined;
+    }
+
+    const id = performance.now();
+    const successNotification: Notification = {
+      type: 'success',
+      content: successMessage,
+      dismissible: true,
+      id,
+      onDismiss: () => {
+        setNotifications((current) => current.filter((i) => i.id !== id));
+      },
+    };
+    setNotifications((current) => [...current, successNotification]);
+    setSuccessMessage('');
+
+    dismissTimersRef.current.push(
+      setTimeout(() => {
+        setNotifications((current) => current.filter((i) => i.id !== id));
+      }, 5000),
+    );
+    return undefined;
+  }, [successMessage]);
+
+  // Worded here, not in the effects, so a language change relabels the banners and adds none.
+  return useMemo(
+    () =>
+      notifications.map((n) => ({
+        ...n,
+        content: n.id === WELCOME_NOTIFICATION_ID ? intl.formatMessage(messages.welcome) : n.content,
+        dismissLabel: intl.formatMessage(messages.dismiss),
+      })),
+    [notifications, intl],
+  );
 };
 
 export default useNotifications;

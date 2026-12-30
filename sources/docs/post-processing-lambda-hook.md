@@ -1,5 +1,6 @@
 ---
 title: "Post-Processing Lambda Hook"
+description: "Custom downstream processing integration"
 ---
 
 Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
@@ -8,6 +9,35 @@ SPDX-License-Identifier: MIT-0
 # Post-Processing Lambda Hook
 
 The GenAIIDP solution supports an optional post-processing Lambda hook that enables custom downstream processing of document extraction results. This integration allows you to automatically trigger custom workflows, notifications, or data transformations immediately after a document is successfully processed.
+
+## Two post-processing mechanisms — which one do I want?
+
+There are **two** independent ways to run your own code after a document is
+processed. Both are supported; they solve different problems.
+
+| | **EventBridge hook** (this page) | **`postprocessing` pipeline hook** |
+|---|---|---|
+| Configured by | Stack deployer, via the `PostProcessingLambdaHookFunctionArn` CloudFormation parameter | Admin, per **configuration profile** (View/Edit Configuration UI, under **Postprocessing**) |
+| Changing the target | Requires a stack update | Process under (or activate) a different profile, or edit the section |
+| When it runs | **After** the workflow execution finishes, out-of-band | **Inside** the workflow, after evaluation and before the terminal state |
+| Invocation | Asynchronous (`Event`) — fire-and-forget | Synchronous (`RequestResponse`) via the pipeline-hooks dispatcher |
+| Can modify the document | **No** — it gets a snapshot; nothing reads its return value | **Yes** — return `updatedDocument`; it becomes the workflow output and is persisted |
+| Can fail/gate the document | No | Yes, with `onError: fail` |
+| Adds to document latency / holds a concurrency slot | **No** | **Yes** |
+| Multiple hooks, ordering, `args`, `enabled` toggle | No — one ARN | `args` + `enabled` (single hook per point) |
+| Error visibility | Decompressor DLQ + your own async DLQ | Step Functions execution history, under `$.HookResults.postprocessing` |
+| Best for | Long-running or fire-and-forget downstream delivery (ERP/SAP push, notifications, archival) that must never extend processing time or fail a document | Enriching, validating, gating, or finalizing the document itself |
+
+**Rule of thumb:** if your code *inspects, changes, or gates* the document, use
+the `postprocessing` pipeline hook — see
+[Feature Platform → Pipeline hooks](feature-platform.md#pipeline-hooks). If it
+*ships results somewhere else* and you don't want it on the critical path, use
+the EventBridge hook documented below.
+
+> **Don't register the same Lambda in both.** It would be invoked twice, with two
+> different payload shapes (the pipeline dispatcher sends
+> `{hookPoint, document, args, argsMap, ...}`; this mechanism sends the
+> EventBridge envelope with `detail.input` / `detail.output`).
 
 ## How It Works
 
@@ -71,6 +101,44 @@ flowchart LR
 
 > **Performance**: The decompression step adds minimal latency (typically < 1 second) and is transparent to your custom lambda function.
 
+> **Very large documents fall back to the compressed reference**: the handoff to
+> your Lambda is an **asynchronous** invoke, which AWS caps at **1 MB** (the
+> 6 MB limit applies only to synchronous invokes). When a decompressed document
+> exceeds that, the decompressor invokes your function with the **original,
+> compressed** event instead of failing — so the hook still fires. In that case
+> `detail.output`'s document is a `{"compressed": true, "s3_uri": ..., ...}`
+> reference you resolve yourself — `idp_common.models.Document.load_document`,
+> or a plain S3 `GET` of that key (the object is uncompressed JSON despite the
+> `compressed: true` flag, which refers to the *event payload* being a reference
+> rather than the S3 object being gzipped). The decompressor logs a warning naming
+> the size, and its response body carries `sentCompressedFallback: true`. A hook
+> that must handle arbitrarily large documents should therefore check for
+> `document.compressed` before assuming inflated data.
+
+> **Superseded originals are skipped**: when the [PII Anonymization
+> extension](extensions/pii-anonymizer.md) (or any `preprocessing` hook) halts a
+> document after spawning a redacted copy, that execution still ends as
+> `SUCCEEDED`. Your hook is **not** invoked for it — the document's status is
+> `REDACTED_SUPERSEDED`, and handing you the un-redacted original would defeat
+> the redaction. The redacted copy is processed as its own document and fires the
+> hook normally.
+
+> **Documents in a review queue fire the hook once, after the review**: a
+> document that a [routing rule](review-routing.md) holds for review ends its first
+> run with status `HITL_IN_PROGRESS`, and your hook is **not** invoked for that run.
+> It is invoked when the run after the review completes, with the reviewed results.
+> A document whose review ends in **Reject** (`REJECTED`) does not fire the hook.
+
+> **Documents reviewed outside a review queue fire the hook twice**: when review
+> is enabled in the configuration while the Default review queue is disabled (see
+> [When the Default queue is off](human-review.md#when-the-default-queue-is-off)),
+> the workflow completes while review is pending (so the hook fires with
+> `hitl_status: "PendingReview"`), and the document is re-queued after review
+> completes (firing the hook again with the reviewed results). Check
+> `document.hitl_status` — it is `PendingReview` | `InProgress` | `Completed` |
+> `Skipped`, and is **absent** when HITL never triggered — and make your handler
+> idempotent. A reprocess of a document fires the hook again as well.
+
 ## Configuration
 
 Configure the post-processing hook during stack deployment:
@@ -128,6 +196,41 @@ Your Lambda function receives an EventBridge event from AWS Step Functions with 
 ```
 
 **Note**: The `input` and `output` fields are JSON-encoded strings that need to be parsed. The decompression lambda automatically handles this and provides your custom lambda with fully decompressed document data.
+
+### Review results
+
+When a review queue with a questionnaire was answered in the document's current
+processing, the event also has a top-level `reviewResults`: the results, oldest
+first, one per answered queue item. When together they are larger than 64 KB the
+event has `reviewResultsUri` instead, the S3 URI of the same list in the working
+bucket; your function's role then needs `s3:GetObject` on
+`<WorkingBucket>/review_results/*` and `kms:Decrypt` on the stack's
+customer-managed key. A document with no result has neither key.
+
+```json
+"reviewResults": [
+  {
+    "queue": "customer-changes",
+    "cycle_id": "1762944128000a3f9c2e1",
+    "content": [{"type": "document", "key": "claims/acme-0042.pdf",
+                 "version": "3HL4kqtJlcpXroDT",
+                 "sections": [{"id": "1", "data_version": "Lz8vQ2mNcY7aPq0R"}]}],
+    "questionnaire": {"id": "customer-changes", "version": 3},
+    "outcome": "complete",
+    "submitted_by": {"user": "reviewer@example.com", "kind": "person", "via": "web_ui"},
+    "submitted_at": "2026-11-12T10:42:08.000Z",
+    "answers": {"approve_change": false, "decline_reason": "name_mismatch"},
+    "labels": {"decline_reason": "Name doesn't match the account"}
+  }
+]
+```
+
+Read answers by the keys the Admin gave the questions, and check
+`questionnaire.version` so a change to the questionnaire cannot silently change
+what your code receives. `submitted_by.via` is the channel the submitting client
+declared (`web_ui` or `api`) and is not verified; the user and `kind` are.
+Answers are user input: treat them as data and never put them in a model prompt.
+See [Queue questionnaires](review-queues.md#questionnaires).
 
 ## Lambda Function Implementation
 

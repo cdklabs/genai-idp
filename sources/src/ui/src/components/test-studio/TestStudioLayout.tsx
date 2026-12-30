@@ -2,14 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 import React, { useState, useEffect } from 'react';
 import { AppLayout, ContentLayout, Header, SpaceBetween } from '@cloudscape-design/components';
-import { useLocation } from 'react-router-dom';
+import { useLocation } from 'react-router';
+import { defineMessages, FormattedMessage, useIntl, type NoMessageValues } from 'react-intl';
 
 import Navigation from '../genaiidp-layout/navigation';
 import TestSets from './TestSets';
 import TestExecutions from './TestExecutions';
 import TestResults from './TestResults';
 import TestComparison from './TestComparison';
-import { appLayoutLabels } from '../common/labels';
+import ToolsPanel from './tools-panel';
+import { useAppLayoutLabels } from '../common/labels';
 import useAppContext from '../../contexts/app';
 
 interface TestRunItem {
@@ -25,12 +27,28 @@ interface TestRunItem {
   configVersion?: string | null;
 }
 
+const messages = defineMessages<{ title: NoMessageValues; description: NoMessageValues }>({
+  title: {
+    id: 'testStudio.layout.title',
+    defaultMessage: 'Test Studio',
+    description: 'Heading of the Test Studio page, above its test sets, test runs and results.',
+  },
+  description: {
+    id: 'testStudio.layout.description',
+    defaultMessage: 'Run tests, view results, and compare test outcomes',
+    description: 'Description under the Test Studio page heading.',
+  },
+});
+
 const TestStudioLayout = (): React.JSX.Element => {
+  const intl = useIntl();
   const { navigationOpen, setNavigationOpen, activeTestRuns, addTestRun, removeTestRun } = useAppContext();
+  const appLayoutLabels = useAppLayoutLabels();
   const location = useLocation();
   const [activeTabId, setActiveTabId] = useState('sets');
   const [timePeriodHours, setTimePeriodHours] = useState(336); // Default: 2 weeks
   const [selectedTestItems, setSelectedTestItems] = useState<TestRunItem[]>([]);
+  const [toolsOpen, setToolsOpen] = useState(false);
 
   // Handle URL tab parameter
   useEffect(() => {
@@ -87,15 +105,19 @@ const TestStudioLayout = (): React.JSX.Element => {
 
   return (
     <AppLayout
+      headerSelector="#top-navigation"
       ariaLabels={appLayoutLabels}
       navigation={<Navigation />}
       navigationOpen={navigationOpen}
       onNavigationChange={({ detail }) => setNavigationOpen(detail.open)}
+      tools={<ToolsPanel />}
+      toolsOpen={toolsOpen}
+      onToolsChange={({ detail }) => setToolsOpen(detail.open)}
       content={
         <ContentLayout
           header={
-            <Header variant="h1" description="Run tests, view results, and compare test outcomes">
-              Test Studio
+            <Header variant="h1" description={intl.formatMessage(messages.description)}>
+              <FormattedMessage {...messages.title} />
             </Header>
           }
         >

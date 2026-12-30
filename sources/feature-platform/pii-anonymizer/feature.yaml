@@ -1,0 +1,95 @@
+# PII Anonymization — an Extension Feature that redacts personally identifiable
+# information from source documents BEFORE the accelerator's processing pipeline
+# runs, using a standalone `preprocessing` pipeline hook (runs first, in both BDA
+# and pipeline modes). Its tokenize-and-restore mode instead runs a tokenizer at
+# `preprocessing` (configuration check), `postOcr` (tokenize) and `postprocessing`
+# (restore), in Pipeline mode only. The modes are exclusive per profile, since a
+# profile's `preprocessing` section holds one hook. Reuses the detection/redaction library from AWS Labs
+# pii-anonymizer (Apache-2.0), vendored under hook/vendor/ (see
+# hook/vendor/PROVENANCE.md) so the accelerator owns and security-scans the code.
+#
+# Listed in config_library/extensions-oss.yaml so it appears in the host UI
+# catalog as available to install.
+featureId: pii-anonymizer
+displayName: "PII Anonymization"
+version: 0.3.14
+description: |
+  [EXPERIMENTAL] Detect and redact PII (names, SSNs, dates of birth, addresses,
+  phone numbers, emails, and more) from documents BEFORE they reach the
+  classification and extraction models, so the processing pipeline and its
+  stored results operate only on de-identified content. (The detection pass
+  itself uses a Bedrock model, which does see the original.) A preprocessing
+  hook writes a de-identified copy of each source document and re-submits it
+  under a companion configuration profile.
+
+  EXPERIMENTAL and unproven — validate the output yourself; not a sole PII
+  control. Feedback welcome via GitHub issues.
+
+  "Redact copy and stop" processes only the de-identified copy and deletes the
+  original; "redact copy and continue" also processes the original, scoped by
+  RBAC. Synthetic replacement or blackout; PDF, images, TXT, CSV.
+
+  "Tokenize and restore" replaces PII in the OCR output with tokens using
+  Comprehend and regex (no LLM unless selected) and writes restored extraction
+  results at the end.
+# The name and description in French (Canada), shown in the extension catalog
+# and the side navigation when the web UI is in French (catalog schema 1.2).
+translations:
+  fr-CA:
+    description: |
+      [EXPÉRIMENTAL] Détectez et caviardez les renseignements personnels (noms,
+      numéros d’assurance sociale, dates de naissance, adresses, numéros de
+      téléphone, courriels, etc.) dans les documents AVANT qu’ils n’atteignent les
+      modèles de classification et d’extraction, afin que le pipeline de traitement
+      et ses résultats stockés ne portent que sur du contenu dépersonnalisé.
+      (L’étape de détection elle-même utilise un modèle Bedrock, qui, lui, voit
+      l’original.) Un point d’ancrage de prétraitement écrit une copie
+      dépersonnalisée de chaque document source et la soumet de nouveau sous un
+      profil de configuration compagnon.
+
+      EXPÉRIMENTAL et non éprouvé : validez vous-même le résultat; cette extension
+      ne doit pas être le seul contrôle des renseignements personnels. Vos
+      commentaires sont les bienvenus dans GitHub Issues.
+
+      « Redact copy and stop » traite uniquement la copie dépersonnalisée et
+      supprime l’original; « Redact copy and continue » traite aussi l’original,
+      dans un périmètre défini par le contrôle d’accès basé sur les rôles
+      (RBAC). Remplacement synthétique ou masquage noir; PDF, images, TXT, CSV.
+
+      « Tokenize and restore » remplace les renseignements personnels dans la sortie
+      de l’OCR par des jetons à l’aide de Comprehend et d’expressions régulières
+      (sans LLM, sauf si vous en choisissez un) et écrit à la fin les résultats
+      d’extraction restaurés.
+docsUrl: extensions/pii-anonymizer
+showInNav: true
+template:
+  path: template.yaml
+  requiresMainStackName: true
+ui:
+  bundlePath: feature-ui/dist/ui-bundle.js
+  build:
+    - cwd: feature-ui
+      argv: ["npm", "ci"]
+    - cwd: feature-ui
+      argv: ["npm", "run", "build"]
+# Minimal preset carrying the `preprocessing` section defaults + hook entry
+# (hook ARN injected at install by the ui-deployer). Installed NON-ACTIVE as
+# the `pii-anonymizer` profile (each release is a new revision of it). The in-UI Config Pairing wizard is the primary
+# path (clones an admin's existing working config into a matched pair).
+configPreset:
+  path: config-preset/pii-preprocessing.yaml
+# Informational: the redaction modes run PiiAnonymizerHookFunction at
+# preprocessing; tokenize-and-restore runs PiiTokenizerFunction at all three of
+# its points, preprocessing included, on a profile of its own.
+pipelineHooks:
+  preprocessing: PiiAnonymizerHookFunction
+  postOcr: PiiTokenizerFunction
+  postprocessing: PiiTokenizerFunction
+defaultParameters:
+  LogLevel: INFO
+capabilities:
+  - reads-documents
+  - writes-documents
+  - custom-api
+  - registers-pipeline-hooks
+  - applies-config-preset

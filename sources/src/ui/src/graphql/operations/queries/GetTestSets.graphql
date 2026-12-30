@@ -5,8 +5,21 @@ query GetTestSets {
     description
     filePattern
     fileCount
+    source
+    latestVersion
+    activeReference
+    labelState
+    labelJobId
+    labelJobStatus
     status
     createdAt
+    updatedAt
     error
+    documentClassType
+    configVersion
+    reviewedDocs
+    claimLeaseMinutes
+    queueCountsAt
+    summaryStatus
   }
 }

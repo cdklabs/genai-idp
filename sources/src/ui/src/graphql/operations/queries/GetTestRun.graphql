@@ -9,15 +9,27 @@ query GetTestRun($testRunId: String!) {
     failedFiles
     overallAccuracy
     weightedOverallScores
+    avgWeightedOverallScore
+    excludedDocumentCount
+    omittedDetail
     averageConfidence
+    confidenceMetrics
     accuracyBreakdown
+    confusionMatrix
+    fieldMetrics
     splitClassificationMetrics
+    gradedPacketMetrics
+    classificationErrors
     totalCost
     costBreakdown
     createdAt
     completedAt
     context
+    isDraftLabeling
+    evaluationDisabled
     configVersion
-    config
+    configRevision
+    testSetVersion
+    testSetDraftVersion
   }
 }

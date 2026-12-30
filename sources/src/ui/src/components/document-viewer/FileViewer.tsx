@@ -3,21 +3,123 @@
 
 import React, { useState } from 'react';
 import { Box } from '@cloudscape-design/components';
-import { generateClient } from 'aws-amplify/api';
+import { defineMessages, FormattedMessage, useIntl, type NoMessageValues, type TypedMessageDescriptor } from 'react-intl';
+import { generateClient } from '../../api/client-shim';
 import { ConsoleLogger } from 'aws-amplify/utils';
 import DOMPurify from 'dompurify';
 // Note: XLSX and mammoth imports removed since we're using download approach for Excel/Docx files
 import useSettingsContext from '../../contexts/settings';
-import generateS3PresignedUrl from '../common/generate-s3-presigned-url';
-import useAppContext from '../../contexts/app';
-import { getFileContents } from '../../graphql/generated';
+import { getFileContents, getFilePresignedUrl } from '../../graphql/generated';
+import { fileAccessMessages, isAuthorizationError } from '../../hooks/utils/graphql-error';
+import { useDocumentVersion } from '../../contexts/document-version';
+import {
+  colorBackgroundButtonPrimaryDefault,
+  colorTextBodySecondary,
+  colorTextButtonPrimaryDefault,
+} from '@cloudscape-design/design-tokens';
 
 interface FileViewerProps {
   objectKey: string;
+  // Bucket holding the object; defaults to the stack's InputBucket.
+  bucket?: string;
 }
 
 const client = generateClient();
 const logger = new ConsoleLogger('FileViewer');
+
+const messages = defineMessages<{
+  loadFailed: NoMessageValues;
+  loading: NoMessageValues;
+  cannotDisplay: NoMessageValues;
+  frameTitle: NoMessageValues;
+  pdfFrameTitle: NoMessageValues;
+  openPdf: NoMessageValues;
+  previewAlt: NoMessageValues;
+  imageTitle: NoMessageValues;
+  imageCannotDisplay: NoMessageValues;
+  imageDownload: NoMessageValues;
+  officeTitle: { readonly app: string };
+  officeCannotDisplay: { readonly app: string };
+  officeDownload: { readonly app: string };
+  officeOpensIn: { readonly app: string };
+}>({
+  loadFailed: {
+    id: 'documents.fileViewer.loadFailed',
+    defaultMessage: 'Failed to load document. Please try again.',
+    description: 'Shown in the source view when the document could not be loaded.',
+  },
+  loading: {
+    id: 'documents.fileViewer.loading',
+    defaultMessage: 'Loading document...',
+    description: 'Shown while the source view loads the document.',
+  },
+  cannotDisplay: {
+    id: 'documents.fileViewer.cannotDisplay',
+    defaultMessage: 'Unable to display document.',
+    description: 'Shown in the source view when the document cannot be shown.',
+  },
+  frameTitle: {
+    id: 'documents.fileViewer.frameTitle',
+    defaultMessage: 'Document Viewer',
+    description: 'Accessible title of the frame that shows the document in the source view.',
+  },
+  pdfFrameTitle: {
+    id: 'documents.fileViewer.pdfFrameTitle',
+    defaultMessage: 'PDF Viewer',
+    description: 'Accessible title of the frame that shows a PDF document in the source view.',
+  },
+  openPdf: {
+    id: 'documents.fileViewer.openPdf',
+    defaultMessage: 'Open PDF in a new tab',
+    description: 'Link under a PDF document, for browsers that do not show PDFs themselves.',
+  },
+  previewAlt: {
+    id: 'documents.fileViewer.previewAlt',
+    defaultMessage: 'Document preview',
+    description: 'Alternative text of an image document in the source view.',
+  },
+  imageTitle: {
+    id: 'documents.fileViewer.image.title',
+    defaultMessage: 'Image Document',
+    description: 'Heading shown when an image document cannot be displayed; an icon comes before it.',
+  },
+  imageCannotDisplay: {
+    id: 'documents.fileViewer.image.cannotDisplay',
+    defaultMessage: 'Unable to display this image.',
+    description: 'Shown when an image document cannot be displayed.',
+  },
+  imageDownload: {
+    id: 'documents.fileViewer.image.download',
+    defaultMessage: 'Download Image',
+    description: 'Link that downloads an image document that cannot be displayed; an icon comes before it.',
+  },
+  officeTitle: {
+    id: 'documents.fileViewer.office.title',
+    defaultMessage: '{app} Document',
+    description: 'Heading for an Office document, which the browser cannot display. {app} is Excel or Word.',
+  },
+  officeCannotDisplay: {
+    id: 'documents.fileViewer.office.cannotDisplay',
+    defaultMessage: 'This {app} document cannot be displayed directly in the browser.',
+    description: 'Says why an Office document is offered as a download. {app} is Excel or Word.',
+  },
+  officeDownload: {
+    id: 'documents.fileViewer.office.download',
+    defaultMessage: 'Download {app} File',
+    description: 'Link that downloads an Office document; an icon comes before it. {app} is Excel or Word.',
+  },
+  officeOpensIn: {
+    id: 'documents.fileViewer.office.opensIn',
+    defaultMessage: 'The file will open in your default {app} application.',
+    description: 'Note under the download link of an Office document. {app} is Excel or Word.',
+  },
+});
+
+/** The Office application each downloadable type opens in: product names, the same in every language. */
+const FILE_TYPE_NAMES = { excel: 'Excel', docx: 'Word' } as const;
+
+/** A `data:` URL holding `text` as `contentType`, UTF-8 encoded. */
+const TEXT_DATA_URL = (contentType: string, text: string): string => `data:${contentType};charset=utf-8,${encodeURIComponent(text)}`;
 
 // Helper function to create a safe data URL for HTML content
 const createSafeDataUrl = (content: string, contentType: string): string => {
@@ -28,7 +130,7 @@ const createSafeDataUrl = (content: string, contentType: string): string => {
       FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onmouseout'],
     });
 
-    return `data:${contentType};charset=utf-8,${encodeURIComponent(sanitizedContent)}`;
+    return TEXT_DATA_URL(contentType, sanitizedContent);
   }
 
   // For CSV files, treat as plain text for better browser compatibility
@@ -37,7 +139,7 @@ const createSafeDataUrl = (content: string, contentType: string): string => {
   }
 
   // For other text-based content, use as is
-  return `data:${contentType};charset=utf-8,${encodeURIComponent(content)}`;
+  return TEXT_DATA_URL(contentType, content);
 };
 
 // Helper function to detect file type from object key or content type
@@ -66,14 +168,29 @@ const detectFileType = (objectKey: string, contentType: string | null): string =
   return 'unknown';
 };
 
-const FileViewer = ({ objectKey }: FileViewerProps): React.JSX.Element => {
+/**
+ * Binary content is always presigned by the `getFilePresignedUrl` resolver.
+ *
+ * There is no client-signing option any more. The Cognito Identity Pool's
+ * authenticated role grants `s3:GetObject` on **no** bucket (issue #1033), so a
+ * URL signed with the browser's own credentials 403s at fetch time for every
+ * bucket this viewer is pointed at — including the Input and Output buckets,
+ * which it used to reach. The resolver holds the read access behind its own
+ * bucket allow-list and applies the caller's group floor and per-user key scope
+ * (allowedConfigVersions, allowedTestSets), which one shared IAM role cannot
+ * express.
+ */
+const FileViewer = ({ objectKey, bucket }: FileViewerProps): React.JSX.Element => {
+  // Fetch pinned bytes when viewing a past document version.
+  const { versionIdForUri } = useDocumentVersion();
+  const intl = useIntl();
   const [presignedUrl, setPresignedUrl] = useState<string | null>(null);
   const [fileContent, setFileContent] = useState<string | null>(null);
   const [contentType, setContentType] = useState<string | null>(null);
   const { settings } = useSettingsContext();
-  const { currentCredentials } = useAppContext();
   const [isLoading, setIsLoading] = useState<boolean>(false);
-  const [error, setError] = useState<string | null>(null);
+  // A message, formatted at render, so it follows a language switch.
+  const [error, setError] = useState<TypedMessageDescriptor<NoMessageValues> | null>(null);
   const [viewMethod, setViewMethod] = useState<'presigned' | 'content'>('presigned');
   const [imageError, setImageError] = useState(false);
   const [imageErrorUrl, setImageErrorUrl] = useState('');
@@ -84,7 +201,7 @@ const FileViewer = ({ objectKey }: FileViewerProps): React.JSX.Element => {
       logger.info('Fetching file contents via GraphQL for:', s3Url);
       const response = await client.graphql({
         query: getFileContents,
-        variables: { s3Uri: s3Url },
+        variables: { s3Uri: s3Url, versionId: versionIdForUri(s3Url) },
       });
 
       const result = (response as { data: { getFileContents: { contentType: string; isBinary: boolean; content: string } } }).data
@@ -141,12 +258,16 @@ const FileViewer = ({ objectKey }: FileViewerProps): React.JSX.Element => {
     setIsLoading(true);
     setError(null);
     try {
-      if (!(settings as Record<string, unknown>).InputBucket) {
+      const sourceBucket = bucket || ((settings as Record<string, unknown>).InputBucket as string | undefined);
+      if (!sourceBucket) {
         throw new Error('Input bucket not configured');
       }
 
-      const region = import.meta.env.VITE_AWS_REGION;
-      const s3Url = `https://${(settings as Record<string, unknown>).InputBucket}.s3.${region}.amazonaws.com/${objectKey}`;
+      // Use s3:// URI scheme (matches what every other file viewer in the app does).
+      // Avoids dependence on the configured region (which, if missing,
+      // produces an invalid URL like https://<bucket>.s3.undefined.amazonaws.com/<key>),
+      // and sidesteps S3 HTTPS URL encoding issues for keys with special characters.
+      const s3Url = `s3://${sourceBucket}/${objectKey}`;
 
       // First fetch the content via GraphQL to determine content type
       const result = await fetchFileContents(s3Url);
@@ -163,15 +284,24 @@ const FileViewer = ({ objectKey }: FileViewerProps): React.JSX.Element => {
 
       // Generate presigned URL only if needed
       if (needsPresignedUrl) {
-        logger.info('Generating presigned URL for:', s3Url);
-        const url = await generateS3PresignedUrl(s3Url, currentCredentials as Record<string, unknown>);
+        logger.info('Generating presigned URL (server) for:', s3Url);
+        const response = await client.graphql({
+          query: getFilePresignedUrl,
+          variables: { s3Uri: s3Url, versionId: versionIdForUri(s3Url) },
+        });
+        const url = response.data?.getFilePresignedUrl?.presignedUrl;
+        if (!url) {
+          throw new Error('No presigned URL returned by server');
+        }
         setPresignedUrl(url);
       } else {
         logger.info('Using content-based viewing, no presigned URL needed');
       }
     } catch (err) {
       logger.error('Error preparing document for viewing:', err);
-      setError('Failed to load document. Please try again.');
+      // "Please try again" is advice that cannot work for a 403, and the file reads
+      // now require an assigned Cognito group — so branch on the error.
+      setError(isAuthorizationError(err) ? fileAccessMessages.denied : messages.loadFailed);
     } finally {
       setIsLoading(false);
     }
@@ -187,12 +317,12 @@ const FileViewer = ({ objectKey }: FileViewerProps): React.JSX.Element => {
 
   React.useEffect(() => {
     generateUrl();
-  }, [objectKey]);
+  }, [objectKey, bucket]);
 
   if (error) {
     return (
       <Box color="text-status-error" padding="s">
-        {error}
+        <FormattedMessage {...error} />
       </Box>
     );
   }
@@ -201,7 +331,7 @@ const FileViewer = ({ objectKey }: FileViewerProps): React.JSX.Element => {
   if (isLoading) {
     return (
       <Box textAlign="center" padding="s">
-        Loading document...
+        <FormattedMessage {...messages.loading} />
       </Box>
     );
   }
@@ -220,7 +350,7 @@ const FileViewer = ({ objectKey }: FileViewerProps): React.JSX.Element => {
       <Box className="document-container" padding={{ top: 's' }}>
         <iframe
           src={safeDataUrl}
-          title="Document Viewer"
+          title={intl.formatMessage(messages.frameTitle)}
           width="100%"
           height="800px"
           className="h-full w-full"
@@ -240,18 +370,35 @@ const FileViewer = ({ objectKey }: FileViewerProps): React.JSX.Element => {
     logger.info('Presigned URL:', presignedUrl);
 
     if (isPdf) {
-      // Special handling for PDFs - use object tag instead of iframe for better PDF support
+      // Render PDFs in an iframe rather than <object> to comply with the hardened
+      // CloudFront Content-Security-Policy (`object-src 'none'`, introduced in v0.5.9).
+      // Modern browsers render PDFs natively inside iframes using their built-in
+      // viewer (Chrome's PDFium, Firefox's pdf.js, Safari's WebKit PDF viewer).
+      //
+      // Intentionally no `sandbox` attribute on this iframe: Chrome's built-in PDF
+      // viewer relies on its own internal scripts and is blocked by Chromium when
+      // loaded inside a sandboxed iframe ("This page has been blocked by Chrome").
+      // The content is an S3 presigned URL to a file in a bucket owned by this stack
+      // and served as `Content-Type: application/pdf` with `Content-Disposition: inline`,
+      // so there is no HTML/JS execution risk from the iframe source itself.
+      //
+      // A visible "Open PDF in a new tab" link is included as a fallback for browsers
+      // that have their built-in PDF viewer disabled.
       return (
         <Box className="document-container" padding={{ top: 's' }}>
-          <object data={presignedUrl} type="application/pdf" width="100%" height="800px" className="h-full w-full">
-            <p>
-              It appears your browser does not support embedded PDFs. You can{' '}
-              <a href={presignedUrl} target="_blank" rel="noopener noreferrer">
-                download the PDF
-              </a>{' '}
-              instead.
-            </p>
-          </object>
+          <iframe
+            src={presignedUrl}
+            title={intl.formatMessage(messages.pdfFrameTitle)}
+            width="100%"
+            height="800px"
+            className="h-full w-full"
+            referrerPolicy="no-referrer"
+          />
+          <Box padding={{ top: 'xs' }}>
+            <a href={presignedUrl} target="_blank" rel="noopener noreferrer">
+              <FormattedMessage {...messages.openPdf} />
+            </a>
+          </Box>
         </Box>
       );
     }
@@ -268,7 +415,7 @@ const FileViewer = ({ objectKey }: FileViewerProps): React.JSX.Element => {
             {!imageError ? (
               <img
                 src={presignedUrl}
-                alt="Document preview"
+                alt={intl.formatMessage(messages.previewAlt)}
                 style={{
                   maxWidth: '100%',
                   maxHeight: '800px',
@@ -279,8 +426,12 @@ const FileViewer = ({ objectKey }: FileViewerProps): React.JSX.Element => {
               />
             ) : (
               <Box padding="xl">
-                <h3>🖼️ Image Document</h3>
-                <p>Unable to display this image.</p>
+                <h3>
+                  🖼️ <FormattedMessage {...messages.imageTitle} />
+                </h3>
+                <p>
+                  <FormattedMessage {...messages.imageCannotDisplay} />
+                </p>
                 <p>
                   <a
                     href={imageErrorUrl}
@@ -289,15 +440,15 @@ const FileViewer = ({ objectKey }: FileViewerProps): React.JSX.Element => {
                     style={{
                       display: 'inline-block',
                       padding: '12px 24px',
-                      backgroundColor: '#0073bb',
-                      color: 'white',
+                      backgroundColor: colorBackgroundButtonPrimaryDefault,
+                      color: colorTextButtonPrimaryDefault,
                       textDecoration: 'none',
                       borderRadius: '4px',
                       fontWeight: 'bold',
                       margin: '10px',
                     }}
                   >
-                    📥 Download Image
+                    📥 <FormattedMessage {...messages.imageDownload} />
                   </a>
                 </p>
               </Box>
@@ -309,12 +460,16 @@ const FileViewer = ({ objectKey }: FileViewerProps): React.JSX.Element => {
 
     // For Excel and Docx files, provide download link since browsers can't display them inline
     if (fileType === 'excel' || fileType === 'docx') {
-      const fileTypeName = fileType === 'excel' ? 'Excel' : 'Word';
+      const fileTypeName = FILE_TYPE_NAMES[fileType];
       return (
         <Box className="document-container" padding={{ top: 's' }} textAlign="center">
           <Box padding="xl">
-            <h3>📄 {fileTypeName} Document</h3>
-            <p>This {fileTypeName} document cannot be displayed directly in the browser.</p>
+            <h3>
+              📄 <FormattedMessage {...messages.officeTitle} values={{ app: fileTypeName }} />
+            </h3>
+            <p>
+              <FormattedMessage {...messages.officeCannotDisplay} values={{ app: fileTypeName }} />
+            </p>
             <p>
               <a
                 href={presignedUrl}
@@ -323,18 +478,20 @@ const FileViewer = ({ objectKey }: FileViewerProps): React.JSX.Element => {
                 style={{
                   display: 'inline-block',
                   padding: '12px 24px',
-                  backgroundColor: '#0073bb',
-                  color: 'white',
+                  backgroundColor: colorBackgroundButtonPrimaryDefault,
+                  color: colorTextButtonPrimaryDefault,
                   textDecoration: 'none',
                   borderRadius: '4px',
                   fontWeight: 'bold',
                   margin: '10px',
                 }}
               >
-                📥 Download {fileTypeName} File
+                📥 <FormattedMessage {...messages.officeDownload} values={{ app: fileTypeName }} />
               </a>
             </p>
-            <p style={{ fontSize: '14px', color: '#666' }}>The file will open in your default {fileTypeName} application.</p>
+            <p style={{ fontSize: '14px', color: colorTextBodySecondary }}>
+              <FormattedMessage {...messages.officeOpensIn} values={{ app: fileTypeName }} />
+            </p>
           </Box>
         </Box>
       );
@@ -345,7 +502,7 @@ const FileViewer = ({ objectKey }: FileViewerProps): React.JSX.Element => {
       <Box className="document-container" padding={{ top: 's' }}>
         <iframe
           src={presignedUrl}
-          title="Document Viewer"
+          title={intl.formatMessage(messages.frameTitle)}
           width="100%"
           height="800px"
           className="h-full w-full"
@@ -359,7 +516,7 @@ const FileViewer = ({ objectKey }: FileViewerProps): React.JSX.Element => {
   // Default fallback
   return (
     <Box textAlign="center" padding="s">
-      Unable to display document.
+      <FormattedMessage {...messages.cannotDisplay} />
     </Box>
   );
 };

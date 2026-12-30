@@ -9,7 +9,6 @@ including handling of ClientError, EventStreamError, and other exceptions.
 """
 
 import asyncio
-import re
 from unittest.mock import patch
 
 import botocore.exceptions
@@ -43,6 +42,39 @@ from idp_common.utils.bedrock_utils import (  # noqa: E402
     async_exponential_backoff_retry,
     exponential_backoff_retry,
 )
+from tests.unit._botocore_errors import (  # noqa: E402
+    bare_replies,
+    named_reply,
+    service_error,
+)
+
+
+def _bedrock_error(
+    code: str,
+    message: str = "m",
+    status: int | None = None,
+    operation: str = "Converse",
+) -> botocore.exceptions.ClientError:
+    """``code`` as a real ``bedrock-runtime`` client raises it from a JSON error
+    reply: its modelled subclass, at the status the model declares (#2050).
+
+    ``MockClientError`` stays for the cases botocore does not build from an HTTP
+    reply — event-stream errors and the streaming APIs' lower-cased spellings, which
+    arrive mid-stream — and for the vocabulary tests, whose codes are not Bedrock's
+    and must not acquire a 5xx status that would let the server-error rule pass them.
+    """
+    return service_error(named_reply(code, status, message), operation)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_backoff(monkeypatch):
+    """The decorators sleep at least 0.1 s per retry; nothing here needs the wait."""
+
+    async def no_wait(_seconds):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", no_wait)
+    monkeypatch.setattr("idp_common.utils.bedrock_utils.time.sleep", lambda _s: None)
 
 
 @pytest.mark.unit
@@ -75,15 +107,7 @@ class TestAsyncExponentialBackoffRetry:
             nonlocal call_count
             call_count += 1
             if call_count < 3:
-                raise MockClientError(
-                    {
-                        "Error": {
-                            "Code": "ThrottlingException",
-                            "Message": "Rate exceeded",
-                        }
-                    },
-                    "TestOperation",
-                )
+                raise _bedrock_error("ThrottlingException", "Rate exceeded")
             return "success"
 
         result = await throttled_func()
@@ -101,14 +125,8 @@ class TestAsyncExponentialBackoffRetry:
             nonlocal call_count
             call_count += 1
             if call_count < 2:
-                raise MockClientError(
-                    {
-                        "Error": {
-                            "Code": "ServiceUnavailableException",
-                            "Message": "Service unavailable",
-                        }
-                    },
-                    "TestOperation",
+                raise _bedrock_error(
+                    "ServiceUnavailableException", "Service unavailable"
                 )
             return "success"
 
@@ -188,17 +206,9 @@ class TestAsyncExponentialBackoffRetry:
         async def non_retryable_func():
             nonlocal call_count
             call_count += 1
-            raise MockClientError(
-                {
-                    "Error": {
-                        "Code": "AccessDeniedException",
-                        "Message": "Access denied",
-                    }
-                },
-                "TestOperation",
-            )
+            raise _bedrock_error("AccessDeniedException", "Access denied")
 
-        with pytest.raises(MockClientError) as exc_info:
+        with pytest.raises(botocore.exceptions.ClientError) as exc_info:
             await non_retryable_func()
 
         assert "AccessDeniedException" in str(exc_info.value)
@@ -213,12 +223,9 @@ class TestAsyncExponentialBackoffRetry:
         async def always_fails_func():
             nonlocal call_count
             call_count += 1
-            raise MockClientError(
-                {"Error": {"Code": "ThrottlingException", "Message": "Rate exceeded"}},
-                "TestOperation",
-            )
+            raise _bedrock_error("ThrottlingException", "Rate exceeded")
 
-        with pytest.raises(MockClientError) as exc_info:
+        with pytest.raises(botocore.exceptions.ClientError) as exc_info:
             await always_fails_func()
 
         assert "ThrottlingException" in str(exc_info.value)
@@ -233,17 +240,9 @@ class TestAsyncExponentialBackoffRetry:
         async def validation_error_func():
             nonlocal call_count
             call_count += 1
-            raise MockClientError(
-                {
-                    "Error": {
-                        "Code": "ValidationException",
-                        "Message": "Invalid parameter",
-                    }
-                },
-                "TestOperation",
-            )
+            raise _bedrock_error("ValidationException", "Invalid parameter")
 
-        with pytest.raises(MockClientError):
+        with pytest.raises(botocore.exceptions.ClientError):
             await validation_error_func()
 
         assert call_count == 1
@@ -258,14 +257,8 @@ class TestAsyncExponentialBackoffRetry:
             nonlocal call_count
             call_count += 1
             if call_count < 2:
-                raise MockClientError(
-                    {
-                        "Error": {
-                            "Code": "ValidationException",
-                            "Message": "Output blocked by content filtering policy",
-                        }
-                    },
-                    "TestOperation",
+                raise _bedrock_error(
+                    "ValidationException", "Output blocked by content filtering policy"
                 )
             return "success"
 
@@ -335,10 +328,7 @@ class TestAsyncExponentialBackoffRetry:
         async def tracking_func():
             nonlocal call_count
             call_count += 1
-            raise MockClientError(
-                {"Error": {"Code": "ThrottlingException", "Message": "Rate exceeded"}},
-                "TestOperation",
-            )
+            raise _bedrock_error("ThrottlingException", "Rate exceeded")
 
         # Patch asyncio.sleep to capture delay values
         original_sleep = asyncio.sleep
@@ -348,7 +338,7 @@ class TestAsyncExponentialBackoffRetry:
             await original_sleep(0.001)  # Actually sleep a tiny bit
 
         with patch("asyncio.sleep", mock_sleep):
-            with pytest.raises(MockClientError):
+            with pytest.raises(botocore.exceptions.ClientError):
                 await tracking_func()
 
         assert call_count == 4
@@ -397,6 +387,49 @@ class TestAsyncExponentialBackoffRetry:
                 f"Expected 2 calls for {error_code}, got {call_count}"
             )
 
+    @pytest.mark.asyncio
+    async def test_retry_on_read_timeout_message(self):
+        """Bedrock read timeouts (urllib3 pool text, often wrapped by Strands as
+        EventLoopException) must be retried via message-substring match, not
+        fail the whole section. Regression for the 11-min LargeTruist hang."""
+        call_count = 0
+
+        @async_exponential_backoff_retry(max_retries=3, initial_delay=0.01)
+        async def timeout_func():
+            nonlocal call_count
+            call_count += 1
+            if call_count < 2:
+                # Mirrors the real wrapped message we observed.
+                raise RuntimeError(
+                    "AWSHTTPSConnectionPool(host='bedrock-runtime.us-west-2."
+                    "amazonaws.com', port=443): Read timed out."
+                )
+            return "success"
+
+        result = await timeout_func()
+        assert result == "success"
+        assert call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_retry_on_read_timeout_error_by_name(self):
+        """botocore ReadTimeoutError (by exception type name) is retryable."""
+        call_count = 0
+
+        class ReadTimeoutError(Exception):
+            pass
+
+        @async_exponential_backoff_retry(max_retries=3, initial_delay=0.01)
+        async def timeout_func():
+            nonlocal call_count
+            call_count += 1
+            if call_count < 2:
+                raise ReadTimeoutError("read timeout on endpoint")
+            return "success"
+
+        result = await timeout_func()
+        assert result == "success"
+        assert call_count == 2
+
 
 @pytest.mark.unit
 class TestExponentialBackoffRetry:
@@ -417,6 +450,97 @@ class TestExponentialBackoffRetry:
         assert result == "success"
         assert call_count == 1
 
+    def test_retry_on_lowercase_internal_server_exception(self):
+        """Regression: the streaming spelling must retry.
+
+        Reported live from synthetic data generation:
+        "An error occurred (internalServerException) when calling the
+        ConverseStream operation ... Try your request again" — and the caller
+        failed on the first attempt. converse_stream is wrapped by THIS
+        (synchronous) decorator, whose retryable list was a narrower hardcoded
+        four that omitted InternalServerException entirely; the async decorator's
+        list had it, but only in the capitalised non-streaming spelling. Bedrock's
+        streaming APIs lower-case the first letter of the same condition, so both
+        halves of the bug had to be fixed: share DEFAULT_RETRYABLE_ERRORS, and
+        compare case-insensitively.
+        """
+        call_count = 0
+
+        @exponential_backoff_retry(max_retries=3, initial_delay=0.01)
+        def flaky_stream():
+            nonlocal call_count
+            call_count += 1
+            if call_count < 3:
+                raise MockClientError(
+                    {
+                        "Error": {
+                            "Code": "internalServerException",
+                            "Message": "The system encountered an unexpected error during processing. Try your request again.",
+                        }
+                    },
+                    "ConverseStream",
+                )
+            return "recovered"
+
+        assert flaky_stream() == "recovered"
+        assert call_count == 3
+
+    def test_retry_on_capitalised_internal_server_exception(self):
+        """The non-streaming spelling retries here too (it previously did not)."""
+        call_count = 0
+
+        @exponential_backoff_retry(max_retries=3, initial_delay=0.01)
+        def flaky():
+            nonlocal call_count
+            call_count += 1
+            if call_count < 2:
+                raise _bedrock_error("InternalServerException", "transient")
+            return "ok"
+
+        assert flaky() == "ok"
+        assert call_count == 2
+
+    def test_sync_decorator_shares_the_default_retryable_set(self):
+        """Guards against the two decorators drifting apart again.
+
+        The sync path silently had a much narrower list than the async one, which
+        is why a condition listed as retryable still failed a streaming call.
+        """
+        from idp_common.utils.bedrock_utils import DEFAULT_RETRYABLE_ERRORS
+
+        call_count = 0
+
+        @exponential_backoff_retry(max_retries=2, initial_delay=0.01)
+        def unavailable():
+            nonlocal call_count
+            call_count += 1
+            raise MockClientError(
+                {"Error": {"Code": "serviceUnavailableException", "Message": "busy"}},
+                "ConverseStream",
+            )
+
+        # Listed (capitalised) in the shared set, sent lower-cased by streaming.
+        assert "ServiceUnavailableException" in DEFAULT_RETRYABLE_ERRORS
+        with pytest.raises(botocore.exceptions.ClientError):
+            unavailable()
+        assert call_count == 2, "should have retried before giving up"
+
+    def test_still_does_not_retry_a_genuine_client_error(self):
+        """Case-insensitivity must not turn real failures into retry storms."""
+        call_count = 0
+
+        @exponential_backoff_retry(max_retries=3, initial_delay=0.01)
+        def denied():
+            nonlocal call_count
+            call_count += 1
+            raise _bedrock_error(
+                "AccessDeniedException", "no", operation="ConverseStream"
+            )
+
+        with pytest.raises(botocore.exceptions.ClientError):
+            denied()
+        assert call_count == 1
+
     def test_retry_on_throttling_exception(self):
         """Test retry on ThrottlingException."""
         call_count = 0
@@ -426,15 +550,7 @@ class TestExponentialBackoffRetry:
             nonlocal call_count
             call_count += 1
             if call_count < 3:
-                raise MockClientError(
-                    {
-                        "Error": {
-                            "Code": "ThrottlingException",
-                            "Message": "Rate exceeded",
-                        }
-                    },
-                    "TestOperation",
-                )
+                raise _bedrock_error("ThrottlingException", "Rate exceeded")
             return "success"
 
         result = throttled_func()
@@ -450,12 +566,9 @@ class TestExponentialBackoffRetry:
         def always_fails_func():
             nonlocal call_count
             call_count += 1
-            raise MockClientError(
-                {"Error": {"Code": "ThrottlingException", "Message": "Rate exceeded"}},
-                "TestOperation",
-            )
+            raise _bedrock_error("ThrottlingException", "Rate exceeded")
 
-        with pytest.raises(MockClientError) as exc_info:
+        with pytest.raises(botocore.exceptions.ClientError) as exc_info:
             always_fails_func()
 
         assert "ThrottlingException" in str(exc_info.value)
@@ -475,6 +588,153 @@ class TestExponentialBackoffRetry:
             generic_error_func()
 
         assert call_count == 1
+
+
+class EventLoopException(Exception):
+    """Stands in for Strands' wrapper, raised ``from`` the Bedrock error."""
+
+
+#: Replies both decorators retry, each turned into its ``ConverseStream`` error by a
+#: real client: the bare statuses botocore uses as the code when a reply names no
+#: error type (#2036), each with an empty body and with an HTML one, and a named code
+#: in neither vocabulary that is retried for its 500 status alone.
+_RETRIED_SERVER_ERRORS = {
+    "500": bare_replies(500),
+    "502": bare_replies(502),
+    "503": bare_replies(503),
+    "504": bare_replies(504),
+    # A front end's throttle, which names no error type either (#2112).
+    "429": bare_replies(429),
+    "InternalFailure": (named_reply("InternalFailure", 500),),
+}
+
+#: A 501 fails the same way every time; a bare 4xx is a request error.
+_NOT_RETRIED_STATUS_ERRORS = {
+    "501": bare_replies(501),
+    "400": bare_replies(400),
+    "AccessDenied": (named_reply("AccessDenied", 403),),
+}
+
+
+def _stream_errors(replies) -> list[tuple[str, botocore.exceptions.ClientError]]:
+    return [(reply.label, service_error(reply, "ConverseStream")) for reply in replies]
+
+
+@pytest.mark.unit
+class TestHttpServerErrorsAreRetried:
+    """#2036: an HTTP 500, 502, 503 or 504 is retried whatever code it carries, on
+    both decorators, as on the Converse ladder in ``bedrock/client.py``."""
+
+    @staticmethod
+    def _flaky_sync(error: Exception):
+        calls = []
+
+        @exponential_backoff_retry(max_retries=3, initial_delay=0.01)
+        def call():
+            calls.append(1)
+            if len(calls) == 1:
+                raise error
+            return "ok"
+
+        return call, calls
+
+    @staticmethod
+    def _flaky_async(error: Exception, **decorator_kwargs):
+        calls = []
+
+        @async_exponential_backoff_retry(
+            max_retries=3, initial_delay=0.01, **decorator_kwargs
+        )
+        async def call():
+            calls.append(1)
+            if len(calls) == 1:
+                raise error
+            return "ok"
+
+        return call, calls
+
+    @staticmethod
+    def _wrapped(error: Exception) -> Exception:
+        try:
+            raise EventLoopException(str(error)) from error
+        except EventLoopException as wrapped:
+            return wrapped
+
+    @pytest.mark.parametrize("reply", sorted(_RETRIED_SERVER_ERRORS))
+    def test_sync_retries_a_server_error(self, reply):
+        for what, error in _stream_errors(_RETRIED_SERVER_ERRORS[reply]):
+            call, calls = self._flaky_sync(error)
+            assert call() == "ok", what
+            assert len(calls) == 2, what
+
+    @pytest.mark.parametrize("reply", sorted(_NOT_RETRIED_STATUS_ERRORS))
+    def test_sync_does_not_retry_other_statuses(self, reply):
+        for what, error in _stream_errors(_NOT_RETRIED_STATUS_ERRORS[reply]):
+            call, calls = self._flaky_sync(error)
+            with pytest.raises(botocore.exceptions.ClientError):
+                call()
+            assert len(calls) == 1, what
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("wrapped", [False, True], ids=["raw", "wrapped"])
+    @pytest.mark.parametrize("reply", sorted(_RETRIED_SERVER_ERRORS))
+    async def test_async_retries_a_server_error(self, reply, wrapped):
+        for what, error in _stream_errors(_RETRIED_SERVER_ERRORS[reply]):
+            call, calls = self._flaky_async(self._wrapped(error) if wrapped else error)
+            assert await call() == "ok", what
+            assert len(calls) == 2, what
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("wrapped", [False, True], ids=["raw", "wrapped"])
+    @pytest.mark.parametrize("reply", sorted(_NOT_RETRIED_STATUS_ERRORS))
+    async def test_async_does_not_retry_other_statuses(self, reply, wrapped):
+        for what, error in _stream_errors(_NOT_RETRIED_STATUS_ERRORS[reply]):
+            raised = self._wrapped(error) if wrapped else error
+            call, calls = self._flaky_async(raised)
+            with pytest.raises(type(raised)):
+                await call()
+            assert len(calls) == 1, what
+
+    @staticmethod
+    def _lambda_502() -> botocore.exceptions.ClientError:
+        """Lambda answers ``KMSAccessDeniedException`` with a 502, and a retry
+        fails the same way: the 5xx rule is for Bedrock replies only."""
+        error = service_error(
+            named_reply("KMSAccessDeniedException", message="denied", service="lambda"),
+            "Invoke",
+            "lambda",
+        )
+        assert error.response["ResponseMetadata"]["HTTPStatusCode"] == 502
+        return error
+
+    def test_sync_does_not_retry_another_services_5xx(self):
+        call, calls = self._flaky_sync(self._lambda_502())
+        with pytest.raises(botocore.exceptions.ClientError):
+            call()
+        assert len(calls) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("wrapped", [False, True], ids=["raw", "wrapped"])
+    async def test_async_does_not_retry_another_services_5xx(self, wrapped):
+        error = self._lambda_502()
+        raised = self._wrapped(error) if wrapped else error
+        call, calls = self._flaky_async(raised)
+        with pytest.raises(type(raised)):
+            await call()
+        assert len(calls) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("wrapped", [False, True], ids=["raw", "wrapped"])
+    async def test_a_narrowed_vocabulary_has_no_5xx_rule(self, wrapped):
+        """A caller that names its own codes gets exactly those codes."""
+        for what, error in _stream_errors(bare_replies(500)):
+            raised = self._wrapped(error) if wrapped else error
+            call, calls = self._flaky_async(
+                raised, retryable_errors={"ThrottlingException"}
+            )
+            with pytest.raises(type(raised)):
+                await call()
+            assert len(calls) == 1, what
 
 
 @pytest.mark.unit
@@ -561,27 +821,3 @@ class TestEventStreamErrorHandling:
             await converse_stream_func()
 
         assert call_count == 1
-
-    def test_error_code_extraction_regex(self):
-        """Test that the regex correctly extracts error codes from exception messages."""
-        test_cases = [
-            (
-                "An error occurred (serviceUnavailableException) when calling the ConverseStream operation",
-                "serviceUnavailableException",
-            ),
-            (
-                "An error occurred (ThrottlingException) when calling the Converse operation",
-                "ThrottlingException",
-            ),
-            (
-                "An error occurred (ModelErrorException) when calling the InvokeModel operation: Model error",
-                "ModelErrorException",
-            ),
-        ]
-
-        for message, expected_code in test_cases:
-            match = re.search(r"\((\w+)\)", message)
-            assert match is not None, f"Failed to match: {message}"
-            assert match.group(1) == expected_code, (
-                f"Expected {expected_code}, got {match.group(1)}"
-            )

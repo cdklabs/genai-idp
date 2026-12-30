@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT-0
 
 /* eslint-disable react/no-array-index-key */
-/* eslint-disable no-use-before-define */
-import React, { useState, useRef, useEffect } from 'react';
+
+import React, { useState, useMemo } from 'react';
 import {
   Box,
   SpaceBetween,
@@ -15,23 +15,533 @@ import {
   Button,
   Header,
   Container,
+  ExpandableSection,
   Modal,
   Tabs,
+  Alert,
 } from '@cloudscape-design/components';
 import type { BoxProps } from '@cloudscape-design/components';
+import { useNavigate } from 'react-router';
+import { defineMessages, FormattedMessage, useIntl, type IntlShape, type NoMessageValues } from 'react-intl';
 import SchemaBuilder from '../json-schema-builder/SchemaBuilder';
+import type { PolicyRuleFindings } from '../json-schema-builder/utils/specificity';
+import FieldDescription, { stripInlineMarkdown } from './FieldDescription';
+import { humanizeKey } from './config-schema-text';
+import { localizeConfigSchema } from './localize-config-schema';
+import RoutingLayout from '../config-routing/RoutingLayout';
+import type { RoutingConfig } from '../config-routing/routing-types';
+import useSyntheticDataGenerator from '../../hooks/use-synthetic-data-generator';
+import useUserRole from '../../hooks/use-user-role';
+import { TEST_STUDIO_PATH } from '../../routes/constants';
+import { blueprintService, blueprintServiceName, isBlueprintModeFlagPath, usesAwsBlueprints } from '../../utils/blueprint-mode';
+import {
+  HOOK_ONLY_POLICY,
+  hookOnlyFieldRule,
+  isHookOnlyProfile,
+  isRejectedValue,
+  type HookOnlyFieldRule,
+} from '../../utils/hook-only-policy';
+import { HookOnlyProfileContext } from '../../contexts/hook-only-profile';
+import { hookOnlyFieldMessages, hookOnlyOptionMessage, hookOnlySettingMessage } from '../common/hook-only-messages';
+
+const messages = defineMessages<{
+  routingTab: NoMessageValues;
+  generateWritersOnly: NoMessageValues;
+  adminOnlySection: NoMessageValues;
+  adminOnlyField: NoMessageValues;
+  blueprintModeOn: { readonly service: string };
+  blueprintModeOff: NoMessageValues;
+  generateTestSet: NoMessageValues;
+  constraintMin: { readonly value: string };
+  constraintMax: { readonly value: string };
+  nameRequired: NoMessageValues;
+  nameExists: NoMessageValues;
+  collapseSection: NoMessageValues;
+  expandSection: NoMessageValues;
+  collapseList: NoMessageValues;
+  expandList: NoMessageValues;
+  listHeading: { readonly label: string; readonly count: number };
+  customized: NoMessageValues;
+  noItems: NoMessageValues;
+  removeItem: NoMessageValues;
+  itemNumbered: { readonly label: string; readonly number: number };
+  addItem: { readonly label: string };
+  expandEditor: NoMessageValues;
+  restoreDefault: NoMessageValues;
+  unsavedChange: NoMessageValues;
+  processingSettingsTab: NoMessageValues;
+  profileDescriptionLabel: NoMessageValues;
+  profileDescriptionHint: NoMessageValues;
+  profileDescriptionTooLong: NoMessageValues;
+  profileDescriptionPlaceholder: NoMessageValues;
+  documentSchemaTab: NoMessageValues;
+  policySchemaTab: NoMessageValues;
+  addNewItemHeader: { readonly label: string };
+  addItemHeader: NoMessageValues;
+  cancel: NoMessageValues;
+  add: NoMessageValues;
+  nameLabel: NoMessageValues;
+  nameHint: NoMessageValues;
+  namePlaceholder: NoMessageValues;
+  editFieldHeader: { readonly label: string };
+  editHeader: NoMessageValues;
+  done: NoMessageValues;
+}>({
+  blueprintModeOn: {
+    id: 'configuration.builder.blueprintModeOn',
+    defaultMessage:
+      'Switching to Blueprint mode replaces the OCR / Classification / Extraction steps with {service}. Those sections are hidden and the Blueprint mode settings apply instead. Save to keep this change.',
+    description:
+      'Warning under the Blueprint mode toggle of the configuration form after it was turned on and not yet saved. {service} is the AWS service the profile selects: Amazon Bedrock Data Automation or Amazon Textract Insights.',
+  },
+  blueprintModeOff: {
+    id: 'configuration.builder.blueprintModeOff',
+    defaultMessage:
+      'Switching off Blueprint mode restores the OCR / Classification / Extraction pipeline and hides the Blueprint mode settings. Save to keep this change.',
+    description: 'Warning under the Blueprint mode toggle of the configuration form after it was turned off and not yet saved.',
+  },
+  routingTab: {
+    id: 'configuration.builder.routingTab',
+    defaultMessage: 'Routing Rules',
+    description: 'Label of the configuration tab that holds the routing rules of a profile.',
+  },
+  adminOnlySection: {
+    id: 'configuration.builder.adminOnlySection',
+    defaultMessage:
+      'Only Admins can change these settings, because they control what the pipeline runs and how documents are checked and reviewed.',
+    description:
+      'Notice above a group of configuration settings shown read-only to a user who is not an Admin (for example the human review, malware scanning or pre-processing hook settings).',
+  },
+  adminOnlyField: {
+    id: 'configuration.builder.adminOnlyField',
+    defaultMessage: 'Only Admins can change this setting, because it names what the pipeline runs.',
+    description:
+      'Note under one configuration setting shown read-only to a user who is not an Admin, such as a LambdaHook function ARN or a list of post-step hooks.',
+  },
+  generateWritersOnly: {
+    id: 'configuration.builder.generateWritersOnly',
+    defaultMessage: 'Generating a test set is available to Admins and Authors.',
+    description:
+      'Reason shown on the disabled Generate test set button of the Document Schema tab, for a user who is not an Admin or Author.',
+  },
+  generateTestSet: {
+    id: 'configuration.builder.generateTestSet',
+    defaultMessage: 'Generate test set',
+    description:
+      'Button on the Document Schema tab of the configuration page that opens Test Studio to generate a test set for this profile.',
+  },
+  constraintMin: {
+    id: 'configuration.builder.constraintMin',
+    defaultMessage: 'Min: {value}',
+    description: 'Constraint shown under a number setting of the configuration editor. {value} is the smallest value allowed.',
+  },
+  constraintMax: {
+    id: 'configuration.builder.constraintMax',
+    defaultMessage: 'Max: {value}',
+    description: 'Constraint shown under a number setting of the configuration editor. {value} is the largest value allowed.',
+  },
+  nameRequired: {
+    id: 'configuration.builder.nameRequired',
+    defaultMessage: 'Name is required',
+    description: 'Error in the dialog that adds an entry to a list of the configuration editor, when no name was entered.',
+  },
+  nameExists: {
+    id: 'configuration.builder.nameExists',
+    defaultMessage: 'An item with this name already exists',
+    description:
+      'Error in the dialog that adds an entry to a list of the configuration editor, when the list already has an entry of that name.',
+  },
+  collapseSection: {
+    id: 'configuration.builder.collapseSection',
+    defaultMessage: 'Collapse section',
+    description: 'Accessible name of the button that collapses a section of the configuration editor.',
+  },
+  expandSection: {
+    id: 'configuration.builder.expandSection',
+    defaultMessage: 'Expand section',
+    description: 'Accessible name of the button that expands a section of the configuration editor.',
+  },
+  collapseList: {
+    id: 'configuration.builder.collapseList',
+    defaultMessage: 'Collapse list',
+    description: 'Accessible name of the button that collapses a list of entries in the configuration editor.',
+  },
+  expandList: {
+    id: 'configuration.builder.expandList',
+    defaultMessage: 'Expand list',
+    description: 'Accessible name of the button that expands a list of entries in the configuration editor.',
+  },
+  listHeading: {
+    id: 'configuration.builder.listHeading',
+    defaultMessage: '{label} ({count})',
+    description:
+      "Heading of a list of entries in the configuration editor. {label} is the list's name, such as Classes, and {count} the number of entries in it.",
+  },
+  customized: {
+    id: 'configuration.builder.customized',
+    defaultMessage: '(customized)',
+    description: 'Marker after a list or list entry of the configuration editor whose value differs from the default configuration.',
+  },
+  noItems: {
+    id: 'configuration.builder.noItems',
+    defaultMessage: 'No items added yet',
+    description: 'Shown in an empty list of the configuration editor.',
+  },
+  removeItem: {
+    id: 'configuration.builder.removeItem',
+    defaultMessage: 'Remove item',
+    description: 'Accessible name of the button that removes an entry from a list of the configuration editor.',
+  },
+  itemNumbered: {
+    id: 'configuration.builder.itemNumbered',
+    defaultMessage: '{label} {number}',
+    description:
+      'Name shown for an unnamed entry of a list in the configuration editor. {label} is the name of one entry, such as Class, and {number} its position in the list.',
+  },
+  addItem: {
+    id: 'configuration.builder.addItem',
+    defaultMessage: 'Add {label}',
+    description: 'Button under a list of the configuration editor that adds an entry. {label} is the name of one entry, such as Class.',
+  },
+  expandEditor: {
+    id: 'configuration.builder.expandEditor',
+    defaultMessage: 'Expand editor',
+    description: 'Link under a prompt setting of the configuration editor that opens a larger editor for it.',
+  },
+  restoreDefault: {
+    id: 'configuration.builder.restoreDefault',
+    defaultMessage: 'Restore default',
+    description: 'Link beside a setting of the configuration editor whose value differs from the default; it puts the default value back.',
+  },
+  unsavedChange: {
+    id: 'configuration.builder.unsavedChange',
+    defaultMessage: 'Unsaved change',
+    description: 'Tooltip of the dot beside a setting of the configuration editor that was changed and not yet saved.',
+  },
+  processingSettingsTab: {
+    id: 'configuration.builder.processingSettingsTab',
+    defaultMessage: 'Processing Settings',
+    description: 'Label of the configuration page tab that holds the processing settings of a profile.',
+  },
+  profileDescriptionLabel: {
+    id: 'configuration.builder.profileDescriptionLabel',
+    defaultMessage: 'Profile Description',
+    description:
+      'Label of the field, at the top of the Processing Settings tab, that holds a short description of the configuration profile.',
+  },
+  profileDescriptionHint: {
+    id: 'configuration.builder.profileDescriptionHint',
+    defaultMessage: 'Optional description for this configuration profile (max 200 characters)',
+    description: 'Help text of the Profile Description field of the configuration page.',
+  },
+  profileDescriptionTooLong: {
+    id: 'configuration.builder.profileDescriptionTooLong',
+    defaultMessage: 'Description cannot exceed 200 characters',
+    description: 'Error under the Profile Description field of the configuration page when the description is too long.',
+  },
+  profileDescriptionPlaceholder: {
+    id: 'configuration.builder.profileDescriptionPlaceholder',
+    defaultMessage: 'Enter a description for this configuration profile...',
+    description: 'Placeholder of the Profile Description field of the configuration page.',
+  },
+  documentSchemaTab: {
+    id: 'configuration.builder.documentSchemaTab',
+    defaultMessage: 'Document Schema',
+    description: "Label of the configuration page tab that edits the profile's document classes.",
+  },
+  policySchemaTab: {
+    id: 'configuration.builder.policySchemaTab',
+    defaultMessage: 'Policy Schema',
+    description: "Label of the configuration page tab that edits the profile's policy classes (rule validation).",
+  },
+  addNewItemHeader: {
+    id: 'configuration.builder.addNewItemHeader',
+    defaultMessage: 'Add new {label}',
+    description:
+      'Heading of the dialog that adds an entry to a list of the configuration editor. {label} is the name of one entry, such as Class.',
+  },
+  addItemHeader: {
+    id: 'configuration.builder.addItemHeader',
+    defaultMessage: 'Add Item',
+    description: 'Heading of the dialog that adds an entry to a list of the configuration editor, when the list names no entry type.',
+  },
+  cancel: {
+    id: 'configuration.builder.cancel',
+    defaultMessage: 'Cancel',
+    description: 'Button that closes the dialog that adds an entry to a list of the configuration editor, adding nothing.',
+  },
+  add: {
+    id: 'configuration.builder.add',
+    defaultMessage: 'Add',
+    description: 'Button that adds the entry in the dialog that adds an entry to a list of the configuration editor.',
+  },
+  nameLabel: {
+    id: 'configuration.builder.nameLabel',
+    defaultMessage: 'Name',
+    description: 'Label of the name field in the dialog that adds an entry to a list of the configuration editor.',
+  },
+  nameHint: {
+    id: 'configuration.builder.nameHint',
+    defaultMessage: 'Enter a unique name for this item',
+    description: 'Help text of the name field in the dialog that adds an entry to a list of the configuration editor.',
+  },
+  namePlaceholder: {
+    id: 'configuration.builder.namePlaceholder',
+    defaultMessage: 'Enter name',
+    description: 'Placeholder of the name field in the dialog that adds an entry to a list of the configuration editor.',
+  },
+  editFieldHeader: {
+    id: 'configuration.builder.editFieldHeader',
+    defaultMessage: 'Edit {label}',
+    description: "Heading of the large editor for a prompt setting of the configuration editor. {label} is the setting's label.",
+  },
+  editHeader: {
+    id: 'configuration.builder.editHeader',
+    defaultMessage: 'Edit',
+    description: 'Heading of the large editor for a prompt setting of the configuration editor, before it names a setting.',
+  },
+  done: {
+    id: 'configuration.builder.done',
+    defaultMessage: 'Done',
+    description: 'Button that closes the large editor for a prompt setting of the configuration editor.',
+  },
+});
+
+// A setting only an Admin may change, shown read-only to anyone else, with a note. The
+// API marks these in the schema (`adminOnly`) from the same definition its write guard
+// refuses an Author's change to them with (idp_common.config.admin_settings); the
+// controls inside are rendered read-only by renderField.
+const AdminOnlySetting = ({ group, children }: { group: boolean; children: React.ReactNode }): React.JSX.Element => (
+  <SpaceBetween size="xxs">
+    {group && (
+      <Alert type="info">
+        <FormattedMessage {...messages.adminOnlySection} />
+      </Alert>
+    )}
+    <div data-admin-only="true">{children}</div>
+    {!group && (
+      <Box variant="small" color="text-body-secondary">
+        <FormattedMessage {...messages.adminOnlyField} />
+      </Box>
+    )}
+  </SpaceBetween>
+);
+
+const GenerateTestSetButton = ({ canWrite, onClick }: { canWrite: boolean; onClick: () => void }): React.JSX.Element => {
+  const intl = useIntl();
+  return (
+    <Button iconName="add-plus" onClick={onClick} disabled={!canWrite} disabledReason={intl.formatMessage(messages.generateWritersOnly)}>
+      <FormattedMessage {...messages.generateTestSet} />
+    </Button>
+  );
+};
+
+// Its own component so that `useIntl` runs only once the Blueprint-mode toggle has changed.
+const BlueprintModeChangeWarning = ({
+  turnedOn,
+  formValues,
+}: {
+  turnedOn: boolean;
+  formValues: Record<string, unknown>;
+}): React.JSX.Element => {
+  const intl = useIntl();
+  return turnedOn ? (
+    <FormattedMessage {...messages.blueprintModeOn} values={{ service: blueprintServiceName(blueprintService(formValues), intl) }} />
+  ) : (
+    <FormattedMessage {...messages.blueprintModeOff} />
+  );
+};
+
+/**
+ * What a field says in a hook-only profile (see utils/hook-only-policy.ts): the
+ * constraint under it, and a warning when its current value is one a save is refused
+ * for. Built only while the edited profile is hook-only, so a form without the setting
+ * renders exactly as before.
+ */
+const hookOnlyNotes = (
+  rule: HookOnlyFieldRule,
+  value: unknown,
+  hasChoices: boolean,
+): { constraint: React.ReactNode; warning?: React.ReactNode } => {
+  if (rule.kind === 'refused_feature') {
+    return { constraint: <FormattedMessage {...hookOnlySettingMessage(rule.feature)} /> };
+  }
+  if (rule.kind === 'rejected_option') {
+    const reason = <FormattedMessage {...hookOnlyOptionMessage(rule.option)} />;
+    return isRejectedValue(rule, value) ? { constraint: undefined, warning: reason } : { constraint: reason };
+  }
+  const named = value !== undefined && value !== null && String(value) !== '' ? String(value) : null;
+  return {
+    constraint: (
+      <FormattedMessage
+        {...(!hasChoices
+          ? hookOnlyFieldMessages.enterLambdaHook
+          : rule.emptyAllowed
+            ? hookOnlyFieldMessages.lambdaHookOrEmpty
+            : hookOnlyFieldMessages.lambdaHookOnly)}
+      />
+    ),
+    warning:
+      named && named !== HOOK_ONLY_POLICY.lambdaHookModel ? (
+        <FormattedMessage {...hookOnlyFieldMessages.valueNotAllowed} values={{ value: named }} />
+      ) : undefined,
+  };
+};
+
+// Numeric sort weight for a schema property's `order`.
+//
+// Fractional orders are used deliberately to slot a new section between two
+// existing ones without renumbering every sibling (e.g. `preprocessing: 2.5`
+// before OCR, `postprocessing: 9.5` between Evaluation and Discovery). Those
+// must NOT be truncated to an integer: parseInt('9.5') is 9, which ties with
+// Evaluation and leaves the resulting position down to sort tie-breaking rather
+// than the schema's stated intent. Non-numeric or absent values sort last.
+const ORDER_LAST = 999;
+function getOrderWeight(order: unknown): number {
+  if (order === undefined || order === null) return ORDER_LAST;
+  const parsed = parseFloat(String(order));
+  return Number.isFinite(parsed) ? parsed : ORDER_LAST;
+}
+
+// Concise field label: prefer an explicit schema `title`, else humanize the key.
+// The (potentially long) `description` is shown separately as help text.
+function getFieldLabel(key: string, property: { title?: unknown }): string {
+  const title = property?.title;
+  return typeof title === 'string' && title.trim() ? title : humanizeKey(key);
+}
+
+// Whether a model ID exposes a reasoning-effort control. Mirrors the backend
+// gate (idp_common/bedrock/client.py::is_claude_effort_model + is_grok_model +
+// is_astra_model + the OpenAI Responses path): OpenAI GPT-5.x, OpenAI GPT-6
+// Astra, xAI Grok, and Claude Sonnet 5 / Sonnet 4.6 / Opus 4.5-4.8 / Opus 5 /
+// Opus 5.5 / Fable 5 (NOT Sonnet 4.5 or Haiku 4.5). Handles us./eu./global.
+// prefixes, the :1m suffix, and dated/versioned foundation IDs via substring.
+//
+// The effort picklist is a superset across families and each backend drops the
+// values its model rejects: Claude has no 'minimal', GPT-5.x has no
+// 'xhigh'/'max', Grok accepts none/low/medium/high/xhigh but NOT 'max', and
+// GPT-6 Astra accepts none/low/medium/high/xhigh/max but NOT 'minimal'.
+const _CLAUDE_EFFORT_TOKENS = [
+  'claude-sonnet-5',
+  'claude-sonnet-4-6',
+  'claude-opus-4-5',
+  'claude-opus-4-6',
+  'claude-opus-4-7',
+  'claude-opus-4-8',
+  'claude-opus-5',
+  // Redundant by substring ('claude-opus-5' already matches 'claude-opus-5-5')
+  // and listed anyway, so that a future Opus 5.x which does NOT take effort has to
+  // be decided here rather than inheriting a match. On Opus 5.5 effort is the only
+  // thinking control — thinking cannot be disabled — and its default is 'medium'
+  // per the Bedrock model card (a default is not observable from a response),
+  // not the 'high' every other model here defaults to.
+  'claude-opus-5-5',
+  // Redundant by substring in the same way ('claude-sonnet-5' already matches
+  // 'claude-sonnet-5-5') and listed for the same reason. All five effort levels are
+  // accepted (verified live on Converse, us.anthropic.claude-sonnet-5-5, us-east-1,
+  // 2026-10-14). Its card default is 'high' — the ordinary one, NOT the 'medium'
+  // that Opus 5.5 and Haiku 5.5 carry. Unlike Opus 5.5 thinking can be turned off,
+  // but not with { type: 'disabled' }: this model wants { type: 'between_tools' }.
+  'claude-sonnet-5-5',
+  'claude-fable-5',
+  // Haiku 5.5 is the first Haiku to accept effort — Haiku 4.5 rejects it with a
+  // 400, which is why the comment above excludes it by name. Default 'medium' per
+  // the model card, and unlike Opus 5.5 thinking can still be disabled here.
+  'claude-haiku-5-5',
+  // Sonnet 5.6 and Opus 5.6, redundant by substring and listed for the same reason
+  // as the 5.5 entries. All five levels accepted (verified live on Converse, us.
+  // profiles, us-east-1, 2026-12-21); card default 'medium'. Thinking cannot be
+  // disabled on either, so effort is their only thinking control.
+  'claude-sonnet-5-6',
+  'claude-opus-5-6',
+];
+function modelSupportsReasoningEffort(modelId: unknown): boolean {
+  if (typeof modelId !== 'string' || !modelId) {
+    return false;
+  }
+  const id = modelId.toLowerCase();
+  if (id.includes('openai.gpt-5') || id.includes('openai.gpt-6-astra') || id.includes('xai.grok')) {
+    return true;
+  }
+  return _CLAUDE_EFFORT_TOKENS.some((t) => id.includes(t));
+}
 
 // Type for schema property definitions used throughout the config builder
 interface SchemaProperty {
   type?: string;
+  title?: string;
   properties?: Record<string, SchemaProperty>;
   items?: SchemaProperty;
   enum?: string[];
   default?: unknown;
   order?: string | number;
   description?: string;
-  dependsOn?: { field: string; values?: unknown[]; value?: unknown };
+  dependsOn?: {
+    field: string;
+    values?: unknown[];
+    value?: unknown;
+    valuePrefix?: string;
+    // Show only when the dependency field holds a model ID that supports a
+    // reasoning-effort control (OpenAI GPT-5.x or effort-capable Claude). Used
+    // by the reasoning_effort selector, which applies to more than one model
+    // family and therefore can't be gated by a single valuePrefix.
+    reasoningCapable?: boolean;
+  };
+  // Show this field only when EVERY listed condition holds. Composes with
+  // dependsOn and hideWhen (all three must pass to render).
+  //
+  // Why this exists alongside dependsOn: dependsOn takes exactly ONE field and
+  // one value set, which cannot express "images are on AND granularity is
+  // page" — the shape the classification panel needs, where granularity and
+  // modality are deliberately independent settings whose combinations decide
+  // what applies. Rather than growing dependsOn into something that means two
+  // things depending on its keys, this is the n-condition form, and `not` gives
+  // it the negation dependsOn also lacks.
+  //
+  // `field` resolves in the NEAREST ENCLOSING SCOPE that has it: from
+  // `classification.combined.llm.image.target_width`, the field
+  // `modality.images` is looked for at `...llm.image.modality.images`, then
+  // `classification.combined.llm.modality.images`, and so on up to
+  // `modality.images`. That is what lets
+  // a condition reference a sibling object's field without spelling out the
+  // whole path, which dependsOn (sibling-then-root only) cannot do.
+  showWhen?: Array<{
+    field: string;
+    value?: unknown;
+    values?: unknown[];
+    not?: unknown;
+    notValues?: unknown[];
+  }>;
+  // An authored group: renders a titled (optionally collapsible) section, and
+  // renders even when its own key is absent from the stored configuration. See
+  // the note in renderField — that second half is a property of every authored
+  // group, not an opt-in, because a group whose key has never been written (or
+  // was deleted when its last field was cleared) would otherwise be invisible
+  // with every field inside it unreachable and nothing saying why. Modality,
+  // whose two flags both default to empty, is permanently in that state.
   sectionLabel?: string;
+  // Display text for enum values, keyed by the stored value. The stored value
+  // never changes; only what the dropdown shows does (e.g. `combined` reads
+  // "Split and classify together (one call)"). A value with no entry shows as
+  // itself.
+  enumLabels?: Record<string, string>;
+  // Only Admins may change this setting: other users see it, and everything inside
+  // it, read-only. Set by the API on the schema it serves, never in the template.
+  adminOnly?: boolean | string;
+  // For nested sectionLabel objects: auto-expand the collapsible section when a
+  // sibling field matches (e.g. expand "Agentic Extraction" when enabled=true).
+  expandWhen?: { field: string; value?: unknown };
+  // Hide this field when an ABSOLUTE-path (form-root) field equals a value.
+  // Composes with dependsOn; resolves cross-section (e.g. hide unused confidence
+  // inference fields when extraction.confidence.mode === "integrated").
+  hideWhen?: { field: string; value?: unknown };
+  defaultExpanded?: boolean | string;
+  // Nested sectionLabel object rendering: `collapsible: false` renders an
+  // always-open group (bold header, no expand control) so its master toggle is
+  // never hidden. `ghostGroup: true` renders children at the PARENT config path
+  // (purely visual grouping — e.g. "Model parameters"/"Prompts" — no path change).
+  collapsible?: boolean | string;
+  ghostGroup?: boolean | string;
   nestLevel?: number;
   columns?: string | number;
   listLabel?: string;
@@ -44,7 +554,7 @@ interface SchemaProperty {
 
 // Extended Box props that allow style, className, event handlers, and relaxed spacing values.
 // Cloudscape Box doesn't type these but passes them through to the DOM element.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
+
 type ExtendedBoxProps = Omit<BoxProps, 'padding' | 'margin' | 'display' | 'color'> & {
   [key: string]: unknown;
   style?: React.CSSProperties;
@@ -84,14 +594,42 @@ const areValuesEqual = (val1: unknown, val2: unknown): boolean => {
   return false;
 };
 
+// The path key of an attribute's type setting, after the attribute's own path.
+const ATTRIBUTE_TYPE_SUFFIX = '.attributeType';
+
 // Add custom styles for compact form layout
-const customStyles = `
+const CUSTOM_STYLES = `
   .expandable-textarea {
     max-height: 250px;
     overflow-y: auto !important;
     resize: vertical;
   }
-  
+
+  /* Schema descriptions are markdown (see FieldDescription). Every block
+     element is rendered as a span there, so these rules only have to stop the
+     spans stacking and keep code spans legible at help-text size. */
+  .config-field-description-block {
+    display: block;
+  }
+  .config-field-description-block + .config-field-description-block {
+    margin-top: 4px;
+  }
+  .config-field-description code,
+  .config-field-description-code {
+    font-family: Monaco, Menlo, Consolas, monospace;
+    font-size: 0.9em;
+    padding: 0 3px;
+    border-radius: 3px;
+    background: rgba(0, 0, 0, 0.06);
+  }
+  /* A description's list keeps its structure but not its default indent, which
+     is sized for body copy rather than for a help slot. */
+  .config-field-description ul,
+  .config-field-description ol {
+    margin: 4px 0;
+    padding-left: 18px;
+  }
+
   /* Make form fields more compact */
   .awsui-form-field {
     margin-bottom: 4px !important;
@@ -242,170 +780,22 @@ const customStyles = `
 `;
 
 // Helper functions outside the component to avoid hoisting issues
-const getConstraintText = (property: Record<string, unknown>): string => {
+const getConstraintText = (property: Record<string, unknown>, intl: IntlShape): string => {
   const constraints: string[] = [];
   if (property.minimum !== undefined) {
-    constraints.push(`Min: ${property.minimum}`);
+    constraints.push(intl.formatMessage(messages.constraintMin, { value: String(property.minimum) }));
   }
   if (property.maximum !== undefined) {
-    constraints.push(`Max: ${property.maximum}`);
+    constraints.push(intl.formatMessage(messages.constraintMax, { value: String(property.maximum) }));
   }
   return constraints.join(', ');
 };
 
 // Resizable Columns Component
-interface ResizableColumnsProps {
-  columns: number;
-  children?: React.ReactNode;
-  columnSpacing?: string;
-}
-
-const _ResizableColumns = ({ columns, children = null, columnSpacing = '8px' }: ResizableColumnsProps): React.JSX.Element => {
-  const [columnWidths, setColumnWidths] = useState<string[]>([]);
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const resizingRef = useRef<{ index: number; startX: number; initialWidths: string[] } | null>(null);
-
-  // Initialize column widths
-  useEffect(() => {
-    if (containerRef.current) {
-      // Initialize with equal width columns
-      const initialWidth = `${100 / columns}%`;
-      setColumnWidths(Array(columns).fill(initialWidth));
-    }
-  }, [columns]);
-
-  // Start resizing
-  const startResize = (index: number, e: React.MouseEvent): void => {
-    e.preventDefault();
-    resizingRef.current = {
-      index,
-      startX: e.clientX,
-      initialWidths: [...columnWidths],
-    };
-
-    document.addEventListener('mousemove', handleResize);
-    document.addEventListener('mouseup', stopResize);
-  };
-
-  // Handle resize
-  const handleResize = (e: MouseEvent): void => {
-    if (!resizingRef.current || !containerRef.current) return;
-
-    const { index, startX, initialWidths } = resizingRef.current;
-    const containerWidth = containerRef.current.offsetWidth;
-    const deltaPixels = e.clientX - startX;
-    const deltaPercent = (deltaPixels / containerWidth) * 100;
-
-    // Calculate new widths
-    const newWidths = [...initialWidths];
-    newWidths[index] = `calc(${initialWidths[index]} + ${deltaPercent}%)`;
-    if (index + 1 < columns) {
-      newWidths[index + 1] = `calc(${initialWidths[index + 1]} - ${deltaPercent}%)`;
-    }
-
-    setColumnWidths(newWidths);
-  };
-
-  // Stop resizing
-  const stopResize = () => {
-    resizingRef.current = null;
-    document.removeEventListener('mousemove', handleResize);
-    document.removeEventListener('mouseup', stopResize);
-  };
-
-  // Create column containers with proper distribution
-  const columnElements = [];
-
-  // Prepare to distribute children into columns - properly group elements
-  const childrenArray = React.Children.toArray(children);
-
-  // Calculate how many items should go in each column
-  const itemsPerColumn = Math.ceil(childrenArray.length / columns);
-
-  // Create columns with their children
-  for (let i = 0; i < columns; i += 1) {
-    // Calculate which children go in this column
-    const startIndex = i * itemsPerColumn;
-    const endIndex = Math.min(startIndex + itemsPerColumn, childrenArray.length);
-    const columnChildren = childrenArray.slice(startIndex, endIndex);
-
-    // Only create columns that have children or are the first column
-    columnElements.push(
-      <ExtBox
-        key={i}
-        style={{
-          width: columnWidths[i] || `${100 / columns}%`,
-          padding: `0 ${columnSpacing}`,
-          transition: 'none',
-          position: 'relative',
-        }}
-      >
-        {columnChildren}
-
-        {i < columns - 1 && (
-          <ExtBox
-            style={{
-              position: 'absolute',
-              right: '0',
-              top: '0',
-              width: '8px',
-              height: '100%',
-              cursor: 'col-resize',
-              zIndex: 1,
-              touchAction: 'none',
-            }}
-            onMouseDown={(e) => startResize(i, e)}
-          >
-            <ExtBox
-              style={{
-                position: 'absolute',
-                right: '3px',
-                top: '0',
-                width: '2px',
-                height: '100%',
-                backgroundColor: 'var(--color-border-divider-default, #e9ebed)',
-              }}
-            />
-            {/* Visual indicator on hover */}
-            <ExtBox
-              style={{
-                position: 'absolute',
-                right: '3px',
-                top: '50%',
-                marginTop: '-10px',
-                width: '4px',
-                height: '20px',
-                backgroundColor: 'var(--color-border-control-default, #aab7b8)',
-                borderRadius: '2px',
-                opacity: 0,
-                transition: 'opacity 0.2s',
-              }}
-              className="resize-handle-indicator"
-            />
-          </ExtBox>
-        )}
-      </ExtBox>,
-    );
-  }
-
-  return (
-    <div ref={containerRef} style={{ display: 'flex', width: '100%', position: 'relative' }}>
-      {columnElements}
-      <style>
-        {`
-          .resize-handle-indicator {
-            opacity: 0;
-          }
-          *:hover > .resize-handle-indicator {
-            opacity: 0.5;
-          }
-          *:active > .resize-handle-indicator {
-            opacity: 0.8;
-          }
-        `}
-      </style>
-    </div>
-  );
+/** The text an enum dropdown shows for a stored value (see `enumLabels`). */
+export const enumOptionLabel = (property: { enumLabels?: Record<string, string> }, value: string): string => {
+  const label = property.enumLabels?.[value];
+  return typeof label === 'string' && label ? label : value;
 };
 
 interface ConfigBuilderProps {
@@ -426,12 +816,34 @@ interface ConfigBuilderProps {
   ruleSchema?: Record<string, unknown> | unknown[] | null;
   onRuleSchemaChange?: ((schema: unknown, isDirty: boolean) => void) | null;
   onRuleSchemaValidate?: ((isValid: boolean, errors: unknown[]) => void) | null;
+  /** What the server found about the policy rules (document-specific values), for the Policy Schema tab. */
+  policyRuleFindings?: PolicyRuleFindings | null;
+  highlightClassName?: string | null;
   versionDescription?: string;
   onDescriptionChange?: ((description: string) => void) | null;
+  /** Show the Routing Rules tab (the profile's routing table), after Policy Schema. */
+  showRoutingTab?: boolean;
+  /** The profile's `routing` section, as the form holds it. */
+  routing?: unknown;
+  onRoutingChange?: ((routing: RoutingConfig) => void) | null;
+  /** True for anyone but an Admin: the tab then shows the routing rules and offers no action. */
+  routingReadOnly?: boolean;
+  /** The profile's document classes and policy classes, for a rule's field and policy paths. */
+  classes?: unknown;
+  policyClasses?: unknown;
+  /** What the server refused about the routing table on the last save. */
+  routingServerError?: string | null;
+  /**
+   * Show the settings without letting them change: every input of the Processing Settings tab
+   * is read-only, and the list buttons and Restore default are not offered; the Document
+   * Schema and Policy Schema editors are read-only too. For a profile that cannot be saved
+   * (`default` and the stack-managed profiles), whose page says why.
+   */
+  readOnly?: boolean;
 }
 
 const ConfigBuilder = ({
-  schema = { properties: {} },
+  schema: sourceSchema = { properties: {} },
   formValues = {},
   defaultConfig = null,
   mergedConfig = null,
@@ -448,11 +860,53 @@ const ConfigBuilder = ({
   ruleSchema = null,
   onRuleSchemaChange = null,
   onRuleSchemaValidate = null,
+  policyRuleFindings = null,
+  highlightClassName = null,
   versionDescription = '',
   onDescriptionChange = null,
+  showRoutingTab = false,
+  routing = null,
+  onRoutingChange = null,
+  routingReadOnly = true,
+  classes = null,
+  policyClasses = null,
+  routingServerError = null,
+  readOnly: readOnlyProfile = false,
 }: ConfigBuilderProps): React.JSX.Element => {
+  const intl = useIntl();
+  // The schema's labels, help text and option names in the UI's language (issue #3061).
+  const schema = useMemo(() => localizeConfigSchema(sourceSchema, intl), [sourceSchema, intl]);
+  const navigate = useNavigate();
+  const { available: generatorAvailable } = useSyntheticDataGenerator();
+  const { isAdmin, canWrite, loading: roleLoading } = useUserRole();
+  // Whether the controls being rendered are read-only: the whole profile is
+  // (`readOnly`), or, while renderField renders an Admin-only setting for a caller who
+  // is not an Admin, that setting is. The render helpers run synchronously, so
+  // renderField sets and restores it around the subtree, and every control inside
+  // picks it up the way it already honours a read-only profile: not editable, but
+  // still focusable and read out, with its expand controls working.
+  let readOnly = readOnlyProfile;
+  // The paths of the Admin-only settings rendered read-only, so updateValue refuses a
+  // change under one even from a control that fires onChange while read-only.
+  const adminReadOnlyPaths = new Set<string>();
+  const isUnderAdminReadOnly = (path: string): boolean =>
+    [...adminReadOnlyPaths].some((p) => path === p || path.startsWith(`${p}.`) || path.startsWith(`${p}[`));
+  // The profile being edited is hook-only: its model choices offer only LambdaHook, and
+  // what has no hook path is disabled or not offered (utils/hook-only-policy.ts).
+  const hookOnly = isHookOnlyProfile(formValues);
+
+  // Deep-link to Test Studio with the generate modal pre-filled for this version.
+  const goGenerateTestSet = (): void => {
+    const params = new URLSearchParams({ tab: 'sets', generate: '1' });
+    if (currentVersionName) params.set('version', currentVersionName);
+    navigate(`${TEST_STUDIO_PATH}?${params.toString()}`);
+  };
+
   // Track expanded state for all list items across the form - default to collapsed
   const [expandedItems, setExpandedItems] = useState<Record<string, boolean>>({});
+
+  // Track expanded state for collapsible top-level sections
+  const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({});
 
   // State for add item modals
   const [activeAddModal, setActiveAddModal] = useState<string | null>(null); // Path of the list currently showing add modal
@@ -460,6 +914,10 @@ const ConfigBuilder = ({
   const [nameError, setNameError] = useState('');
   // For handling dropdown selection in modal
   const [showNameAsDropdown, setShowNameAsDropdown] = useState(false);
+
+  // State for the "expand editor" modal used to edit large text (e.g. prompts) in a
+  // roomy full-height textarea instead of the cramped inline field.
+  const [expandEditor, setExpandEditor] = useState<{ path: string; label: string; readOnly: boolean } | null>(null);
 
   // State for tab selection - use controlled props if provided, otherwise local state
   const [localActiveTabId, setLocalActiveTabId] = useState('configuration');
@@ -474,13 +932,13 @@ const ConfigBuilder = ({
 
     // Validate name first
     if (!name || !name.trim()) {
-      setNameError('Name is required');
+      setNameError(intl.formatMessage(messages.nameRequired));
       return;
     }
 
     // Check if name already exists
     if ((values as Record<string, unknown>[]).some((item) => item && (item as Record<string, unknown>).name === name.trim())) {
-      setNameError('An item with this name already exists');
+      setNameError(intl.formatMessage(messages.nameExists));
       return;
     }
 
@@ -548,7 +1006,7 @@ const ConfigBuilder = ({
 
       if (!Number.isNaN(parseInt(part, 10))) {
         // Skip array indices but continue traversing
-        // eslint-disable-next-line no-continue
+
         continue;
       }
 
@@ -572,17 +1030,68 @@ const ConfigBuilder = ({
   const getValueAtPath = (obj: Record<string, unknown>, path: string): unknown => {
     const segments = path.split(/[.[\]]+/).filter(Boolean);
 
-    const result = segments.reduce((acc: Record<string, unknown> | undefined, segment: string) => {
-      if (acc === null || acc === undefined) {
-        return undefined;
-      }
-      return (acc as Record<string, unknown>)[segment] as Record<string, unknown> | undefined;
-    }, obj as Record<string, unknown> | undefined);
+    const result = segments.reduce(
+      (acc: Record<string, unknown> | undefined, segment: string) => {
+        if (acc === null || acc === undefined) {
+          return undefined;
+        }
+        return (acc as Record<string, unknown>)[segment] as Record<string, unknown> | undefined;
+      },
+      obj as Record<string, unknown> | undefined,
+    );
 
     return result;
   };
 
+  // Normalize string "true"/"false" to booleans. Schema values deserialize from
+  // DynamoDB as strings while form state holds real booleans, so a boolean
+  // toggle would never strict-equal 'false' without this.
+  const normalizeBoolish = (v: unknown): unknown => {
+    if (typeof v === 'string' && (v === 'true' || v === 'false')) return v === 'true';
+    return v;
+  };
+
+  // Resolve a showWhen field in the nearest enclosing scope that defines it.
+  // See the showWhen comment on SchemaProperty for why the walk-up exists.
+  const resolveShowWhenValue = (fieldPath: string, field: string): unknown => {
+    const segments = fieldPath.split('.');
+    // Drop the field's own name first, then walk outwards one scope at a time,
+    // ending with the bare field name (the form root).
+    for (let depth = segments.length - 1; depth >= 0; depth -= 1) {
+      const scope = segments.slice(0, depth).join('.');
+      const candidate = scope ? `${scope}.${field}` : field;
+      const value = getValueAtPath(formValues, candidate);
+      if (value !== undefined) return value;
+    }
+    return undefined;
+  };
+
+  // True when every showWhen condition holds (or there are none). Absent values
+  // fail a positive condition and pass a negative one: a field that is not in
+  // the form cannot equal a required value, and does not equal an excluded one.
+  const showWhenPasses = (property: SchemaProperty, fieldPath: string): boolean => {
+    if (!property.showWhen || !Array.isArray(property.showWhen)) return true;
+
+    return property.showWhen.every((condition) => {
+      if (!condition || typeof condition.field !== 'string') return true;
+      const actual = normalizeBoolish(resolveShowWhenValue(fieldPath, condition.field));
+
+      if (condition.notValues !== undefined || condition.not !== undefined) {
+        const excluded = (Array.isArray(condition.notValues) ? condition.notValues : [condition.not]).map(normalizeBoolish);
+        if (excluded.includes(actual)) return false;
+      }
+
+      if (condition.values !== undefined || condition.value !== undefined) {
+        const allowed = (Array.isArray(condition.values) ? condition.values : [condition.value]).map(normalizeBoolish);
+        if (!allowed.includes(actual)) return false;
+      }
+
+      return true;
+    });
+  };
+
   const updateValue = (path: string, value: unknown): void => {
+    if (readOnlyProfile || isUnderAdminReadOnly(path)) return;
     // Don't create properties for empty/meaningless values, BUT preserve empty arrays
     // as they represent intentional user deletions of list items
     // IMPORTANT: Don't filter out boolean false values - they are meaningful!
@@ -663,26 +1172,53 @@ const ConfigBuilder = ({
     onChange?.(newValues);
   };
 
-  // Debug: Check if isCustomized function is properly passed
-  console.log('ConfigBuilder received isCustomized:', typeof isCustomized, !!isCustomized);
-
   // Define renderField first as a function declaration
   function renderField(key: string, property: SchemaProperty, path = ''): React.JSX.Element | null {
     const currentPath = path ? `${path}.${key}` : key;
     const value = getValueAtPath(formValues, currentPath);
 
-    // Add debugging for granular assessment
-    if (currentPath.includes('granular')) {
-      console.log(`DEBUG: Rendering granular field '${key}' at path '${currentPath}':`, {
-        // nosemgrep: javascript.lang.security.audit.unsafe-formatstring.unsafe-formatstring - Debug logging with controlled internal data
-        property,
-        value,
-        formValues: getValueAtPath(formValues, 'assessment'),
-      });
+    // For objects with properties, ensure the object exists in formValues.
+    // Two exceptions, for different reasons:
+    //
+    // - A `ghostGroup` object is a purely visual grouping whose own key never
+    //   exists in the data (its children render at the parent path), so its
+    //   value is always undefined — it must still render.
+    // - ⚠️ An object with a `sectionLabel` is an AUTHORED group, and its own key
+    //   being absent is an ordinary state: nothing writes a nested object until
+    //   one of its fields is edited, and `updateValue` deletes an object again
+    //   once its last field is cleared. Hiding the group then makes every field
+    //   inside it unreachable — the user cannot set a value because the control
+    //   is not rendered, and nothing says why. Each call's `modality` is
+    //   permanently in that state: both its flags default to empty. Children
+    //   read their own schema defaults when the parent is absent, so rendering
+    //   is safe.
+    //
+    //   ⚠️ Gated on `sectionLabel` itself rather than on an opt-in flag, so a
+    //   group added later cannot forget it. That is wider than the one field
+    //   that exposed the problem, deliberately: the reasoning above holds
+    //   identically for every authored group, so a per-group flag would just be
+    //   the same bug waiting on whichever group got written without one.
+    const isGhostGroupObject = property.ghostGroup === true || property.ghostGroup === 'true';
+    const isAuthoredGroup = Boolean(property.sectionLabel);
+    if (property.type === 'object' && property.properties && value === undefined && !isGhostGroupObject && !isAuthoredGroup) {
+      return null;
     }
 
-    // For objects with properties, ensure the object exists in formValues
-    if (property.type === 'object' && property.properties && value === undefined) {
+    // Generic cross-section hide: hide this field when an ABSOLUTE-path field
+    // matches a value (composes with dependsOn — both must pass to render).
+    // Unlike dependsOn (sibling-first), hideWhen.field is always resolved from
+    // the form root, so a field in one top-level section can be hidden based on
+    // a setting in another (e.g. hide unused confidence inference fields when
+    // extraction.confidence.mode === "integrated").
+    if (property.hideWhen) {
+      const hideVal = getValueAtPath(formValues, property.hideWhen.field);
+      if (normalizeBoolish(hideVal) === normalizeBoolish(property.hideWhen.value)) {
+        return null;
+      }
+    }
+
+    // n-condition show gate; composes with dependsOn and hideWhen.
+    if (!showWhenPasses(property, currentPath)) {
       return null;
     }
 
@@ -703,12 +1239,12 @@ const ConfigBuilder = ({
           // For groupAttributes: classes[0].attributes[1].groupAttributes[0].field
           // -> classes[0].attributes[1].attributeType
           const attributeMatch = currentPath.match(/^(.+\.attributes\[\d+\])\.groupAttributes/);
-          dependencyPath = attributeMatch ? `${attributeMatch[1]}.attributeType` : null;
+          dependencyPath = attributeMatch ? attributeMatch[1] + ATTRIBUTE_TYPE_SUFFIX : null;
         } else if (currentPath.includes('listItemTemplate.itemAttributes[')) {
           // For listItemTemplate: classes[0].attributes[1].listItemTemplate.itemAttributes[0].field
           // -> classes[0].attributes[1].attributeType
           const attributeMatch = currentPath.match(/^(.+\.attributes\[\d+\])\.listItemTemplate\.itemAttributes/);
-          dependencyPath = attributeMatch ? `${attributeMatch[1]}.attributeType` : null;
+          dependencyPath = attributeMatch ? attributeMatch[1] + ATTRIBUTE_TYPE_SUFFIX : null;
         }
 
         if (!dependencyPath) {
@@ -723,28 +1259,13 @@ const ConfigBuilder = ({
         if (getValueAtPath(formValues, siblingPath) !== undefined) {
           dependencyPath = siblingPath;
         } else {
-          // Fall back to top-level field (e.g., use_bda is at root, not inside assessment)
+          // Fall back to top-level field (e.g., use_aws_blueprints is at root, not inside assessment)
           dependencyPath = dependencyField;
         }
       }
 
       // Get the current value of the dependency field
       const dependencyValue = getValueAtPath(formValues, dependencyPath);
-
-      // Enhanced debug logging for dependency checking
-      console.log(`DEBUG renderField dependency check for ${key}:`, {
-        // nosemgrep: javascript.lang.security.audit.unsafe-formatstring.unsafe-formatstring - Debug logging with controlled internal data
-        key,
-        currentPath,
-        dependencyField,
-        dependencyPath,
-        dependencyValue,
-        dependencyValueType: typeof dependencyValue,
-        dependencyValues,
-        dependencyValuesTypes: dependencyValues.map((v) => typeof v),
-        isNestedAttribute: currentPath.includes('groupAttributes[') || currentPath.includes('listItemTemplate.itemAttributes['),
-        shouldHide: dependencyValue === undefined || !dependencyValues.includes(dependencyValue),
-      });
 
       // Special handling for boolean dependencies
       let normalizedDependencyValue = dependencyValue;
@@ -778,27 +1299,50 @@ const ConfigBuilder = ({
         });
       }
 
-      // If dependency value doesn't match any required values, hide this field
-      if (normalizedDependencyValue === undefined || !normalizedDependencyValues.includes(normalizedDependencyValue)) {
-        console.log(`Hiding field ${key} due to dependency mismatch:`, {
-          // nosemgrep: javascript.lang.security.audit.unsafe-formatstring.unsafe-formatstring - Data from trusted internal source only
-          normalizedDependencyValue,
-          normalizedDependencyValues,
-          includes: normalizedDependencyValues.includes(normalizedDependencyValue),
-        });
+      // Capability-based dependency: show only when the dependency model ID
+      // supports a reasoning-effort control (OpenAI GPT-5.x or effort-capable
+      // Claude). Used for reasoning_effort, which spans multiple model families.
+      if (property.dependsOn.reasoningCapable) {
+        if (!modelSupportsReasoningEffort(dependencyValue)) {
+          return null; // Don't render this field
+        }
+      } else if (typeof property.dependsOn.valuePrefix === 'string') {
+        // Prefix-based dependency: show only when the dependency value starts
+        // with a given string.
+        const valuePrefix = property.dependsOn.valuePrefix;
+        if (typeof dependencyValue !== 'string' || !dependencyValue.startsWith(valuePrefix)) {
+          return null; // Don't render this field
+        }
+      } else if (normalizedDependencyValue === undefined || !normalizedDependencyValues.includes(normalizedDependencyValue)) {
+        // If dependency value doesn't match any required values, hide this field
         return null; // Don't render this field
       }
     }
 
-    if (property.type === 'list' || property.type === 'array') {
-      return renderListField(key, property, currentPath);
+    // While the role is loading nothing is marked, so an Admin never sees a read-only flash.
+    const adminReadOnly = (property.adminOnly === true || property.adminOnly === 'true') && !isAdmin && !roleLoading;
+    const enclosingReadOnly = readOnly;
+    if (adminReadOnly) {
+      readOnly = true;
+      adminReadOnlyPaths.add(currentPath);
     }
-
-    if (property.type === 'object') {
-      return renderObjectField(key, property, path);
+    let rendered: React.JSX.Element | null;
+    try {
+      if (property.type === 'list' || property.type === 'array') {
+        rendered = renderListField(key, property, currentPath);
+      } else if (property.type === 'object') {
+        rendered = renderObjectField(key, property, path);
+      } else {
+        rendered = renderInputField(key, property, value, currentPath);
+      }
+    } finally {
+      readOnly = enclosingReadOnly;
     }
-
-    return renderInputField(key, property, value, currentPath);
+    if (rendered && adminReadOnly) {
+      // The server refuses the change anyway; this keeps the editor from offering it.
+      return <AdminOnlySetting group={property.type === 'object'}>{rendered}</AdminOnlySetting>;
+    }
+    return rendered;
   }
 
   function renderObjectField(key: string, property: SchemaProperty, path: string): React.JSX.Element | null {
@@ -822,7 +1366,7 @@ const ConfigBuilder = ({
       const withOrder = entries.map(([propKey, propSchema]) => ({
         propKey,
         propSchema,
-        order: propSchema.order !== undefined ? parseInt(String(propSchema.order), 10) : 999,
+        order: getOrderWeight(propSchema.order),
       }));
       // Sort by order
       return withOrder.sort((a, b) => a.order - b.order);
@@ -842,6 +1386,41 @@ const ConfigBuilder = ({
       return <SpaceBetween size="s">{renderedFields}</SpaceBetween>;
     }
 
+    // A `ghostGroup: true` object is a PURELY VISUAL grouping — its children render at
+    // the PARENT path (not nested under this key), so grouping labels like "Model
+    // parameters" / "Prompts" don't change any config path. childPath below picks the
+    // parent for ghost groups and the normal nested path otherwise.
+    const isGhostGroup = property.ghostGroup === true || property.ghostGroup === 'true';
+    const childPath = isGhostGroup ? path : fullPath;
+
+    // Always-open nested group: `collapsible: false` on a nested sectionLabel object
+    // renders a bold header with its fields always visible (no expand control). Used
+    // for feature groups whose master toggle should never be hidden behind a collapse
+    // (e.g. Confidence Assessment, Bounding-box Geometry, Missing vs Blank Fields).
+    if (property.sectionLabel && !isTopLevel && property.collapsible === false) {
+      const sectionTitle = property.sectionLabel as string;
+      const groupDescription = property.description as string | undefined;
+      return (
+        <ExtBox margin={{ top: '8px', bottom: '8px' }}>
+          <ExtBox borderBottom="divider-light" style={{ marginBottom: '6px' }}>
+            <ExtBox fontWeight="bold" fontSize="body-m" display="inline-block">
+              {sectionTitle}
+            </ExtBox>
+          </ExtBox>
+          {groupDescription && (
+            <ExtBox fontSize="body-s" color="text-body-secondary" style={{ marginBottom: '6px' }}>
+              <FieldDescription>{groupDescription}</FieldDescription>
+            </ExtBox>
+          )}
+          <SpaceBetween size="s">
+            {getSortedObjectProperties(property.properties).map(({ propKey, propSchema }) => {
+              return <ExtBox key={propKey}>{renderField(propKey, propSchema, childPath)}</ExtBox>;
+            })}
+          </SpaceBetween>
+        </ExtBox>
+      );
+    }
+
     // For nested objects with sectionLabel, use the same styling as list headers
     if (property.sectionLabel && !isTopLevel) {
       const sectionTitle = property.sectionLabel as string;
@@ -855,8 +1434,20 @@ const ConfigBuilder = ({
         }));
       };
 
-      // Check if expanded - default to collapsed
-      const isExpanded = expandedItems[objectKey] === true;
+      // Determine the default expanded state. `defaultExpanded: true` starts open;
+      // `expandWhen: {field, value}` opens the section when a sibling field matches
+      // (e.g. open "Agentic Extraction" when its `enabled` toggle is true) so the
+      // active configuration isn't hidden behind a collapsed header.
+      let defaultExpanded = property.defaultExpanded === true || property.defaultExpanded === 'true';
+      if (property.expandWhen) {
+        const siblingValue = getValueAtPath(formValues, `${fullPath}.${property.expandWhen.field}`);
+        if (areValuesEqual(siblingValue, property.expandWhen.value)) {
+          defaultExpanded = true;
+        }
+      }
+
+      // User's explicit toggle (if any) wins; otherwise fall back to the default.
+      const isExpanded = expandedItems[objectKey] !== undefined ? expandedItems[objectKey] === true : defaultExpanded;
 
       // Object header similar to list header
       const objectHeader = (
@@ -882,7 +1473,7 @@ const ConfigBuilder = ({
                   e.stopPropagation();
                   toggleExpand();
                 }}
-                ariaLabel={isExpanded ? 'Collapse section' : 'Expand section'}
+                ariaLabel={intl.formatMessage(isExpanded ? messages.collapseSection : messages.expandSection)}
               />
               <ExtBox fontWeight="bold" fontSize="body-m" marginLeft="xxs" display="inline-block">
                 {sectionTitle}
@@ -892,12 +1483,22 @@ const ConfigBuilder = ({
         </ExtBox>
       );
 
-      // Object content - only shown when expanded
+      // A nested section's own `description` renders as help text at the top of the
+      // expanded content (matches the always-open group path above).
+      const nestedDescription = property.description as string | undefined;
+
+      // Object content - only shown when expanded. Ghost groups render children at the
+      // parent path (childPath) so the grouping doesn't change any config path.
       const objectContent = isExpanded && (
         <ExtBox padding={{ left: `${nestLevel * 50 + 200}px`, top: '0' }} className="list-content-indented">
+          {nestedDescription && (
+            <ExtBox fontSize="body-s" color="text-body-secondary" style={{ marginBottom: '6px' }}>
+              <FieldDescription>{nestedDescription}</FieldDescription>
+            </ExtBox>
+          )}
           <SpaceBetween size="s">
             {getSortedObjectProperties(property.properties).map(({ propKey, propSchema }) => {
-              return <ExtBox key={propKey}>{renderField(propKey, propSchema, fullPath)}</ExtBox>;
+              return <ExtBox key={propKey}>{renderField(propKey, propSchema, childPath)}</ExtBox>;
             })}
           </SpaceBetween>
         </ExtBox>
@@ -931,7 +1532,6 @@ const ConfigBuilder = ({
     const values = (getValueAtPath(formValues, path) || []) as Record<string, unknown>[];
 
     // Add debug info
-    console.log(`Rendering list field: ${key}, type: ${property.type}, path: ${path}`, property, values); // nosemgrep: javascript.lang.security.audit.unsafe-formatstring.unsafe-formatstring - Debug logging with controlled internal data
 
     // Get list item display settings from schema metadata
     const columnCount = property.columns ? parseInt(String(property.columns), 10) : 2;
@@ -989,13 +1589,13 @@ const ConfigBuilder = ({
                 e.stopPropagation();
                 toggleListExpand();
               }}
-              ariaLabel={isListExpanded ? 'Collapse list' : 'Expand list'}
+              ariaLabel={intl.formatMessage(isListExpanded ? messages.collapseList : messages.expandList)}
             />
             <ExtBox fontWeight="bold" fontSize="body-m" marginLeft="xxs" display="inline-block">
-              {`${listLabel} (${values.length})`}
+              {intl.formatMessage(messages.listHeading, { label: listLabel, count: values.length })}
               {hasCustomizedItems && (
                 <ExtBox as="span" color="text-status-info" fontSize="body-s" fontWeight="normal" marginLeft="xs">
-                  (customized)
+                  <FormattedMessage {...messages.customized} />
                 </ExtBox>
               )}
             </ExtBox>
@@ -1010,7 +1610,7 @@ const ConfigBuilder = ({
         <SpaceBetween size="xs" {...({ size: 'none' } as Record<string, unknown>)}>
           {values.length === 0 && (
             <ExtBox fontStyle="italic" color="text-body-secondary" padding="xs">
-              No items added yet
+              <FormattedMessage {...messages.noItems} />
             </ExtBox>
           )}
 
@@ -1051,7 +1651,8 @@ const ConfigBuilder = ({
                           newValues.splice(index, 1);
                           updateValue(path, newValues);
                         }}
-                        ariaLabel="Remove item"
+                        ariaLabel={intl.formatMessage(messages.removeItem)}
+                        disabled={readOnly}
                       />
 
                       <ExtBox
@@ -1060,10 +1661,13 @@ const ConfigBuilder = ({
                         color={isCustomized?.(`${itemPath}`) ? 'text-status-info' : 'text-body-default'}
                         display="inline-block"
                       >
-                        {String((item as Record<string, unknown>).name || `${itemLabel} ${index + 1}`)}
+                        {String(
+                          (item as Record<string, unknown>).name ||
+                            intl.formatMessage(messages.itemNumbered, { label: itemLabel, number: index + 1 }),
+                        )}
                         {isCustomized?.(`${itemPath}`) && (
                           <ExtBox as="span" fontSize="body-s" fontWeight="normal" marginLeft="xs" color="text-status-info">
-                            (customized)
+                            <FormattedMessage {...messages.customized} />
                           </ExtBox>
                         )}
                       </ExtBox>
@@ -1081,13 +1685,13 @@ const ConfigBuilder = ({
                           .map(([propKey, prop]) => ({
                             propKey,
                             prop,
-                            // Use the specific order if provided, otherwise default to 999
-                            order: prop.order !== undefined ? parseInt(String(prop.order), 10) : 999,
+                            order: getOrderWeight(prop.order),
                           }))
                           .sort((a, b) => a.order - b.order);
 
                         // Function to check if a field should be visible (not hidden by dependencies)
                         const isFieldVisible = (propKey: string, propSchema: SchemaProperty) => {
+                          if (!showWhenPasses(propSchema, `${itemPath}.${propKey}`)) return false;
                           if (!propSchema.dependsOn) return true;
 
                           const dependencyField = propSchema.dependsOn.field;
@@ -1105,10 +1709,10 @@ const ConfigBuilder = ({
                           ) {
                             if (fieldPath.includes('groupAttributes[')) {
                               const attributeMatch = fieldPath.match(/^(.+\.attributes\[\d+\])\.groupAttributes/);
-                              dependencyPath = attributeMatch ? `${attributeMatch[1]}.attributeType` : null;
+                              dependencyPath = attributeMatch ? attributeMatch[1] + ATTRIBUTE_TYPE_SUFFIX : null;
                             } else if (fieldPath.includes('listItemTemplate.itemAttributes[')) {
                               const attributeMatch = fieldPath.match(/^(.+\.attributes\[\d+\])\.listItemTemplate\.itemAttributes/);
-                              dependencyPath = attributeMatch ? `${attributeMatch[1]}.attributeType` : null;
+                              dependencyPath = attributeMatch ? attributeMatch[1] + ATTRIBUTE_TYPE_SUFFIX : null;
                             }
                           } else {
                             const parentPath = fieldPath.substring(0, fieldPath.lastIndexOf('.'));
@@ -1137,16 +1741,6 @@ const ConfigBuilder = ({
                             // Only include regular fields that are actually visible
                             regularProps.push({ propKey, propSchema });
                           }
-                        });
-
-                        // Add debugging to see field distribution
-                        console.log(`Field distribution for ${key}:`, {
-                          // nosemgrep: javascript.lang.security.audit.unsafe-formatstring.unsafe-formatstring - Debug logging with controlled internal data
-                          totalProperties: propEntries.length,
-                          requestedColumns: columnCount,
-                          visibleRegularFields: regularProps.length,
-                          specialFields: specialProps.length,
-                          hiddenByDependencies: propEntries.length - regularProps.length - specialProps.length,
                         });
 
                         // Enhanced column distribution algorithm - only for visible fields
@@ -1195,16 +1789,6 @@ const ConfigBuilder = ({
 
                         // Calculate maximum rows needed
                         const maxRows = Math.max(...fieldColumns.map((col) => col.length));
-
-                        // Validation and debugging for field distribution
-                        console.log(`Distribution result for ${key}:`, {
-                          // nosemgrep: javascript.lang.security.audit.unsafe-formatstring.unsafe-formatstring - Debug logging with controlled internal data
-                          actualColumnCount,
-                          maxRows,
-                          columnLengths: fieldColumns.map((col) => col.length),
-                          totalFieldsDistributed: fieldColumns.reduce((sum, col) => sum + col.length, 0),
-                          hasDescription: !!descriptionField,
-                        });
 
                         // Render the regular fields using HTML table for guaranteed columns
                         const renderedRegularFields = (
@@ -1338,6 +1922,7 @@ const ConfigBuilder = ({
             </ExtBox>
             <Button
               iconName="add-plus"
+              disabled={readOnly}
               onClick={() => {
                 setActiveAddModal(path);
                 setNewItemName('');
@@ -1358,7 +1943,7 @@ const ConfigBuilder = ({
                 }
               }}
             >
-              Add {itemLabel}
+              <FormattedMessage {...messages.addItem} values={{ label: itemLabel }} />
             </Button>
           </ExtBox>
         </SpaceBetween>
@@ -1375,31 +1960,36 @@ const ConfigBuilder = ({
   }
 
   function renderInputField(key: string, property: SchemaProperty, value: unknown, path: string): React.JSX.Element {
+    // `readOnly` is restored once renderField returns, so a handler that runs later
+    // reads this copy, taken while the field renders.
+    const readOnlyAtRender = readOnly;
     // Special handling for fields with default values
     let displayValue = value;
 
-    // Handle attributeType field default - just for display, actual update handled by useEffect
+    // Show attributeType as "simple" when unset. Display only: the stored value is not changed
     if (key === 'attributeType' && (value === undefined || value === null || value === '')) {
       displayValue = 'simple';
     }
 
-    // Handle boolean fields with default values - just for display, actual update handled by useEffect
+    // Show a boolean field's schema default when unset. Display only: the stored value is not changed
     if (property.type === 'boolean' && property.default !== undefined && (value === undefined || value === null)) {
       displayValue = property.default;
     }
+
+    // In a hook-only profile: what this setting may hold (null for a setting it leaves alone).
+    const hookRule = hookOnly ? hookOnlyFieldRule(path) : null;
+    const hookDisabled = hookRule?.kind === 'refused_feature';
 
     // Dependencies are now checked in the main renderField function
 
     // If this is an object type, it should be rendered as an object field, not an input field
     if (property.type === 'object') {
-      console.log(`Redirecting object type ${key} to renderObjectField`); // nosemgrep: javascript.lang.security.audit.unsafe-formatstring.unsafe-formatstring - Debug logging with controlled internal data
       return renderObjectField(key, property, path.substring(0, path.lastIndexOf('.')) || '') ?? <></>;
     }
 
     let input;
 
     // Add debug info
-    console.log(`Rendering input field: ${key}, type: ${property.type}, path: ${path}`, { property, value }); // nosemgrep: javascript.lang.security.audit.unsafe-formatstring.unsafe-formatstring - Debug logging with controlled internal data
 
     // Check if we're trying to render an array as an input field (which would be incorrect)
     if (Array.isArray(value) && (property.type === 'array' || property.type === 'list')) {
@@ -1429,8 +2019,15 @@ const ConfigBuilder = ({
       hasUnsavedChange = !areValuesEqual(formValue, savedValue);
     }
 
-    // Show "Restore to default" only if form value currently differs from default
-    const showRestoreDefault = isFormValueDifferentFromDefault && onResetToDefault;
+    // Show "Restore default" whenever this field currently differs from the stack
+    // default — either as a live form edit (isFormValueDifferentFromDefault) or a
+    // saved customization (isFieldCustomized, the same signal that paints the yellow
+    // "modified" highlight, so the button always accompanies it). We require only a
+    // known defaultConfig to revert to; handleRestoreDefault falls back to reverting
+    // the form value directly when onResetToDefault isn't wired. It is not offered at
+    // all on a profile that cannot be saved (`readOnly`), where a restored value could
+    // not be kept.
+    const showRestoreDefault = !readOnly && (isFormValueDifferentFromDefault || isFieldCustomized) && !!defaultConfig;
 
     // Check if this is a 'name' field inside an array item by looking for array indices in path
     const isNameInArray =
@@ -1446,13 +2043,11 @@ const ConfigBuilder = ({
         const result = onResetToDefault(path) as unknown as { path: string; defaultValue: unknown } | void;
         if (result && (result as { defaultValue: unknown }).defaultValue !== undefined) {
           updateValue((result as { path: string }).path, (result as { defaultValue: unknown }).defaultValue);
-          console.log(`Restored default value for ${path} (unsaved - click Save to persist)`); // nosemgrep: javascript.lang.security.audit.unsafe-formatstring.unsafe-formatstring - Data from trusted internal source only
         } else if (defaultConfig) {
           // Fallback: get default value directly
           const defaultValue = getValueAtPath(defaultConfig, path);
           if (defaultValue !== undefined) {
             updateValue(path, defaultValue);
-            console.log(`Restored default value for ${path} from defaultConfig`); // nosemgrep: javascript.lang.security.audit.unsafe-formatstring.unsafe-formatstring - Data from trusted internal source only
           }
         }
       } else if (defaultConfig) {
@@ -1460,7 +2055,6 @@ const ConfigBuilder = ({
         const defaultValue = getValueAtPath(defaultConfig, path);
         if (defaultValue !== undefined) {
           updateValue(path, defaultValue);
-          console.log(`Restored default value for ${path} from defaultConfig`); // nosemgrep: javascript.lang.security.audit.unsafe-formatstring.unsafe-formatstring - Data from trusted internal source only
         }
       }
     };
@@ -1484,24 +2078,94 @@ const ConfigBuilder = ({
         </ExtBox>
       );
     } else if (property.enum) {
+      const labelFor = (opt: string): string => enumOptionLabel(property, opt);
+      let choices = property.enum as string[];
+      // An empty escalation model calls no Bedrock model (the server accepts it), so it stays offered.
+      if (hookRule?.kind === 'hookable') choices = [...(hookRule.emptyAllowed ? [''] : []), HOOK_ONLY_POLICY.lambdaHookModel];
+      else if (hookRule?.kind === 'rejected_option') choices = choices.filter((opt) => !isRejectedValue(hookRule, opt));
       input = (
         <Select
-          selectedOption={{ value: String(displayValue || ''), label: String(displayValue || '') }}
+          selectedOption={{ value: String(displayValue || ''), label: labelFor(String(displayValue || '')) }}
           onChange={({ detail }) => updateValue(path, detail.selectedOption.value)}
-          options={(property.enum as string[]).map((opt: string) => ({ value: opt, label: opt }))}
+          options={choices.map((opt: string) => ({ value: opt, label: labelFor(opt) }))}
+          disabled={hookDisabled}
+          readOnly={readOnly}
         />
       );
-    } else if (property.format === 'text-area' || path.toLowerCase().includes('prompt') || path.toLowerCase().includes('description')) {
+    } else if (
+      property.format !== 'single-line' &&
+      // A DECLARED scalar type beats the path-name heuristic below. That heuristic
+      // exists to give free-text fields a roomy editor, but it matched on the path,
+      // so a boolean whose name merely ENDS in "prompt" was rendered as a textarea:
+      // `extraction.forced_tool.fallback_to_prompt` and
+      // `extraction.agentic.restate_schema_in_system_prompt` both shipped as free
+      // text where every other true/false setting is a toggle. Typing anything into
+      // one stored a STRING, and the backend config model only accepts the
+      // spellings pydantic reads as a bool: `off` happened to work, while `disabled`
+      // — or an empty box, or `yes ` with a trailing space — is a ValidationError on
+      // the config rather than a setting.
+      !['boolean', 'number', 'integer'].includes(String(property.type)) &&
+      (property.format === 'textarea' ||
+        property.format === 'text-area' || // back-compat alias for 'textarea'
+        path.toLowerCase().includes('prompt') ||
+        path.toLowerCase().includes('description'))
+    ) {
+      // Prompt fields hold large, structured text (placeholders, <<CACHEPOINT>>),
+      // so give them more rows and an "Expand editor" affordance that opens a
+      // roomy full-height editor modal. Plain descriptions stay compact.
+      const isPromptField = path.toLowerCase().includes('prompt');
       input = (
-        <Textarea
-          value={displayValue !== undefined && displayValue !== null ? String(displayValue) : ''}
-          onChange={({ detail }) => updateValue(path, detail.value)}
-          rows={3}
-          className="expandable-textarea"
-        />
+        <SpaceBetween size="xxs">
+          <Textarea
+            value={displayValue !== undefined && displayValue !== null ? String(displayValue) : ''}
+            onChange={({ detail }) => updateValue(path, detail.value)}
+            rows={isPromptField ? 8 : 3}
+            className="expandable-textarea"
+            disabled={hookDisabled}
+            readOnly={readOnly}
+          />
+          {isPromptField && (
+            <Box textAlign="right">
+              <Button
+                variant="inline-link"
+                iconName="expand"
+                onClick={() => setExpandEditor({ path, label: getFieldLabel(key, property), readOnly: readOnlyAtRender })}
+              >
+                <FormattedMessage {...messages.expandEditor} />
+              </Button>
+            </Box>
+          )}
+        </SpaceBetween>
       );
     } else if (property.type === 'boolean') {
-      input = <Toggle checked={!!displayValue} onChange={({ detail }) => updateValue(path, detail.checked)} />;
+      // The Blueprint-mode toggle (use_aws_blueprints, use_bda before it) changes the
+      // entire pipeline shape (step-by-step OCR/Classification/Extraction vs. one AWS
+      // managed blueprint service). Surface an inline warning (S4) when the pending
+      // value differs from what's saved, so the large section swap isn't a silent surprise.
+      const isUseBda = isBlueprintModeFlagPath(path);
+      const savedUseBda = isUseBda && mergedConfig ? usesAwsBlueprints(mergedConfig) : undefined;
+      const useBdaChanged = isUseBda && savedUseBda !== undefined && savedUseBda !== !!displayValue;
+      // A hook-only profile cannot turn on an option with no hook path (Blueprint mode),
+      // but a profile that already has it on can still turn it off.
+      const toggleRefused = hookDisabled || (isRejectedValue(hookRule, !displayValue) && !isRejectedValue(hookRule, !!displayValue));
+      const toggle = (
+        <Toggle
+          checked={!!displayValue}
+          onChange={({ detail }) => updateValue(path, detail.checked)}
+          disabled={toggleRefused}
+          readOnly={readOnly}
+        />
+      );
+      input = useBdaChanged ? (
+        <SpaceBetween size="xs">
+          {toggle}
+          <Alert type="warning">
+            <BlueprintModeChangeWarning turnedOn={!!displayValue} formValues={formValues} />
+          </Alert>
+        </SpaceBetween>
+      ) : (
+        toggle
+      );
     } else if (property.type === 'array' || property.type === 'list') {
       // This should not happen if renderField is working correctly
       console.error(`Incorrectly trying to render array as input field: ${path}`);
@@ -1520,30 +2184,42 @@ const ConfigBuilder = ({
             updateValue(path, finalValue);
           }}
           placeholder={undefined}
+          disabled={hookDisabled}
+          readOnly={readOnly}
         />
       );
     }
 
-    // Use description as the label
-    const displayText = (property.description as string) || key;
-    const constraints = getConstraintText(property);
+    // Concise label from title/humanized key; the full description renders as
+    // lighter help text under the field (Cloudscape FormField `description`).
+    const displayText = getFieldLabel(key, property);
+    const fieldDescription = (property.description as string) || undefined;
+    const constraints = getConstraintText(property, intl);
 
-    // Stable flex wrapper prevents input remount/focus loss
-    // Input is always inside <ExtBox flex="1"> — adding/removing sibling Button
-    // doesn't unmount the input, just changes siblings
+    // Input on the left; the "Restore default" action inline on the right (only
+    // when the current value differs from default). Kept in the control row so it
+    // renders reliably regardless of FormField description/constraint slots.
     const inputWithActions = (
       <ExtBox display="flex" alignItems="center">
         <ExtBox flex="1">{input}</ExtBox>
         {showRestoreDefault && (
           <Button variant="link" onClick={handleRestoreDefault} className="restore-default-button" iconName="undo">
-            Restore default
+            <FormattedMessage {...messages.restoreDefault} />
           </Button>
         )}
       </ExtBox>
     );
 
-    // Use standard constraints
-    const finalConstraints = constraints.length > 0 ? constraints : undefined;
+    // Use standard constraints, after what a hook-only profile says about the field.
+    const hookNotes = hookRule ? hookOnlyNotes(hookRule, displayValue, Boolean(property.enum)) : null;
+    const finalConstraints = hookNotes?.constraint ? (
+      <>
+        {hookNotes.constraint}
+        {constraints.length > 0 ? ` ${constraints}` : null}
+      </>
+    ) : constraints.length > 0 ? (
+      constraints
+    ) : undefined;
 
     // Build CSS class: modified-field (different from default), unsaved-field (unsaved edit)
     const fieldClasses = ['compact-form-field'];
@@ -1554,14 +2230,24 @@ const ConfigBuilder = ({
     const labelContent = hasUnsavedChange ? (
       <span>
         {displayText}
-        <span className="unsaved-change-dot" title="Unsaved change" />
+        <span className="unsaved-change-dot" title={intl.formatMessage(messages.unsavedChange)} />
       </span>
     ) : (
       displayText
     );
 
     return (
-      <FormField label={labelContent} constraintText={finalConstraints} stretch className={fieldClasses.join(' ')}>
+      <FormField
+        label={labelContent}
+        // `undefined`, not an always-present element: FieldDescription renders
+        // null for blank text, but Cloudscape reads a truthy `description` as
+        // present and reserves its spacing. See the same guard below.
+        description={fieldDescription?.trim() ? <FieldDescription>{fieldDescription}</FieldDescription> : undefined}
+        constraintText={finalConstraints}
+        warningText={hookNotes?.warning}
+        stretch
+        className={fieldClasses.join(' ')}
+      >
         {inputWithActions}
       </FormField>
     );
@@ -1575,8 +2261,7 @@ const ConfigBuilder = ({
     const withOrder = entries.map(([key, prop]) => ({
       key,
       property: prop,
-      // Use the specific order if provided, otherwise default to 999
-      order: prop.order !== undefined ? parseInt(String(prop.order), 10) : 999,
+      order: getOrderWeight(prop.order),
     }));
 
     // Sort by order
@@ -1590,12 +2275,9 @@ const ConfigBuilder = ({
 
   // Render each top-level property
   const renderTopLevelProperty = ({ key, property }: { key: string; property: SchemaProperty }) => {
-    // Debug info for sections
-    console.log(
-      `Rendering top level property: ${key}, type: ${property.type}, sectionLabel: ${property.sectionLabel}`, // nosemgrep: javascript.lang.security.audit.unsafe-formatstring.unsafe-formatstring - Debug logging with controlled internal data
-      property,
-    );
-
+    if (!showWhenPasses(property, key)) {
+      return null;
+    }
     // Check top-level dependsOn before rendering (hides entire sections when dependency not met)
     if (property.dependsOn) {
       const depField = property.dependsOn.field;
@@ -1618,10 +2300,46 @@ const ConfigBuilder = ({
     // If property should have a section container, wrap it
     if (shouldUseContainer(key, property)) {
       const sectionTitle = property.sectionLabel as string;
-      console.log(`Creating section container for ${key} with title: ${sectionTitle}`); // nosemgrep: javascript.lang.security.audit.unsafe-formatstring.unsafe-formatstring - Debug logging with controlled internal data
+      // A top-level section's own `description` renders as help text under the
+      // heading (schema-driven, so every section gets it uniformly). Cloudscape
+      // exposes native slots: ExpandableSection.headerDescription and
+      // Header.description.
+      const sectionDescription = property.description as string | undefined;
+
+      // Support collapsible top-level sections via schema property `collapsible: true`
+      // defaultExpanded controls whether section starts expanded (defaults to true for backward compat)
+      if (property.collapsible === true || property.collapsible === 'true') {
+        const defaultExpanded = property.defaultExpanded === true || property.defaultExpanded === 'true'; // default to collapsed
+        const isExpanded = expandedSections[key] !== undefined ? expandedSections[key] : defaultExpanded;
+
+        return (
+          <ExpandableSection
+            key={key}
+            variant="container"
+            headerText={sectionTitle}
+            headerDescription={sectionDescription ? stripInlineMarkdown(sectionDescription) : undefined}
+            expanded={isExpanded}
+            onChange={({ detail }) => {
+              setExpandedSections((prev) => ({ ...prev, [key]: detail.expanded }));
+            }}
+          >
+            <ExtBox padding="s">{renderField(key, property)}</ExtBox>
+          </ExpandableSection>
+        );
+      }
 
       return (
-        <Container key={key} header={<Header variant="h3">{sectionTitle}</Header>}>
+        <Container
+          key={key}
+          header={
+            <Header
+              variant="h3"
+              description={sectionDescription?.trim() ? <FieldDescription>{sectionDescription}</FieldDescription> : undefined}
+            >
+              {sectionTitle}
+            </Header>
+          }
+        >
           <ExtBox padding="s">{renderField(key, property)}</ExtBox>
         </Container>
       );
@@ -1638,28 +2356,31 @@ const ConfigBuilder = ({
 
   return (
     <ExtBox style={{ height: '70vh' }} padding="s">
-      <style>{customStyles}</style>
+      <style>{CUSTOM_STYLES}</style>
       <Tabs
         activeTabId={activeTabId}
         onChange={({ detail }) => setActiveTabId(detail.activeTabId)}
         tabs={[
           {
             id: 'configuration',
-            label: 'Configuration',
+            label: intl.formatMessage(messages.processingSettingsTab),
             content: (
               <ExtBox style={{ height: 'calc(70vh - 60px)', overflow: 'auto' }} padding="s">
                 <SpaceBetween size="l">
                   {/* Version Description Field */}
                   <FormField
-                    label="Version Description"
-                    description="Optional description for this configuration version (max 200 characters)"
-                    errorText={versionDescription && versionDescription.length > 200 ? 'Description cannot exceed 200 characters' : ''}
+                    label={intl.formatMessage(messages.profileDescriptionLabel)}
+                    description={intl.formatMessage(messages.profileDescriptionHint)}
+                    errorText={
+                      versionDescription && versionDescription.length > 200 ? intl.formatMessage(messages.profileDescriptionTooLong) : ''
+                    }
                   >
                     <Input
                       value={versionDescription}
                       onChange={({ detail }) => onDescriptionChange?.(detail.value)}
-                      placeholder="Enter a description for this configuration version..."
+                      placeholder={intl.formatMessage(messages.profileDescriptionPlaceholder)}
                       invalid={!!versionDescription && versionDescription.length > 200}
+                      readOnly={readOnly}
                     />
                   </FormField>
 
@@ -1670,24 +2391,35 @@ const ConfigBuilder = ({
           },
           {
             id: 'extraction-schema',
-            label: 'Document Schema',
+            label: intl.formatMessage(messages.documentSchemaTab),
             content: (
-              <ExtBox style={{ height: 'calc(70vh - 60px)' }}>
-                <SchemaBuilder
-                  key={`schema-${currentVersionName || 'default'}`}
-                  initialSchema={extractionSchema as Record<string, unknown> | null}
-                  onChange={onSchemaChange}
-                  onValidate={onSchemaValidate}
-                />
-              </ExtBox>
+              <SpaceBetween size="s">
+                {generatorAvailable && (
+                  <Box float="right">
+                    <GenerateTestSetButton canWrite={canWrite} onClick={goGenerateTestSet} />
+                  </Box>
+                )}
+                <ExtBox style={{ height: 'calc(70vh - 60px)' }}>
+                  {/* The class editor's model overrides follow the profile's hook-only setting. */}
+                  <HookOnlyProfileContext.Provider value={hookOnly}>
+                    <SchemaBuilder
+                      key={`schema-${currentVersionName || 'default'}`}
+                      initialSchema={extractionSchema as Record<string, unknown> | null}
+                      onChange={onSchemaChange}
+                      onValidate={onSchemaValidate}
+                      readOnly={readOnly}
+                    />
+                  </HookOnlyProfileContext.Provider>
+                </ExtBox>
+              </SpaceBetween>
             ),
           },
-          // Only show Rule Schema tab for Pattern2
+          // Only show Policy Schema tab for Pattern2
           ...(showRuleSchema
             ? [
                 {
                   id: 'rule-schema',
-                  label: 'Rule Schema',
+                  label: intl.formatMessage(messages.policySchemaTab),
                   content: (
                     <ExtBox style={{ height: 'calc(70vh - 60px)' }}>
                       <SchemaBuilder
@@ -1695,6 +2427,43 @@ const ConfigBuilder = ({
                         onChange={onRuleSchemaChange}
                         onValidate={onRuleSchemaValidate}
                         isRuleSchema={true}
+                        highlightClassName={highlightClassName}
+                        policyRuleFindings={policyRuleFindings}
+                        readOnly={readOnly}
+                      />
+                    </ExtBox>
+                  ),
+                },
+              ]
+            : []),
+          // The label is a message component, so it needs the locale provider only
+          // when the tab is shown.
+          ...(showRoutingTab
+            ? [
+                {
+                  id: 'routing',
+                  label: <FormattedMessage {...messages.routingTab} />,
+                  content: (
+                    <ExtBox style={{ height: 'calc(70vh - 60px)', overflow: 'auto' }} padding="s">
+                      <RoutingLayout
+                        routing={routing}
+                        onChange={(next) => onRoutingChange?.(next)}
+                        readOnly={routingReadOnly || !onRoutingChange}
+                        reviewRoutingEnabled={normalizeBoolish(getValueAtPath(formValues, 'hitl.enabled')) === true}
+                        // The rule of idp_common.config.feature_flags.policy_rule_validation_enabled,
+                        // on the form's values: the stage is on unless it is switched off, and it
+                        // runs only for a profile that has policies.
+                        policyRuleValidationEnabled={
+                          normalizeBoolish(getValueAtPath(formValues, 'rule_validation.enabled')) !== false &&
+                          Array.isArray(formValues.policy_classes) &&
+                          formValues.policy_classes.length > 0
+                        }
+                        onOpenProcessingSettings={() => setActiveTabId('configuration')}
+                        classes={classes}
+                        policyClasses={policyClasses}
+                        defaults={defaultConfig?.routing}
+                        profileName={currentVersionName || 'default'}
+                        serverError={routingServerError}
                       />
                     </ExtBox>
                   ),
@@ -1708,15 +2477,19 @@ const ConfigBuilder = ({
       <Modal
         visible={!!activeAddModal}
         onDismiss={() => setActiveAddModal(null)}
-        header={activeAddModal ? `Add new ${getPropertyFromPath(activeAddModal)?.itemLabel || 'Item'}` : 'Add Item'}
+        header={
+          activeAddModal && getPropertyFromPath(activeAddModal)?.itemLabel
+            ? intl.formatMessage(messages.addNewItemHeader, { label: String(getPropertyFromPath(activeAddModal)?.itemLabel) })
+            : intl.formatMessage(messages.addItemHeader)
+        }
         footer={
           <ExtBox float="right">
             <SpaceBetween direction="horizontal" size="xs">
               <Button variant="link" onClick={() => setActiveAddModal(null)}>
-                Cancel
+                <FormattedMessage {...messages.cancel} />
               </Button>
               <Button variant="primary" onClick={() => activeAddModal && addNewItem(activeAddModal, newItemName)}>
-                Add
+                <FormattedMessage {...messages.add} />
               </Button>
             </SpaceBetween>
           </ExtBox>
@@ -1724,8 +2497,8 @@ const ConfigBuilder = ({
       >
         {activeAddModal && (
           <FormField
-            label="Name"
-            description={getPropertyFromPath(activeAddModal)?.items?.properties?.name?.description || 'Enter a unique name for this item'}
+            label={intl.formatMessage(messages.nameLabel)}
+            description={getPropertyFromPath(activeAddModal)?.items?.properties?.name?.description || intl.formatMessage(messages.nameHint)}
             errorText={nameError}
           >
             {showNameAsDropdown ? (
@@ -1756,10 +2529,42 @@ const ConfigBuilder = ({
                     setNameError('');
                   }
                 }}
-                placeholder="Enter name"
+                placeholder={intl.formatMessage(messages.namePlaceholder)}
               />
             )}
           </FormField>
+        )}
+      </Modal>
+
+      {/* Expand editor for large text fields (prompts): a roomy full-height editor
+          that writes straight back to the same form path as the inline textarea. */}
+      <Modal
+        visible={!!expandEditor}
+        onDismiss={() => setExpandEditor(null)}
+        size="max"
+        header={
+          expandEditor
+            ? intl.formatMessage(messages.editFieldHeader, { label: expandEditor.label })
+            : intl.formatMessage(messages.editHeader)
+        }
+        footer={
+          <ExtBox float="right">
+            <Button variant="primary" onClick={() => setExpandEditor(null)}>
+              <FormattedMessage {...messages.done} />
+            </Button>
+          </ExtBox>
+        }
+      >
+        {expandEditor && (
+          <Textarea
+            value={((): string => {
+              const v = getValueAtPath(formValues, expandEditor.path);
+              return v !== undefined && v !== null ? String(v) : '';
+            })()}
+            onChange={({ detail }) => updateValue(expandEditor.path, detail.value)}
+            rows={28}
+            readOnly={readOnlyProfile || expandEditor.readOnly}
+          />
         )}
       </Modal>
     </ExtBox>

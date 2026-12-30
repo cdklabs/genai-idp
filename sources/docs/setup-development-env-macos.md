@@ -1,6 +1,10 @@
 ---
 title: "Development Environment Setup Guide on MacOS"
+description: "Development environment setup for macOS"
 ---
+
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+SPDX-License-Identifier: MIT-0
 
 # Development Environment Setup Guide on MacOS
 # Introduction
@@ -15,7 +19,7 @@ When to use this guide:
 • You want to ensure exact tool versions match project specifications  
 
 # What you'll achieve: 
-A fully functional local development environment with Python 3.13, AWS CLI, Docker Desktop, VS Code with AI extensions, and integrated development tools - all configured through a single automated setup script. This document provides a step-by-step guide to setting up a development environment on macOS. It covers installing essential tools such as VS Code, Python 3.13.x, AWS CLI, SAM CLI, Node.js, Docker Desktop, Miniconda, Cline for VS Code, and Amazon Q in Terminal.
+A fully functional local development environment with Python 3.12, AWS CLI, Docker Desktop, VS Code with AI extensions, and integrated development tools - all configured through a single automated setup script. This document provides a step-by-step guide to setting up a development environment on macOS. It covers installing essential tools such as VS Code, Python 3.12.x, AWS CLI, SAM CLI, Node.js, Docker Desktop, Miniconda, Cline for VS Code, and Amazon Q in Terminal.
 
 # Prerequisites
 
@@ -33,14 +37,13 @@ To get the sample project locally, run:
 git clone https://github.com/aws-solutions-library-samples/accelerated-intelligent-document-processing-on-aws.git
 ```
 
-Change your directory to access the mac_setup.sh file
-
 # Quickstart (One-Command Script)
 
-If you prefer to automate everything, download the script and run:
-```bash 
-chmod +x mac_setup.sh
-./mac_setup.sh
+If you prefer to automate everything, run the setup script from the repository root:
+```bash
+cd accelerated-intelligent-document-processing-on-aws
+chmod +x ./scripts/setup/mac_setup.sh
+./scripts/setup/mac_setup.sh
 ```
 
 
@@ -108,7 +111,8 @@ if ! grep -q 'pyenv init' ~/.zshrc 2>/dev/null; then
     echo 'eval "$(pyenv init -)"' >> ~/.zshrc
 fi
 
-# Use pyenv to install and set Python 3.12 (adjust if you prefer 3.11, etc.)
+# Use pyenv to install and set Python 3.12. 3.13 also works; the packages
+# require Python 3.12 or 3.13 (requires-python >=3.12,<3.14), so not 3.11 or 3.14
 eval "$(pyenv init -)"
 pyenv install -s 3.12.5
 pyenv global 3.12.5
@@ -146,7 +150,7 @@ sam --version
 ```
 
 
-## 7) Node.js via nvm (Node 22 LTS)
+## 7) Node.js via nvm (Node 26 LTS)
 
 Use nvm to manage Node versions. This mirrors your Linux section but uses zsh-friendly profile updates.
 
@@ -160,9 +164,9 @@ fi
 export NVM_DIR="$HOME/.nvm"
 [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
 
-# Install Node 22 LTS
-nvm install 22
-nvm alias default 22
+# Install Node 26 LTS
+nvm install 26
+nvm alias default 26
 
 # Test
 node -v
@@ -246,40 +250,56 @@ EOF
 - SAM CLI: run `sam --version`.
 - Docker: launch Docker.app, then run `docker version` in Terminal.
 
-## **12) Install Python Dependencies for publish.py**
+## **12) Install the IDP CLI**
 
-Install the required Python packages for the publish.py script:
+Install the IDP CLI and all required dependencies. `make setup-venv` needs [`uv`](https://docs.astral.sh/uv/) on `PATH`: it reads the dependency lock, so the installed versions are the ones CI tests.
 
 ```bash
-pip install boto3 rich PyYAML botocore setuptools docker
+make setup-venv
+source .venv/bin/activate
 ```
 
-> **Note**: The `docker` Python package is required for container-based Lambda deployments.
+> **Note**: This installs the `idp-cli` command along with all required Python dependencies. When Node.js 26 or later is on `PATH`, it also installs the web UI and docs-site npm dependencies and the `basedpyright` type checker, which lint, type checking and the UI tests need; without Node it prints a warning and finishes, since deploying does not need Node. `make setup-node` installs the Node side on its own and fails on any error. Run it again after a `git pull` that changes `src/ui/package-lock.json`.
 
 ## **13) Configure AWS CLI**
 ### Refer this link for AWS configure
 https://docs.aws.amazon.com/cli/latest/userguide/getting-started-quickstart.html  
 
-## **14) Run Publish Script**
+## **14) Test the Build**
 
-### Using publish.py (Recommended)
+### Using `idp-cli publish`
 
-Test publish script help:
+Test CLI help:
 ```bash
-python3 publish.py --help
+idp-cli publish --help
 ```
 
-Test standard ZIP-based deployment:
+Test standard build and publish:
 ```bash
-python3 publish.py bucket_name build-test us-east-1
+idp-cli publish --source-dir . --region us-east-1
 ```
 
-Pattern-2 container images are built and pushed automatically when Pattern-2 changes are detected. Ensure Docker is running and you have ECR permissions.
+Publishing checks for Docker with a running daemon and the buildx plugin (Docker
+Desktop, from step 8, includes buildx), a docker-container builder named
+`idp-publish` running BuildKit 0.13 or later (it creates the builder if there is
+none), and Node.js 26 or later, and stops naming the first one missing. Launch
+Docker.app before you publish. To see the whole toolchain, run:
+
+```bash
+make check-build-tools
+```
+
+The publish builds every Lambda function's container image on your Mac, for arm64.
+On an Apple silicon Mac that includes the two optional images whose build steps need
+native arm64. On an Intel Mac those two are built in an AWS CodeBuild build in your
+account instead, which needs the permissions listed in
+[Deployment](./deployment.md#images-whose-build-runs-arm64-code-the-remote-arm64-builder)
+(or leave them out with `IDP_SKIP_DOCKERFILE_IMAGES=1`).
 
 **Troubleshooting Build Issues:**
 If the build fails, use the `--verbose` flag to see detailed error messages:
 ```bash
-python3 publish.py bucket_name build-test us-east-1 --verbose
+idp-cli publish --source-dir . --region us-east-1 --verbose
 ```
 
 The verbose flag will show:
@@ -288,17 +308,7 @@ The verbose flag will show:
 - Python version compatibility issues
 - Missing dependencies or configuration problems
 
-### Using publish.sh (Legacy)
-
-Test publish script help:
-```bash
-./publish.sh --help
-```
-
-Test build using publish.sh:
-```bash
-./publish.sh bucket_name build-test us-east-1
-```
+> **Note**: The legacy `publish.py` script is deprecated. Use `idp-cli publish` for all new builds.
 
 - If `brew` is not found, add it to PATH: 
 ```bash

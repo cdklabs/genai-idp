@@ -15,7 +15,12 @@ Usage:
 """
 
 import argparse
+import sys
 import time
+from pathlib import Path
+
+# Add parent to path for development
+sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from idp_sdk import IDPClient
 
@@ -46,7 +51,7 @@ def main():
     print(f"Processing documents from: {args.directory}")
 
     # Submit batch for processing
-    batch_result = client.batch.run(
+    batch_result = client.batch.process(
         source=args.directory,
         batch_prefix="sdk-example",
         file_pattern="*.pdf",
@@ -67,8 +72,17 @@ def main():
             f"(Failed: {status.failed}, In Progress: {status.in_progress})"
         )
 
+        # `all_complete` means nothing is queued or running. A document held for
+        # human review counts as settled, so check `awaiting_review` before
+        # treating the batch as finished.
         if status.all_complete:
-            print(f"\nBatch complete! Success rate: {status.success_rate:.1%}")
+            if status.awaiting_review:
+                print(
+                    f"\nProcessing finished; {status.awaiting_review} document(s) "
+                    "await human review in the web UI's review queues"
+                )
+            else:
+                print(f"\nBatch complete! Success rate: {status.success_rate:.1%}")
             break
 
         time.sleep(10)  # Poll every 10 seconds

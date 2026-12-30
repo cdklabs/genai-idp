@@ -1,0 +1,45 @@
+# Listed in config_library/extensions-oss.yaml so it appears as available to
+# install in the host UI catalog. (Features deployed directly via CloudFormation
+# self-register and show up once installed even without a catalog entry — see
+# docs/feature-platform-developer-guide.md.)
+featureId: docs-by-status
+displayName: "Sample: Document Status (feature add-on)"
+version: 0.2.10
+description: |
+  Demonstrates the Feature Platform host contract end-to-end. Adds a "Docs By
+  Status" page with a simple pie chart of how many documents are in each status (NEW,
+  QUEUED, RUNNING, COMPLETED, FAILED) — handy as a reference for authoring your
+  own extension.
+# The name and description in French (Canada), shown in the extension catalog
+# and the side navigation when the web UI is in French (catalog schema 1.2).
+translations:
+  fr-CA:
+    displayName: "Exemple : statut des documents (extension)"
+    description: |
+      Illustre de bout en bout le contrat d’hôte de la plateforme d’extensions.
+      Ajoute une page « Docs By Status » avec un simple diagramme circulaire du
+      nombre de documents dans chaque statut (NEW, QUEUED, RUNNING, COMPLETED,
+      FAILED), utile comme référence pour créer votre propre extension.
+# OSS docs-site slug — the UI "Learn more" link resolves this against the
+# published docs site. Source: docs/extensions/sample-document-status.md.
+docsUrl: extensions/sample-document-status
+# Reference sample: no Extensions nav entry until installed — discoverable
+# via the UI's Browse catalog page instead.
+showInNav: false
+template:
+  path: template.yaml
+  requiresMainStackName: true
+ui:
+  bundlePath: feature-ui/dist/ui-bundle.js
+  # Structured build steps: each argv runs without a shell; cwd replaces
+  # the `cd X && ...` idiom of the legacy buildCommand string.
+  build:
+    - cwd: feature-ui
+      argv: ["npm", "ci"]
+    - cwd: feature-ui
+      argv: ["npm", "run", "build"]
+defaultParameters:
+  LogLevel: INFO
+capabilities:
+  - reads-documents
+  - custom-api

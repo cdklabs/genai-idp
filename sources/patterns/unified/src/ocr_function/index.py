@@ -15,8 +15,16 @@ import boto3
 from aws_xray_sdk.core import patch_all, xray_recorder
 from idp_common import get_config, metrics, ocr
 from idp_common.docs_service import create_document_service
-from idp_common.models import Document, Page, Status
+from idp_common.lambda_deadline import lambda_deadline_scope, set_lambda_deadline_epoch
+from idp_common.models import Document, Status
+from idp_common.ocr.recovery import completed_pages
+from idp_common.run_plan.mode import blueprint_fallback_error
 from idp_common.utils import calculate_lambda_metering, merge_metering_data
+from idp_common.utils.transient_errors import (
+    TransientError,
+    is_transient_error,
+    raise_if_transient,
+)
 
 patch_all()
 
@@ -51,10 +59,15 @@ THROTTLING_EXCEPTIONS = [
 
 logger = logging.getLogger()
 logger.setLevel(os.environ.get("LOG_LEVEL", "INFO"))
-logging.getLogger('idp_common.bedrock.client').setLevel(os.environ.get("BEDROCK_LOG_LEVEL", "INFO"))
+logging.getLogger('idp_common.bedrock.client').setLevel(os.environ.get("BEDROCK_LOG_LEVEL", os.environ.get("LOG_LEVEL", "INFO")))
 
 # Initialize settings
-region = os.environ['AWS_REGION']
+# AWS_REGION is read in the handler, not here: importing this module must not
+# require a region. Every sibling handler under patterns/unified/src already
+# behaves this way, and patterns/unified/tests/test_handler_imports_are_region_free.py
+# enforces it for each handler some test_*.py in the tree names. The lookup is
+# still unguarded at the point of use, so a genuinely absent AWS_REGION is as
+# loud as before — just at invoke time, where Lambda always sets it.
 METRIC_NAMESPACE = os.environ.get('METRIC_NAMESPACE')
 MAX_WORKERS = int(os.environ.get('MAX_WORKERS', 20))
 
@@ -110,16 +123,11 @@ def discover_existing_ocr_pages(output_bucket, input_key):
     Discover OCR page results that already exist in S3 from a previous (throttled) attempt.
 
     On Step Functions retry, the document object is reloaded from the original compressed
-    state with pages={}, losing all progress from the failed attempt. This function scans
-    S3 for existing page results so the service can skip already-completed pages.
+    state with pages={}, losing all progress from the failed attempt. This scans S3 for
+    existing page results so the service can skip already-completed pages.
 
-    Expected S3 layout per page:
-      {input_key}/pages/{page_id}/image.jpg
-      {input_key}/pages/{page_id}/rawText.json
-      {input_key}/pages/{page_id}/result.json
-      {input_key}/pages/{page_id}/textConfidence.json
-
-    A page is considered complete if it has all 4 files (image, rawText, result, textConfidence).
+    The scan is ``idp_common.ocr.recovery.completed_pages``, shared with every other
+    caller that retries OCR, so they agree on what a finished page is.
 
     Args:
         output_bucket: S3 bucket where OCR results are stored
@@ -128,54 +136,41 @@ def discover_existing_ocr_pages(output_bucket, input_key):
     Returns:
         dict: Mapping of page_id -> Page object for completed pages, empty dict if none found
     """
-    s3_client = boto3.client("s3")
-    prefix = f"{input_key}/pages/"
-    completed_pages = {}
+    return completed_pages(output_bucket, input_key, s3_client=boto3.client("s3"))
 
-    try:
-        # Single list-objects call to discover all existing page files
-        paginator = s3_client.get_paginator("list_objects_v2")
-        page_files = {}  # page_id -> set of file types found
+@xray_recorder.capture('ocr_function')  # pyright: ignore[reportCallIssue] - aws-xray-sdk types capture() as the wrapped function, not the decorator factory
+def handler(event, context):
+    """OCR one document. See ``_handle``.
 
-        for page in paginator.paginate(Bucket=output_bucket, Prefix=prefix):
-            for obj in page.get("Contents", []):
-                key = obj["Key"]
-                # Parse: {input_key}/pages/{page_id}/{filename}
-                parts = key[len(prefix):].split("/", 1)
-                if len(parts) == 2:
-                    page_id = parts[0]
-                    filename = parts[1]
-                    if page_id not in page_files:
-                        page_files[page_id] = {}
-                    page_files[page_id][filename] = f"s3://{output_bucket}/{key}"
+    Transient causes are re-raised as ``TransientError``, the name OCRStep's
+    retrier lists beside the modeled throttling codes, so a read timeout, a bare
+    HTTP 5xx or a dropped connection from Textract, Bedrock or S3 is retried the
+    way a modeled ``ThrottlingException`` already was. That covers an exception
+    raised in the handler itself and one the OCR service recorded on a page
+    instead of raising (``OcrService.failure_causes``). Hard errors keep their
+    own name and are not retried.
 
-        # A page is complete if it has all required files
-        required_files = {"rawText.json", "result.json", "textConfidence.json"}
-        for page_id, files in page_files.items():
-            # Check for required files (image can be .jpg, .png, etc.)
-            image_uri = None
-            for fname, uri in files.items():
-                if fname.startswith("image."):
-                    image_uri = uri
-                    break
+    The invocation's deadline is published for the whole call, as the extraction,
+    assessment and evaluation handlers do, so the retry ladders OCR reaches stop
+    before the function is killed on its timeout (which ``OCRStep`` does not
+    retry). The Textract Insights backend's wait for a job slot under the
+    account's concurrent-job limit is one of them (#2662).
+    """
+    with lambda_deadline_scope():
+        try:
+            remaining_seconds = context.get_remaining_time_in_millis() / 1000.0
+            deadline_epoch = time.time() + remaining_seconds
+        except Exception:  # noqa: BLE001 - context may be absent in local/test runs
+            deadline_epoch = None
+        set_lambda_deadline_epoch(deadline_epoch)
+        try:
+            return _handle(event, context)
+        except Exception as e:
+            raise_if_transient(e, where="ocr")
+            raise
 
-            if image_uri and required_files.issubset(files.keys()):
-                completed_pages[page_id] = Page(
-                    page_id=page_id,
-                    image_uri=image_uri,
-                    raw_text_uri=files["rawText.json"],
-                    parsed_text_uri=files["result.json"],
-                    text_confidence_uri=files["textConfidence.json"],
-                )
 
-    except Exception as e:
-        logger.warning(f"Failed to discover existing OCR pages from S3: {e}")
-        # Non-fatal — proceed with full OCR processing
-
-    return completed_pages
-
-@xray_recorder.capture('ocr_function')
-def handler(event, context): 
+def _handle(event, context):
     """
     Lambda handler for OCR processing.
     """
@@ -194,7 +189,7 @@ def handler(event, context):
     logger.info(f"Full document content: {json.dumps(document.to_dict(), default=str)}")
     
     # X-Ray annotations
-    xray_recorder.put_annotation('document_id', {document.id})
+    xray_recorder.put_annotation('document_id', document.id)
     xray_recorder.put_annotation('processing_stage', 'ocr')
 
     # Intelligent OCR detection: Skip if pages already have OCR data
@@ -244,12 +239,26 @@ def handler(event, context):
     # Load configuration and initialize the OCR service using new simplified pattern
     # Use document's version if specified, otherwise use active version
     config_version = getattr(document, 'config_version', None)
-    config = get_config(as_model=True, version=config_version)
+    config_revision = getattr(document, 'config_revision', None)
+    config = get_config(as_model=True, version=config_version, revision=config_revision)
+    # A Blueprint-mode profile with no blueprint project linked falls back to this
+    # branch; when it has no Pipeline classification prompt either, the run cannot
+    # succeed, so it fails here, before any OCR is paid for, with the profile, the
+    # service and the remedy rather than a missing-prompt error at classification
+    # (#2891). Not when every page is already classified: then nothing needs one.
+    # A document arriving at OCR usually has no pages yet (OCR creates them), and
+    # that is the case this is for.
+    pages = list(document.pages.values())
+    if not pages or any(not (page.classification or "").strip() for page in pages):
+        fallback_error = blueprint_fallback_error(config, config_version)
+        if fallback_error is not None:
+            logger.error(str(fallback_error))
+            raise fallback_error
     backend = config.ocr.backend
     
     logger.info(f"Initializing OCR with backend: {backend}")
     service = ocr.OcrService(
-        region=region,
+        region=os.environ['AWS_REGION'],
         config=config,
         backend=backend
     )
@@ -285,9 +294,25 @@ def handler(event, context):
         has_throttling, throttling_error = check_document_for_throttling_errors(document)
         if has_throttling:
             logger.error(f"Throttling error detected in OCR errors: {throttling_error}")
-            logger.error("Raising ThrottlingException to trigger Step Functions retry (NOT marking document as FAILED)")
             # Emit CloudWatch metric for OCR throttling visibility
             metrics.put_metric('OCRThrottles', 1)
+        # The service records a failed page's exception as text in
+        # document.errors and keeps the exception itself on failure_causes. Text
+        # cannot tell a read timeout or a bare HTTP 5xx from a deterministic
+        # failure, so the exception decides: a transient one is raised as
+        # TransientError and the document is left in OCR status for the retry.
+        transient_cause = next(
+            (c for c in getattr(service, "failure_causes", ()) if is_transient_error(c)),
+            None,
+        )
+        if transient_cause is not None:
+            logger.error(
+                f"Transient OCR failure ({type(transient_cause).__name__}); raising "
+                "TransientError to trigger Step Functions retry (NOT marking document as FAILED)"
+            )
+            raise TransientError(transient_cause, where="ocr") from transient_cause
+        if has_throttling:
+            logger.error("Raising ThrottlingException to trigger Step Functions retry (NOT marking document as FAILED)")
             raise ThrottlingException(
                 f"Throttling detected during OCR processing: {throttling_error}"
             )

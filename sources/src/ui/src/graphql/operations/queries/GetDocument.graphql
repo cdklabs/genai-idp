@@ -13,19 +13,45 @@ query GetDocument($objectKey: ID!) {
       Id
       PageIds
       Class
+      Confidence
       OutputJSONUri
+      InstanceCount
+      Excluded
+      ExclusionReason
       ConfidenceThresholdAlerts {
         attributeName
         confidence
         confidenceThreshold
       }
+      MissingRequiredFields {
+        attributeName
+        confidence
+        confidenceThreshold
+      }
+      ProcessingIssues {
+        stage
+        severity
+        code
+        message
+        rootCause
+        lowerBound
+        extractedCount
+      }
     }
     Pages {
       Id
       Class
+      ClassConfidence
+      ClassReason
+      ClassCandidates {
+        Class
+        Probability
+      }
       ImageUri
+      ReviewImageUri
       TextUri
       TextConfidenceUri
+      OcrPageDataUri
     }
     Metering
     EvaluationReportUri
@@ -44,8 +70,19 @@ query GetDocument($objectKey: ID!) {
     HITLReviewedBy
     HITLReviewedByEmail
     HITLReviewHistory
+    ReviewQueue
+    ReviewQueueName
+    ReviewRoutedBy
+    ReviewResult
+    ReviewReason
+    ReviewReasonLabel
+    ReviewTarget
     ConfigVersion
+    ConfigRevision
     HITLCompleted
+    ProcessingIssueCount
+    MissingRequiredFieldCount
     TraceId
+    IsTestRunDocument
   }
 }

@@ -23,8 +23,16 @@ Example:
     >>> client.config.create(features="min", output="config.yaml")
 """
 
+from ._core import terraform_stack as _terraform_stack
+from ._core.ids import generate_timestamped_id
+from ._core.region import resolve_region
+from ._core.stack_info import ADAPTIVE_RETRIES, api_resolver_function
+from ._core.terraform_deploy import (
+    default_pointer_url as default_terraform_pointer_url,
+)
 from .client import IDPClient
 from .exceptions import (
+    ChatSessionRefusedError,
     IDPConfigurationError,
     IDPError,
     IDPProcessingError,
@@ -32,6 +40,7 @@ from .exceptions import (
     IDPStackError,
     IDPTimeoutError,
     IDPValidationError,
+    ReprocessRefusedError,
 )
 from .models import (
     # Assessment models
@@ -40,6 +49,16 @@ from .models import (
     AssessmentFieldGeometry,
     AssessmentGeometryResult,
     AssessmentMetrics,
+    AttributeIndexBackfillResult,
+    AttributeLookupDocument,
+    AttributeLookupResult,
+    # Discovery models
+    AutoDetectResult,
+    AutoDetectSection,
+    BackfillResult,
+    BackfillTarget,
+    BaselineInfo,
+    BaselineResult,
     # Batch models
     BatchDeletionResult,
     BatchDownloadResult,
@@ -50,19 +69,42 @@ from .models import (
     BatchRerunResult,
     BatchResult,
     BatchStatus,
+    BucketInfo,
+    CancelUpdateResult,
+    # Chat models
+    ChatResponse,
+    ChatSession,
     # Config models
+    ConfigActivateResult,
+    ConfigBootstrapResult,
     ConfigCreateResult,
+    ConfigDeleteResult,
     ConfigDownloadResult,
+    ConfigListResult,
+    ConfigMigrateResult,
+    ConfigRevisionInfo,
+    ConfigRevisionListResult,
+    ConfigSyncBdaResult,
     ConfigUploadResult,
     ConfigValidationResult,
+    ConfigVersionInfo,
+    DeleteResult,
+    DiscoveredClassResult,
+    DiscoveryBatchResult,
+    DiscoveryResult,
+    DocumentBucket,
     # Document models
     DocumentDeletionResult,
     DocumentDownloadResult,
+    DocumentHistoryItem,
+    DocumentHistoryResult,
     DocumentInfo,
     DocumentListResult,
     DocumentMetadata,
     DocumentReprocessResult,
     DocumentRerunResult,
+    # Testing models
+    DocumentsAbortedResult,
     DocumentState,
     DocumentStatus,
     DocumentUploadResult,
@@ -70,32 +112,89 @@ from .models import (
     EvaluationBaselineListResult,
     EvaluationMetrics,
     EvaluationReport,
+    ExecutionsStoppedResult,
+    FailureAnalysis,
+    FailureCause,
+    FieldComparison,
+    FitCheckResult,
+    ImagePushResult,
     # Manifest models
     LoadTestResult,
     ManifestDocument,
     ManifestResult,
     ManifestValidationResult,
+    McpCredential,
+    McpCredentialIssued,
+    MultiDocDiscoveryResult,
+    # Stack models
+    OrphanedResourceCleanupResult,
     # Enums
     Pattern,
+    # Publish models
+    PublishResult,
+    ReprocessOption,
+    ReprocessStepOption,
     RerunStep,
+    ReviewInfo,
+    ReviewPolicyFailure,
+    ReviewQueueDefinition,
+    ReviewQueuePage,
+    ReviewReasonEntry,
+    ReviewResultEntry,
     # Search models
     SearchCitation,
     SearchDocumentReference,
     SearchResult,
-    # Stack models
     StackDeletionResult,
     StackDeploymentResult,
+    StackMonitorResult,
+    StackOperationInProgress,
     StackResources,
+    StackStableStateResult,
     StackState,
-    # Testing models
     StopWorkflowsResult,
+    TemplateTransformResult,
+    TenantAccessPoint,
+    # Tenancy models
+    TenantApplyResult,
+    TenantAuditFinding,
+    TenantAuditResult,
+    TenantInfo,
+    TenantListResult,
+    TenantPlanAction,
+    TenantPlanItem,
+    TenantPolicyDeployResult,
+    TenantPolicyResult,
+    TenantUserGrant,
+    TenantVerifyCheck,
+    TenantVerifyOutcome,
+    TenantVerifyResult,
+    TerraformMigrationPlanResult,
+    TerraformMigrationResource,
+    TerraformMigrationStepResult,
+    TestComparisonResult,
+    TestRunResult,
+    ThirdPartySourcesResult,
+    UseAsBaselineResult,
+    classify_document_state,
 )
+from .operations.batch import TEST_SET_PROGRESS_EVENTS
 
-__version__ = "0.5.2"
+__version__ = "0.7.1"
+
+from idp_common.review_queues.statuses import ReviewResult, ReviewStatus  # noqa: E402
 
 __all__ = [
     # Client
     "IDPClient",
+    "resolve_region",
+    "generate_timestamped_id",
+    # Stack lookups: a function of the API-resolver nested stack, and the
+    # adaptive retry configuration for clients used against a busy account
+    "api_resolver_function",
+    "ADAPTIVE_RETRIES",
+    # The events client.batch.process_test_set reports, with their detail keys
+    "TEST_SET_PROGRESS_EVENTS",
     # Exceptions
     "IDPError",
     "IDPConfigurationError",
@@ -104,15 +203,37 @@ __all__ = [
     "IDPValidationError",
     "IDPResourceNotFoundError",
     "IDPTimeoutError",
+    "ReprocessRefusedError",
+    "ChatSessionRefusedError",
+    # Terraform: the latest-module pointer beside a template URL
+    "default_terraform_pointer_url",
     # Enums
     "StackState",
     "DocumentState",
+    "DocumentBucket",
     "Pattern",
     "RerunStep",
+    # State classification
+    "classify_document_state",
+    # Publish models
+    "ImagePushResult",
+    "PublishResult",
+    "BackfillResult",
+    "BackfillTarget",
+    "ThirdPartySourcesResult",
+    "TemplateTransformResult",
     # Stack models
     "StackDeploymentResult",
     "StackDeletionResult",
     "StackResources",
+    "StackOperationInProgress",
+    "StackMonitorResult",
+    "StackStableStateResult",
+    "FailureCause",
+    "FailureAnalysis",
+    "BucketInfo",
+    "CancelUpdateResult",
+    "OrphanedResourceCleanupResult",
     # Batch models
     "BatchResult",
     "BatchProcessResult",
@@ -123,12 +244,27 @@ __all__ = [
     "BatchReprocessResult",
     "BatchDownloadResult",
     "BatchDeletionResult",
+    # Chat models
+    "ChatResponse",
+    "ChatSession",
     # Document models
     "DocumentStatus",
+    "ReviewInfo",
+    "ReviewPolicyFailure",
+    "ReviewReasonEntry",
+    "ReviewResult",
+    "ReviewResultEntry",
+    "ReviewStatus",
+    "ReviewQueueDefinition",
+    "ReviewQueuePage",
     "DocumentUploadResult",
     "DocumentDownloadResult",
+    "DocumentHistoryItem",
+    "DocumentHistoryResult",
     "DocumentRerunResult",
     "DocumentReprocessResult",
+    "ReprocessOption",
+    "ReprocessStepOption",
     "DocumentDeletionResult",
     "DocumentMetadata",
     "DocumentInfo",
@@ -137,26 +273,79 @@ __all__ = [
     "EvaluationReport",
     "EvaluationMetrics",
     "EvaluationBaselineListResult",
+    "BaselineResult",
+    "BaselineInfo",
+    "FieldComparison",
+    "DeleteResult",
+    "UseAsBaselineResult",
+    "FitCheckResult",
     # Assessment models
     "AssessmentConfidenceResult",
     "AssessmentFieldConfidence",
     "AssessmentGeometryResult",
     "AssessmentFieldGeometry",
     "AssessmentMetrics",
+    "AttributeIndexBackfillResult",
+    "AttributeLookupDocument",
+    "AttributeLookupResult",
     # Search models
     "SearchResult",
     "SearchCitation",
     "SearchDocumentReference",
     # Config models
     "ConfigCreateResult",
+    "ConfigMigrateResult",
     "ConfigValidationResult",
     "ConfigDownloadResult",
     "ConfigUploadResult",
+    "ConfigActivateResult",
+    "ConfigVersionInfo",
+    "ConfigListResult",
+    "ConfigBootstrapResult",
+    "ConfigDeleteResult",
+    "ConfigSyncBdaResult",
+    "ConfigRevisionInfo",
+    "ConfigRevisionListResult",
+    # Discovery models
+    "DiscoveryResult",
+    "DiscoveryBatchResult",
+    "AutoDetectResult",
+    "AutoDetectSection",
+    "DiscoveredClassResult",
+    "MultiDocDiscoveryResult",
     # Manifest models
     "ManifestDocument",
     "ManifestResult",
     "ManifestValidationResult",
     # Testing models
     "StopWorkflowsResult",
+    "ExecutionsStoppedResult",
+    "DocumentsAbortedResult",
     "LoadTestResult",
+    "TestRunResult",
+    "TestComparisonResult",
+    # Tenancy models
+    "TenantApplyResult",
+    "TenantAuditFinding",
+    "TenantAuditResult",
+    "TenantInfo",
+    "TenantListResult",
+    "TenantPlanAction",
+    "TenantPlanItem",
+    "TenantAccessPoint",
+    "TenantPolicyDeployResult",
+    "TerraformMigrationPlanResult",
+    "TerraformMigrationResource",
+    "TerraformMigrationStepResult",
+    "TenantPolicyResult",
+    "TenantVerifyCheck",
+    "TenantVerifyOutcome",
+    "TenantUserGrant",
+    "McpCredential",
+    "McpCredentialIssued",
+    "TenantVerifyResult",
 ]
+
+# Lets every CloudFormation lookup by --stack-name resolve a Terraform
+# deployment through its label stack. See _core/terraform_stack.py.
+_terraform_stack.install()

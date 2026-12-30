@@ -1,0 +1,582 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  AWS GenAI IDP Accelerator - Multi-Document Discovery Nested Stack.
+  Deploys container-based Lambda functions for multi-doc discovery (embed, cluster, analyze, save).
+  Uses container images because dependencies (scikit-learn, scipy, numpy, strands-agents) exceed
+  Lambda's 250MB unzipped layer limit.
+
+Parameters:
+  StackName:
+    Type: String
+    Description: Parent stack name
+  DiscoveryBucketName:
+    Type: String
+    Description: Discovery S3 bucket name
+  DiscoveryBucketArn:
+    Type: String
+    Description: Discovery S3 bucket ARN
+  InputBucketName:
+    Type: String
+    Description: Input S3 bucket name
+    Default: ""
+  TestSetBucketName:
+    Type: String
+    Description: Test Set S3 bucket name
+    Default: ""
+  ConfigurationTableName:
+    Type: String
+    Description: Configuration DynamoDB table name
+  ConfigurationBucketName:
+    Type: String
+    Description: Configuration S3 bucket name (holds configuration-profile revision bodies under config_revisions/)
+  ConfigurationTableArn:
+    Type: String
+    Description: Configuration DynamoDB table ARN
+  CustomerManagedEncryptionKeyArn:
+    Type: String
+    Description: KMS key ARN for encryption
+  PermissionsBoundaryArn:
+    Type: String
+    Default: ""
+    Description: Optional IAM permissions boundary ARN
+  LogLevel:
+    Type: String
+    Default: "WARN"
+  LogRetentionDays:
+    Type: Number
+    Default: 365
+  ImageRepositoryUri:
+    Type: String
+    Description: >-
+      The ECR repository the root stack's image bootstrap fills with this
+      release's function images (or the customer repository given as the root's
+      ExternalImageRepositoryUri). Every function pulls its image from it by
+      digest.
+    AllowedPattern: "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.[a-z0-9.-]+/[a-z0-9][a-z0-9._/-]*$"
+    ConstraintDescription: >-
+      Must be an ECR repository URI without a tag or digest:
+      <account>.dkr.ecr.<region>.<URLSuffix>/<name>
+  DiscoveryTrackingTableName:
+    Type: String
+    Description: >-
+      DiscoveryTrackingTable name. Used to write job status directly to DynamoDB.
+    Default: ""
+  BedrockHubRoleArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:(aws|aws-cn|aws-us-gov|aws-iso|aws-iso-b):iam::[0-9]{12}:role/[\\w+=,.@\\-/]+$"
+    ConstraintDescription: "Must be empty or a valid IAM role ARN. The ARN must NOT contain spaces - pass ExternalId via the separate BedrockHubRoleExternalId parameter."
+    Description: >
+      (Optional) ARN of an IAM role in a centralized hub account to assume for all
+      Bedrock invocations. When set, Lambdas use sts:AssumeRole and route Bedrock
+      data-plane and control-plane traffic through this role.
+  BedrockHubRoleExternalId:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: "(Optional) ExternalId for sts:AssumeRole into the Bedrock hub-account role."
+  BedrockHubRoleSessionName:
+    Type: String
+    Default: ""
+    Description: "(Optional) Session name for sts:AssumeRole into the Bedrock hub-account role."
+  BedrockGuardrailId:
+    Type: String
+    Default: ""
+    Description: "(Optional) Id of an existing Bedrock Guardrail applied to the discovery model calls."
+  BedrockGuardrailVersion:
+    Type: String
+    Default: ""
+    Description: "(Optional) Version of the Bedrock Guardrail named by BedrockGuardrailId."
+  VpcId:
+    Type: String
+    Default: ""
+    Description: "(Optional) VPC ID. When set (DeployInVPC=true), every function in this stack runs in the VPC."
+  PrivateSubnetIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: "(Optional) Private subnet IDs for the functions' VPC config."
+  LambdaSecurityGroupId:
+    Type: String
+    Default: ""
+    Description: "(Optional) Security group for the functions' VPC config."
+
+Conditions:
+  HasPermissionsBoundary: !Not [!Equals [!Ref PermissionsBoundaryArn, ""]]
+  DeployInVPC: !Not [!Equals [!Ref VpcId, ""]]
+  HasBedrockHubRole: !Not [!Equals [!Ref BedrockHubRoleArn, ""]]
+  HasBedrockHubRoleExternalId: !Not [!Equals [!Ref BedrockHubRoleExternalId, ""]]
+  HasBedrockHubRoleSessionName: !Not [!Equals [!Ref BedrockHubRoleSessionName, ""]]
+  HasGuardrailConfig:
+    !And [
+      !Not [!Equals [!Ref BedrockGuardrailId, ""]],
+      !Not [!Equals [!Ref BedrockGuardrailVersion, ""]],
+    ]
+
+Resources:
+  ##########################################################################
+  # Container Image Lambda Functions (4 heavy functions)
+  ##########################################################################
+
+  # --- Embed Function ---
+  MultiDocDiscoveryEmbedFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      SkipBuild: True
+      IdpImage:
+        source: src/lambda/multi_doc_discovery
+        recipe: python
+      cfn_nag:
+        rules_to_suppress:
+          - id: W92
+            reason: "Function does not require reserved concurrency"
+    # checkov:skip=CKV_AWS_116: "DLQ handled at Step Functions level"
+    # checkov:skip=CKV_AWS_115: "No reserved concurrency needed"
+    # checkov:skip=CKV_AWS_173: "No sensitive env vars"
+    Properties:
+      VpcConfig: !If
+        - DeployInVPC
+        - SubnetIds: !Ref PrivateSubnetIds
+          SecurityGroupIds:
+            - !Ref LambdaSecurityGroupId
+        - !Ref AWS::NoValue
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+      PackageType: Image
+      ImageUri: !Sub "${ImageRepositoryUri}@<IMAGE_DIGEST:multi-doc-discovery>"
+      Architectures:
+        - arm64
+      ImageConfig:
+        Command: ["embed_handler.handler"]
+      Description: Multi-doc discovery - generate multimodal embeddings
+      MemorySize: 2048
+      Timeout: 900
+      Environment:
+        Variables:
+          LOG_LEVEL: !Ref LogLevel
+          DISCOVERY_BUCKET: !Ref DiscoveryBucketName
+          CONFIGURATION_TABLE_NAME: !Ref ConfigurationTableName
+          DISCOVERY_TRACKING_TABLE: !Ref DiscoveryTrackingTableName
+          BEDROCK_ASSUME_ROLE_ARN:
+            !If [HasBedrockHubRole, !Ref BedrockHubRoleArn, !Ref AWS::NoValue]
+          BEDROCK_ASSUME_ROLE_EXTERNAL_ID:
+            !If [HasBedrockHubRoleExternalId, !Ref BedrockHubRoleExternalId, !Ref AWS::NoValue]
+          BEDROCK_ASSUME_ROLE_SESSION_NAME:
+            !If [HasBedrockHubRoleSessionName, !Ref BedrockHubRoleSessionName, !Ref AWS::NoValue]
+      LoggingConfig:
+        LogGroup: !Ref MultiDocDiscoveryEmbedFunctionLogGroup
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref DiscoveryBucketName
+        - S3ReadPolicy:
+            BucketName: !Ref InputBucketName
+        - S3ReadPolicy:
+            BucketName: !Ref TestSetBucketName
+        - DynamoDBReadPolicy:
+            TableName: !Ref ConfigurationTableName
+        - Statement:
+            - Effect: Allow
+              Action: [kms:Encrypt, kms:Decrypt, kms:ReEncrypt*, kms:GenerateDataKey*, kms:DescribeKey]
+              Resource: !Ref CustomerManagedEncryptionKeyArn
+            # OpenAI GPT-5.x models use the bedrock-mantle endpoint / IAM namespace.
+            - Effect: Allow
+              Action: [bedrock-mantle:CreateInference, bedrock-mantle:GetProject, bedrock-mantle:ListProjects, bedrock-mantle:ListTagsForResources]
+              Resource: "*"
+            - Effect: Allow
+              Action: [bedrock:InvokeModel]
+              Resource:
+                - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:application-inference-profile/*"
+            # Optional cross-account Bedrock invocation via hub-account role.
+            - !If
+              - HasBedrockHubRole
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Ref BedrockHubRoleArn
+              - !Ref AWS::NoValue
+            - Effect: Allow
+              Action: [cloudwatch:PutMetricData]
+              Resource: "*"
+            # Lambda invoke permission for a LambdaHook embedding model
+            # (discovery.multi_document.embedding_model_id: LambdaHook).
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource:
+                - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:GENAIIDP-*"
+              Condition:
+                StringLike:
+                  "lambda:FunctionName": "GENAIIDP-*"
+            # API resolvers take their caller from the invocation event, so only the
+            # REST dispatcher may invoke them; a pattern grant above must not reach
+            # one whatever the stack is named (scripts/tests/test_resolver_invoke_grants.py).
+            - Effect: Deny
+              Action: lambda:InvokeFunction
+              Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:*"
+              Condition:
+                StringEquals:
+                  "aws:ResourceTag/idp:api-resolver": "true"
+            # Write discovery job status straight to DynamoDB.
+            - Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+                - dynamodb:GetItem
+              Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${DiscoveryTrackingTableName}"
+        - Statement:
+            # Lambda recreates a deleted log group on the function's next log delivery,
+            # with no retention and no key; denying the create keeps it deleted (#2736).
+            - Effect: Deny
+              Action: logs:CreateLogGroup
+              Resource:
+                - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${MultiDocDiscoveryEmbedFunctionLogGroup}"
+                - !GetAtt MultiDocDiscoveryEmbedFunctionLogGroup.Arn
+
+  MultiDocDiscoveryEmbedFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      KmsKeyId: !Ref CustomerManagedEncryptionKeyArn
+      RetentionInDays: !Ref LogRetentionDays
+
+  # --- Cluster Function ---
+  MultiDocDiscoveryClusterFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      SkipBuild: True
+      IdpImage:
+        source: src/lambda/multi_doc_discovery
+        recipe: python
+      cfn_nag:
+        rules_to_suppress:
+          - id: W92
+            reason: "Function does not require reserved concurrency"
+    # checkov:skip=CKV_AWS_116: "DLQ handled at Step Functions level"
+    # checkov:skip=CKV_AWS_115: "No reserved concurrency needed"
+    # checkov:skip=CKV_AWS_173: "No sensitive env vars"
+    Properties:
+      VpcConfig: !If
+        - DeployInVPC
+        - SubnetIds: !Ref PrivateSubnetIds
+          SecurityGroupIds:
+            - !Ref LambdaSecurityGroupId
+        - !Ref AWS::NoValue
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+      PackageType: Image
+      ImageUri: !Sub "${ImageRepositoryUri}@<IMAGE_DIGEST:multi-doc-discovery>"
+      Architectures:
+        - arm64
+      ImageConfig:
+        Command: ["cluster_handler.handler"]
+      Description: Multi-doc discovery - cluster documents by embedding similarity
+      MemorySize: 2048
+      Timeout: 300
+      Environment:
+        Variables:
+          LOG_LEVEL: !Ref LogLevel
+          DISCOVERY_BUCKET: !Ref DiscoveryBucketName
+          DISCOVERY_TRACKING_TABLE: !Ref DiscoveryTrackingTableName
+          BEDROCK_ASSUME_ROLE_ARN:
+            !If [HasBedrockHubRole, !Ref BedrockHubRoleArn, !Ref AWS::NoValue]
+          BEDROCK_ASSUME_ROLE_EXTERNAL_ID:
+            !If [HasBedrockHubRoleExternalId, !Ref BedrockHubRoleExternalId, !Ref AWS::NoValue]
+          BEDROCK_ASSUME_ROLE_SESSION_NAME:
+            !If [HasBedrockHubRoleSessionName, !Ref BedrockHubRoleSessionName, !Ref AWS::NoValue]
+      LoggingConfig:
+        LogGroup: !Ref MultiDocDiscoveryClusterFunctionLogGroup
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref DiscoveryBucketName
+        - Statement:
+            - Effect: Allow
+              Action: [kms:Encrypt, kms:Decrypt, kms:ReEncrypt*, kms:GenerateDataKey*, kms:DescribeKey]
+              Resource: !Ref CustomerManagedEncryptionKeyArn
+            # Optional cross-account Bedrock invocation via hub-account role.
+            - !If
+              - HasBedrockHubRole
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Ref BedrockHubRoleArn
+              - !Ref AWS::NoValue
+            # Write discovery job status straight to DynamoDB.
+            - Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+                - dynamodb:GetItem
+              Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${DiscoveryTrackingTableName}"
+        - Statement:
+            # Lambda recreates a deleted log group on the function's next log delivery,
+            # with no retention and no key; denying the create keeps it deleted (#2736).
+            - Effect: Deny
+              Action: logs:CreateLogGroup
+              Resource:
+                - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${MultiDocDiscoveryClusterFunctionLogGroup}"
+                - !GetAtt MultiDocDiscoveryClusterFunctionLogGroup.Arn
+
+  MultiDocDiscoveryClusterFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      KmsKeyId: !Ref CustomerManagedEncryptionKeyArn
+      RetentionInDays: !Ref LogRetentionDays
+
+  # --- Analyze Function ---
+  MultiDocDiscoveryAnalyzeFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      SkipBuild: True
+      IdpImage:
+        source: src/lambda/multi_doc_discovery
+        recipe: python
+      cfn_nag:
+        rules_to_suppress:
+          - id: W92
+            reason: "Function does not require reserved concurrency"
+    # checkov:skip=CKV_AWS_116: "DLQ handled at Step Functions level"
+    # checkov:skip=CKV_AWS_115: "No reserved concurrency needed"
+    # checkov:skip=CKV_AWS_173: "No sensitive env vars"
+    Properties:
+      VpcConfig: !If
+        - DeployInVPC
+        - SubnetIds: !Ref PrivateSubnetIds
+          SecurityGroupIds:
+            - !Ref LambdaSecurityGroupId
+        - !Ref AWS::NoValue
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+      PackageType: Image
+      ImageUri: !Sub "${ImageRepositoryUri}@<IMAGE_DIGEST:multi-doc-discovery>"
+      Architectures:
+        - arm64
+      ImageConfig:
+        Command: ["analyze_handler.handler"]
+      Description: Multi-doc discovery - analyze cluster with Strands agent
+      MemorySize: 2048
+      Timeout: 900
+      Environment:
+        Variables:
+          LOG_LEVEL: !Ref LogLevel
+          DISCOVERY_BUCKET: !Ref DiscoveryBucketName
+          CONFIGURATION_TABLE_NAME: !Ref ConfigurationTableName
+          BEDROCK_ASSUME_ROLE_ARN:
+            !If [HasBedrockHubRole, !Ref BedrockHubRoleArn, !Ref AWS::NoValue]
+          BEDROCK_ASSUME_ROLE_EXTERNAL_ID:
+            !If [HasBedrockHubRoleExternalId, !Ref BedrockHubRoleExternalId, !Ref AWS::NoValue]
+          BEDROCK_ASSUME_ROLE_SESSION_NAME:
+            !If [HasBedrockHubRoleSessionName, !Ref BedrockHubRoleSessionName, !Ref AWS::NoValue]
+          GUARDRAIL_ID_AND_VERSION:
+            !If [
+              HasGuardrailConfig,
+              !Sub "${BedrockGuardrailId}:${BedrockGuardrailVersion}",
+              "",
+            ]
+      LoggingConfig:
+        LogGroup: !Ref MultiDocDiscoveryAnalyzeFunctionLogGroup
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref DiscoveryBucketName
+        - S3ReadPolicy:
+            BucketName: !Ref InputBucketName
+        - S3ReadPolicy:
+            BucketName: !Ref TestSetBucketName
+        - DynamoDBReadPolicy:
+            TableName: !Ref ConfigurationTableName
+        - Statement:
+            - Effect: Allow
+              Action: [kms:Encrypt, kms:Decrypt, kms:ReEncrypt*, kms:GenerateDataKey*, kms:DescribeKey]
+              Resource: !Ref CustomerManagedEncryptionKeyArn
+            # OpenAI GPT-5.x models use the bedrock-mantle endpoint / IAM namespace.
+            - Effect: Allow
+              Action: [bedrock-mantle:CreateInference, bedrock-mantle:GetProject, bedrock-mantle:ListProjects, bedrock-mantle:ListTagsForResources]
+              Resource: "*"
+            - Effect: Allow
+              Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream, bedrock:GetInferenceProfile]
+              Resource:
+                - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:application-inference-profile/*"
+            # Optional cross-account Bedrock invocation via hub-account role.
+            - !If
+              - HasBedrockHubRole
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Ref BedrockHubRoleArn
+              - !Ref AWS::NoValue
+            - !If
+              - HasGuardrailConfig
+              - Effect: Allow
+                Action: bedrock:ApplyGuardrail
+                Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/${BedrockGuardrailId}"
+              - !Ref AWS::NoValue
+            - Effect: Allow
+              Action: [cloudwatch:PutMetricData]
+              Resource: "*"
+        - Statement:
+            # Lambda recreates a deleted log group on the function's next log delivery,
+            # with no retention and no key; denying the create keeps it deleted (#2736).
+            - Effect: Deny
+              Action: logs:CreateLogGroup
+              Resource:
+                - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${MultiDocDiscoveryAnalyzeFunctionLogGroup}"
+                - !GetAtt MultiDocDiscoveryAnalyzeFunctionLogGroup.Arn
+
+  MultiDocDiscoveryAnalyzeFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      KmsKeyId: !Ref CustomerManagedEncryptionKeyArn
+      RetentionInDays: !Ref LogRetentionDays
+
+  # --- Save Function ---
+  MultiDocDiscoverySaveFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      SkipBuild: True
+      IdpImage:
+        source: src/lambda/multi_doc_discovery
+        recipe: python
+      cfn_nag:
+        rules_to_suppress:
+          - id: W92
+            reason: "Function does not require reserved concurrency"
+    # checkov:skip=CKV_AWS_116: "DLQ handled at Step Functions level"
+    # checkov:skip=CKV_AWS_115: "No reserved concurrency needed"
+    # checkov:skip=CKV_AWS_173: "No sensitive env vars"
+    Properties:
+      VpcConfig: !If
+        - DeployInVPC
+        - SubnetIds: !Ref PrivateSubnetIds
+          SecurityGroupIds:
+            - !Ref LambdaSecurityGroupId
+        - !Ref AWS::NoValue
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+      PackageType: Image
+      ImageUri: !Sub "${ImageRepositoryUri}@<IMAGE_DIGEST:multi-doc-discovery>"
+      Architectures:
+        - arm64
+      ImageConfig:
+        Command: ["save_handler.handler"]
+      Description: Multi-doc discovery - save results and generate reflection
+      MemorySize: 1024
+      Timeout: 900
+      Environment:
+        Variables:
+          LOG_LEVEL: !Ref LogLevel
+          DISCOVERY_BUCKET: !Ref DiscoveryBucketName
+          CONFIGURATION_TABLE_NAME: !Ref ConfigurationTableName
+          CONFIGURATION_BUCKET: !Ref ConfigurationBucketName
+          DISCOVERY_TRACKING_TABLE: !Ref DiscoveryTrackingTableName
+          BEDROCK_ASSUME_ROLE_ARN:
+            !If [HasBedrockHubRole, !Ref BedrockHubRoleArn, !Ref AWS::NoValue]
+          BEDROCK_ASSUME_ROLE_EXTERNAL_ID:
+            !If [HasBedrockHubRoleExternalId, !Ref BedrockHubRoleExternalId, !Ref AWS::NoValue]
+          BEDROCK_ASSUME_ROLE_SESSION_NAME:
+            !If [HasBedrockHubRoleSessionName, !Ref BedrockHubRoleSessionName, !Ref AWS::NoValue]
+          GUARDRAIL_ID_AND_VERSION:
+            !If [
+              HasGuardrailConfig,
+              !Sub "${BedrockGuardrailId}:${BedrockGuardrailVersion}",
+              "",
+            ]
+      LoggingConfig:
+        LogGroup: !Ref MultiDocDiscoverySaveFunctionLogGroup
+      Policies:
+        - Statement:
+            # Configuration-profile revision bodies (config_revisions/<profile>/).
+            # This function saves profiles, and a save that cannot cut a revision
+            # leaves documents running the previously published one (#1778).
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:DeleteObject
+              Resource:
+                - !Sub "arn:${AWS::Partition}:s3:::${ConfigurationBucketName}/config_revisions/*"
+            # Without ListBucket, S3 reports a missing revision key as 403 and the
+            # revision store raises instead of treating the revision as gone.
+            - Effect: Allow
+              Action:
+                - s3:ListBucket
+              Resource: !Sub "arn:${AWS::Partition}:s3:::${ConfigurationBucketName}"
+              Condition:
+                StringLike:
+                  s3:prefix: config_revisions/*
+        - S3CrudPolicy:
+            BucketName: !Ref DiscoveryBucketName
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ConfigurationTableName
+        - Statement:
+            - Effect: Allow
+              Action: [kms:Encrypt, kms:Decrypt, kms:ReEncrypt*, kms:GenerateDataKey*, kms:DescribeKey]
+              Resource: !Ref CustomerManagedEncryptionKeyArn
+            # OpenAI GPT-5.x models use the bedrock-mantle endpoint / IAM namespace.
+            - Effect: Allow
+              Action: [bedrock-mantle:CreateInference, bedrock-mantle:GetProject, bedrock-mantle:ListProjects, bedrock-mantle:ListTagsForResources]
+              Resource: "*"
+            - Effect: Allow
+              Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream, bedrock:GetInferenceProfile]
+              Resource:
+                - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*"
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:application-inference-profile/*"
+            # Optional cross-account Bedrock invocation via hub-account role.
+            - !If
+              - HasBedrockHubRole
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Ref BedrockHubRoleArn
+              - !Ref AWS::NoValue
+            # Lambda invoke permission for LambdaHook custom inference
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource:
+                - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:GENAIIDP-*"
+              Condition:
+                StringLike:
+                  "lambda:FunctionName": "GENAIIDP-*"
+            # API resolvers take their caller from the invocation event, so only the
+            # REST dispatcher may invoke them; a pattern grant above must not reach
+            # one whatever the stack is named (scripts/tests/test_resolver_invoke_grants.py).
+            - Effect: Deny
+              Action: lambda:InvokeFunction
+              Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:*"
+              Condition:
+                StringEquals:
+                  "aws:ResourceTag/idp:api-resolver": "true"
+            - !If
+              - HasGuardrailConfig
+              - Effect: Allow
+                Action: bedrock:ApplyGuardrail
+                Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/${BedrockGuardrailId}"
+              - !Ref AWS::NoValue
+            - Effect: Allow
+              Action: [cloudwatch:PutMetricData]
+              Resource: "*"
+            # Write discovery job status straight to DynamoDB.
+            - Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+                - dynamodb:GetItem
+              Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${DiscoveryTrackingTableName}"
+        - Statement:
+            # Lambda recreates a deleted log group on the function's next log delivery,
+            # with no retention and no key; denying the create keeps it deleted (#2736).
+            - Effect: Deny
+              Action: logs:CreateLogGroup
+              Resource:
+                - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${MultiDocDiscoverySaveFunctionLogGroup}"
+                - !GetAtt MultiDocDiscoverySaveFunctionLogGroup.Arn
+
+  MultiDocDiscoverySaveFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      KmsKeyId: !Ref CustomerManagedEncryptionKeyArn
+      RetentionInDays: !Ref LogRetentionDays
+
+Outputs:
+  EmbedFunctionArn:
+    Description: ARN of the Embed Lambda function
+    Value: !GetAtt MultiDocDiscoveryEmbedFunction.Arn
+  ClusterFunctionArn:
+    Description: ARN of the Cluster Lambda function
+    Value: !GetAtt MultiDocDiscoveryClusterFunction.Arn
+  AnalyzeFunctionArn:
+    Description: ARN of the Analyze Lambda function
+    Value: !GetAtt MultiDocDiscoveryAnalyzeFunction.Arn
+  SaveFunctionArn:
+    Description: ARN of the Save Lambda function
+    Value: !GetAtt MultiDocDiscoverySaveFunction.Arn

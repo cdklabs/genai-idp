@@ -1,5 +1,6 @@
 ---
 title: "Agent Analysis Feature"
+description: "Natural language analytics and data visualization feature"
 ---
 
 Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
@@ -19,7 +20,7 @@ The Agent Analysis feature provides intelligent data exploration and analysis ca
 - **Automated SQL Generation**: Analytics agents convert questions into optimized SQL queries
 - **Interactive Visualizations**: Generate charts, graphs, and tables from query results
 - **Real-time Analysis**: Get insights from your processed documents without manual data analysis
-- **Secure Code Execution**: Python visualization code runs in isolated AWS Bedrock AgentCore sandboxes
+- **Sandboxed Code Execution**: Python visualization code runs in AWS Bedrock AgentCore Code Interpreter sessions, which hold no AWS credentials and cannot reach public internet hosts, but can reach Amazon S3 in their own region (see [Network reach of the Python interpreter](#network-reach-of-the-python-interpreter))
 - **MCP Integration**: Connect external systems and tools via Model Context Protocol (MCP) servers
 
 https://github.com/user-attachments/assets/e2dea2c5-5eb1-42f6-9af5-469afd2135a7
@@ -30,7 +31,7 @@ https://github.com/user-attachments/assets/e2dea2c5-5eb1-42f6-9af5-469afd2135a7
 - **Intelligent Orchestration**: Automatic query routing based on content analysis and agent capabilities
 - **Multi-Agent Selection**: Select multiple agents simultaneously for complex analysis workflows
 - **MCP External Integration**: Connect custom external tools and systems via MCP servers
-- **Secure Architecture**: All code execution happens in AWS Bedrock AgentCore sandboxes, not in Lambda functions
+- **Sandboxed Architecture**: All code execution happens in AWS Bedrock AgentCore Code Interpreter sessions, not in Lambda functions; a session has no AWS credentials and cannot reach public internet hosts, but can reach Amazon S3 in its own region (see [Network reach of the Python interpreter](#network-reach-of-the-python-interpreter))
 - **Database Schema Discovery**: Analytics agents automatically explore and understand your database structure
 - **Flexible Visualization**: Supports multiple chart types including bar charts, line charts, pie charts, and data tables
 - **Query History**: Track and manage previous questions through the web interface with agent selection memory
@@ -39,7 +40,7 @@ https://github.com/user-attachments/assets/e2dea2c5-5eb1-42f6-9af5-469afd2135a7
 
 ## Architecture
 
-The architecture of the Agent Analysis feature is shown below. The Web UI and AppSync API components are the same as used by the rest of the IDP system (with new AppSync endpoints added). Note the inclusion of Amazon Athena and the AgentCore Code Interpreter is specific to the Analytics Agent, but the Agent Request Handler and Processor lambdas along with jobs table are used for all agents, including [MCP agents](./custom-MCP-agent.md).
+The architecture of the Agent Analysis feature is shown below. The Web UI and the API Gateway REST API it calls are the same components the rest of the IDP system uses — this feature adds new operations to the existing single `POST /op/{field}` route rather than a new API. Note the inclusion of Amazon Athena and the AgentCore Code Interpreter is specific to the Analytics Agent, but the Agent Request Handler and Processor lambdas along with jobs table are used for all agents, including [MCP agents](./custom-MCP-agent.md).
 
 ![Architecture Diagram](../images/IDP-AnalyticsAgent.drawio.png)
 
@@ -66,8 +67,8 @@ For data analysis queries, the Analytics Agent follows this workflow:
 
 1. **Database Discovery**: Agent explores database schema using `get_database_info` tool
 2. **SQL Generation**: Agent converts the question into optimized SQL queries with proper column quoting
-3. **Query Execution**: SQL queries are executed against Amazon Athena with results stored in S3
-4. **Data Processing**: Query results are securely transferred to AWS Bedrock AgentCore sandbox
+3. **Query Execution**: One read-only SQL statement at a time is executed against Amazon Athena, with results stored in S3
+4. **Data Processing**: The results of the last successful query are copied into the AWS Bedrock AgentCore sandbox
 5. **Visualization Generation**: Python code generates charts or tables from the data
 6. **Result Display**: Final visualizations are displayed in the web interface
 
@@ -75,11 +76,71 @@ For data analysis queries, the Analytics Agent follows this workflow:
 
 The Agent Analysis feature implements a security-first design:
 
-- **Sandboxed Execution**: All Python code runs in AWS Bedrock AgentCore, completely isolated from the rest of the AWS environment and the internet
+- **Sandboxed Execution**: All Python code runs in the AWS-managed Bedrock AgentCore Code Interpreter. A session holds no AWS credentials and cannot reach public internet hosts, but it can reach Amazon S3 in its own region; see [Network reach of the Python interpreter](#network-reach-of-the-python-interpreter)
+- **Caller's Rows Only**: Every query returns only the rows of the documents the signed-in user may read: their configuration-profile scope, and no Test Studio run documents for a role without Test Studio. The limit is applied in code by rewriting the query before Athena runs it, and a query that cannot be limited is refused; see [Analytics queries return only the caller's rows](./rbac.md#analytics-queries-return-only-the-callers-rows)
+- **Table Descriptions From the Active Profile**: The agent describes the document classes, tables and attribute names of the active configuration profile, whatever the user's scope. The description holds no document data, and the rows a query returns stay limited as above
 - **Secure Data Transfer**: Query results are transferred via S3 and AgentCore APIs, never through direct file system access
-- **Session Management**: Code interpreter sessions are properly managed and cleaned up after use
+- **Session Management**: The agent's Code Interpreter session is stopped when the agent's answer ends, whether it succeeded or failed, rather than left to its timeout; the next question starts a new one
 - **Minimal Permissions**: Each component requests only the necessary AWS permissions
 - **Audit Trail**: Comprehensive logging and monitoring for security reviews
+
+#### Network reach of the Python interpreter
+
+The Python tool runs code on `aws.codeinterpreter.v1`, the AWS-managed interpreter
+the `bedrock_agentcore` SDK uses by default. What a session on it can reach is set by
+the managed service, not by this solution, and a session on that interpreter is not
+fully cut off from the network. Measured from a session in `us-west-2` on 2026-11-10:
+
+| From inside a session | Result |
+|---|---|
+| DNS lookup of a public name (`example.com`) | fails: the name does not resolve |
+| HTTPS GET to `https://example.com` | fails: the name does not resolve |
+| TCP connection to a public address (`1.1.1.1:443`) | fails: network unreachable |
+| DNS lookup of Amazon S3 in the session's region | succeeds |
+| HTTP PUT to a presigned URL for a bucket in the session's region | succeeds, and the object arrives in the bucket |
+| TCP connection to Amazon S3 in another region, or HTTPS to regional STS | fails: network unreachable |
+| TCP connection to other AWS endpoints in the region (DynamoDB, Lambda, Bedrock runtime, CloudWatch Logs), checked once by hand | fails: network unreachable |
+| Instance metadata service at `169.254.169.254` | answers (it issues a session token) but lists no role |
+| AWS credentials in the environment, in `~/.aws`, from the instance metadata service or a container credential endpoint | none present |
+
+So code running in a session has no credentials of its own and no general internet
+access, but it can send data to Amazon S3 in that region. The measured PUT went to a
+bucket in the same account; a presigned URL carries its own signature, so a bucket in
+another account in that region is expected to accept a PUT the same way, but that case
+was not measured. Treat the result of every query the agent runs as data that code in
+the session can read and can write to such a location. Only `us-west-2` was measured,
+and AWS endpoints other than those listed were not tested; another region may differ.
+
+To re-measure, run `make stacktest-sandbox-network` (it needs no stack, and creates
+and deletes its own bucket). It prints a pass/fail table against the posture above
+and exits 1 if the posture has changed. That table describes the session itself, as
+measured by fixed code that runs without the guard described next.
+
+#### What the agent's code can do in a session
+
+The analytics agent's Python runs only after two layers:
+
+1. **A check on the code's text.** Before the code is sent, the solution reads it and
+   refuses code that imports anything outside a list of data, charting and
+   standard-library computation modules, reads or writes any file other than a
+   literal file name in the working directory, or uses dynamic lookup, evaluation,
+   type annotations that are not plain type names, or the functions that evaluate
+   annotations. Refused code is returned to the agent with the reason, so it can
+   rewrite it.
+2. **A guard in the session's Python process.** Every call the agent makes starts by
+   installing an audit hook in the session's Python process, which then refuses,
+   whatever the code says: starting a process or running a shell command, opening a
+   socket or resolving a host name (so the code has no network access at all,
+   including to Amazon S3 and the instance metadata address), loading native code
+   through `ctypes`, reading `/proc`, `/sys` and `/dev`, writing outside the working
+   and temporary directories, and writing a file Python would import. The data and
+   charting libraries are loaded before the hook is added, so charts, tables and
+   statistics work as before. If the guard cannot be installed, the code does not
+   run.
+
+The text check reads only text, and the guard works inside the process the code runs
+in, so neither is an isolation boundary on its own. The boundary is the Code
+Interpreter session, which holds no credentials, as measured above.
 
 ### Data Flow
 
@@ -90,7 +151,7 @@ User Question → Analytics Request Handler → Analytics Processor → Agent To
                                                                   ├── Code Sandbox Tool
                                                                   └── Python Execution Tool
                                                                        ↓
-Results ← Web UI ← AppSync Subscription ← DynamoDB ← Agent Response
+Results ← Web UI (polls getAgentJobStatus over the REST API) ← DynamoDB ← Agent Response
 ```
 
 ## Available Tools
@@ -106,6 +167,12 @@ The analytics agent has access to four specialized tools:
 ### 2. Athena Query Tool
 
 - **Purpose**: Executes SQL queries against the analytics database
+- **Statements**: each call runs exactly one read-only statement — a `SELECT`
+  (optionally starting with `WITH`), or a `SHOW` or `DESCRIBE` statement for schema
+  discovery. Anything else (more than one statement, DDL, `INSERT`/`UPDATE`/`DELETE`/`MERGE`,
+  `UNLOAD`, `EXPLAIN`, `PREPARE`/`EXECUTE`, external or inline functions, table
+  functions, Lambda-backed catalogs, session statements) is refused before it reaches
+  Athena, and the agent is told why so it can rewrite the query
 - **Features**:
   - Automatic column name quoting for Athena compatibility
   - Query result storage in S3
@@ -114,14 +181,40 @@ The analytics agent has access to four specialized tools:
 
 ### 3. Code Sandbox Tool
 
-- **Purpose**: Securely transfers query results to AgentCore sandbox
-- **Security**: Isolated environment with no Lambda file system access
+- **Purpose**: Copies the results of the agent's most recent successful query into the
+  AgentCore sandbox as `query_results.csv`
+- **Input**: none. The tool takes no S3 location; it reads only the result object Athena
+  reported for the last query the agent ran successfully, refuses when there is none,
+  and names that query in its reply
+- **Environment**: Runs in the Code Interpreter session, with no access to the Lambda file system, no AWS credentials, and no public internet access, though it can reach Amazon S3 in the session's region (see [Network reach of the Python interpreter](#network-reach-of-the-python-interpreter))
 - **Data Format**: CSV files containing query results
 
 ### 4. Python Execution Tool
 
 - **Purpose**: Generates visualizations and tables from query data
-- **Libraries**: Pandas, Matplotlib, and other standard Python libraries
+- **Libraries**: Pandas, NumPy, Matplotlib and standard-library computation
+  modules; the check also accepts SciPy and seaborn, which run only if the session
+  provides them. Before the code runs, it is checked against a list of what
+  analysis needs: it may import only those modules and a listed set of their
+  submodules (such as `matplotlib.pyplot`, `numpy.random` and `scipy.stats`), and may
+  reach into a module only through a listed path, so a module's internals and the
+  modules it imported are refused
+  however they are spelled. It may read and write only literal file names in the
+  working directory with a data or image suffix (`.csv`, `.json`, `.png`, ...), and
+  pandas' `agg`, `apply`, `transform` and `aggfunc=` take a function or a name such
+  as `'sum'`. Code that loads native libraries, imports or evaluates code by a
+  computed name, deserialises with pickle (`read_pickle`, `allow_pickle=True`), runs
+  a process, reaches frames or double-underscore attributes, contains a URL, or
+  changes a pandas or matplotlib setting that loads code by name is returned to the
+  agent with an error instead of being run
+- **What the check is**: a check on the code's text, not a sandbox boundary. A
+  construction it does not recognise still runs. While the code runs, a guard in the
+  session's Python process refuses processes, network access, native code and files
+  outside the working directory whatever the code says (see
+  [What the agent's code can do in a session](#what-the-agents-code-can-do-in-a-session)),
+  and the session itself is set by the Code Interpreter (see
+  [Network reach of the Python interpreter](#network-reach-of-the-python-interpreter)).
+  The session holds only the result of the caller's own query
 - **Output**: JSON-formatted charts and tables for web display
 
 ## Using Agent Analysis
@@ -129,8 +222,16 @@ The analytics agent has access to four specialized tools:
 ### Accessing the Feature
 
 1. Log in to the GenAIIDP Web UI
-2. Navigate to the "Agent Analysis" section in the main navigation
+2. Open the **Document Analytics** page by its address: append `#/documents/agents`
+   to the Web UI URL. The side navigation has no link to it; the breadcrumb trail
+   reads **Document Processing › Documents › Document Analytics**. For a
+   conversational interface reachable from the navigation, use
+   [Agent Chat](agent-companion-chat.md)
 3. You'll see a chat-like interface for querying your document data
+
+The page's agents come from `listAvailableAgents`, and queries go through
+`submitAgentQuery`; both allow the Admin, Author and Viewer groups (see
+[rbac.md](rbac.md)).
 
 ### Agent Selection
 
@@ -145,8 +246,30 @@ The Agent Analysis interface allows you to select from multiple available agents
 **Available Agent Types:**
 
 - **Analytics Agent**: Database queries, SQL generation, and data visualization
-- **Dummy Agent**: Simple calculations and testing capabilities
+- **Error Analyzer Agent**: Diagnoses document processing failures (see [error-analyzer.md](error-analyzer.md))
+- **Code Intelligence Agent**: Code-related assistance and technical documentation (see [code-intelligence.md](code-intelligence.md))
 - **External MCP Agents**: Custom tools and systems integrated via MCP servers
+
+The registered agents are in `lib/idp_common_pkg/idp_common/agents/factory/registry.py`,
+except the External MCP agents, which are read from each stack's secret by
+`lib/idp_common_pkg/idp_common/agents/external_mcp/registration.py`.
+The **Quick Start** agent is registered in `registry.py` too, but it is left out of this list:
+it runs only from its own panel, which offers it to Admins (see
+[Quick Start](quick-start.md)), and `submitAgentQuery` refuses a query that names it.
+
+**Selecting Code Intelligence or an External MCP agent with a data agent.** Both
+send their query to a service outside your deployment, so a query uses them under
+the same rule as the Agent Companion Chat (see
+[Opt-in agents and conversations that hold your data](agent-companion-chat.md#opt-in-agents-and-conversations-that-hold-your-data)).
+Selecting one is what opts in to it. Once the Analytics Agent or the Error Analyzer
+Agent has returned a result while answering the query, an opt-in agent that is also
+selected answers that it is not available instead of running. One that is used
+before any data agent has returned a result runs normally, and one selected on its
+own always runs, because no data-agent result can reach it. So "Select All Agents"
+still works; to get both a code answer and an answer about your data, ask them as
+two separate queries. While the selection holds a data agent together with another
+agent, which "Select All Agents" does whenever the deployment has both, a note under
+the agent list says so before you submit.
 
 **Agent Selection Tips:**
 
@@ -222,6 +345,29 @@ Each result includes:
 - The final visualization or answer
 - Agent reasoning and thought process
 
+### In French (Canada) or Korean
+
+The agents answer in the language the web UI is in (see
+[Interface language](web-ui.md#interface-language)), whichever language the question is
+asked in. A text answer is written in that language, and so are the title, axis labels and
+legend of a chart and the column headings of a table. The SQL the Analytics Agent runs, the
+Python it writes, and the values it returns (document IDs, document class names, dates and
+amounts as the database holds them) are as they would be in English, so a question is
+answered with the same queries in every language. If you ask for another language in the
+question, the agent uses it.
+
+The Code Intelligence agent and external MCP agents are the exception. Their queries go to
+services outside the deployment, so they are not given the UI's language, and when one of
+them is the only agent selected on the Document Analytics page its answer is in English
+unless the question asks for another language. When another agent is selected as well, the
+answer comes from the orchestrator, which writes it in the UI's language.
+
+The page sends the UI's language with each question (`locale` on `submitAgentQuery`), and
+the processor uses it only when it is exactly one of the languages the UI ships translated;
+any other value, or none, is treated as English, and in English the agents' instructions
+are unchanged. A caller that sends no `locale`, such as a script or an extension calling the
+API, gets English answers as before.
+
 ## Testing with Sample Data
 
 The solution includes sample W2 tax documents for testing the analytics feature:
@@ -259,22 +405,32 @@ The solution includes sample W2 tax documents for testing the analytics feature:
 
 ## Configuration
 
-The Agent Analysis feature is configured through CloudFormation parameters:
+The Agent Analysis feature is configured through the configuration editor, not
+through CloudFormation parameters.
 
 ### Model Selection
 
+The model is `agents.chat_companion.model_id`, editable under Agents in the
+configuration editor without a stack update:
+
 ```yaml
-ChatCompanionModelId:
-  Type: String
-  Default: "us.anthropic.claude-3-7-sonnet-20250219-v1:0"
-  Description: Model to use for Document Analysis Agent (analytics queries)
+agents:
+  chat_companion:
+    model_id: us.anthropic.claude-haiku-4-5-20251001-v1:0
 ```
 
-**Supported Models:**
+**Supported Models:** the configuration editor offers every model in the
+`agents.chat_companion.model_id` enum of the configuration schema in
+`patterns/unified/template.yaml`, in its `us.`, `eu.` and `global.` forms. Common
+choices:
 
-- `us.anthropic.claude-3-7-sonnet-20250219-v1:0` (Default - Recommended)
-- `us.anthropic.claude-3-5-sonnet-20241022-v2:0`
-- `us.anthropic.claude-3-haiku-20240307-v1:0`
+- `us.anthropic.claude-haiku-4-5-20251001-v1:0` (Default)
+- `us.anthropic.claude-sonnet-4-6` (recommended for complex reasoning)
+- `us.anthropic.claude-sonnet-5`
+- `us.anthropic.claude-sonnet-5-5`
+- `us.anthropic.claude-sonnet-5-6` and `us.anthropic.claude-opus-5-6` (thinking cannot be turned off; no `eu.` profile, so EU stacks use the `global.` forms)
+- `us.anthropic.claude-haiku-5-5`
+- `us.anthropic.claude-sonnet-4-5-20250929-v1:0` (legacy; end of life 2027-04-08)
 - `us.amazon.nova-pro-v1:0`
 - `us.amazon.nova-lite-v1:0`
 
@@ -284,7 +440,7 @@ The feature automatically creates:
 
 - **DynamoDB Table**: Tracks analytics job status and results
 - **Lambda Functions**: Request handler and processor functions
-- **AppSync Resolvers**: GraphQL API endpoints for web UI integration
+- **API Resolvers**: the agent operations the REST API dispatcher routes to (`nested/api-resolvers/`)
 - **IAM Roles**: Minimal permissions for secure operation
 
 ### Environment Variables
@@ -310,7 +466,7 @@ Key configuration settings:
 1. **Data Access**: Only authenticated users can access analytics features
 2. **Query Isolation**: Each user's queries are isolated and tracked separately
 3. **Audit Logging**: All queries and results are logged for security reviews
-4. **Sandbox Security**: Python code execution is completely isolated from system resources
+4. **Sandbox Reach**: Python code runs with no AWS credentials and no public internet access, but it can reach Amazon S3 in the session's region (see [Network reach of the Python interpreter](#network-reach-of-the-python-interpreter))
 
 ## Troubleshooting
 
@@ -378,10 +534,3 @@ The Agent Analysis feature has access to _all_ tables that the GenAIIDP stores i
 - Explore confidence scores across document types
 - Identify low-confidence extractions requiring review
 - Analyze relationships between confidence and accuracy
-
-## Future Enhancements
-
-Planned improvements for the Agent Analysis feature include:
-
-- **Dashboard Creation**: Save and share custom analytics dashboards
-- **Possible KB Unification**: Have one chat box in the UI which is capable of answering questions based either on the knowledge base (with semantic abilities), or on the Athena tables.

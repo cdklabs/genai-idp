@@ -6,20 +6,32 @@ import os
 from typing import Dict, Any, Optional, Union, overload, Literal
 from botocore.exceptions import ClientError
 import logging
-from copy import deepcopy
-from .configuration_manager import ConfigurationManager
-from .merge_utils import deep_update
+
+from idp_common.prompt_comments import (
+    has_prompt_comments,
+    strip_prompt_comments_in_config,
+)
+
+from .configuration_manager import (
+    ConfigurationManager,
+    ConfigurationValidationError as ConfigurationValidationError,
+    WriteGuard as WriteGuard,
+)
 from .models import (
     IDPConfig,
     ConfigurationRecord,
     ExtractionConfig,
     ClassificationConfig,
-    AssessmentConfig,
+    ConfidenceConfig,
+    GeometryConfig,
+    HITLConfig,
     SchemaConfig,
     SummarizationConfig,
+    ChatConfig,
     OCRConfig,
     AgenticConfig,
     ImageConfig,
+    ModelConfigLimitsConfig,
     PricingConfig,
 )
 from .constants import (
@@ -34,31 +46,82 @@ from .constants import (
 logger = logging.getLogger(__name__)
 
 
+def without_prompt_comments(
+    config: IDPConfig, *, as_model: bool
+) -> Union[IDPConfig, Dict[str, Any]]:
+    """``config`` with ``{# ... #}`` comments removed from every prompt.
+
+    The dict form (``as_model=False``, what most runtime readers ask for) is the
+    stripped dump itself, so it costs one dump and one walk and no model rebuild.
+    The model form is rebuilt from that stripped dump, and is ``config`` itself
+    when no prompt carries a comment, so a configuration without comments is
+    handed on exactly as before. The input, which a caller may also be holding,
+    is never modified. The shipped defaults carry comments, so the model form is
+    rebuilt on every read; its cost is one model validation, which grows with the
+    size of the configuration (chiefly its class schemas).
+    """
+    dumped = config.model_dump(mode="python")
+    if not has_prompt_comments(dumped):
+        return config if as_model else dumped
+    stripped = strip_prompt_comments_in_config(dumped)
+    return IDPConfig(**stripped) if as_model else stripped
+
+
 class ConfigurationReader:
-    def __init__(self, table_name=None):
+    def __init__(self, table_name=None, region=None):
         """
         Initialize the configuration reader using the table name from environment variable or parameter
 
         Args:
             table_name: Optional override for configuration table name
+            region: Optional AWS region for the underlying clients. ``None``
+                   leaves it to boto3, which is correct in Lambda. An
+                   out-of-region caller (the CLI with an explicit ``--region``)
+                   must pass it — see ConfigurationManager's region docstring.
         """
         # Use ConfigurationManager for all operations (with built-in migration)
-        self.manager = ConfigurationManager(table_name)
+        self.manager = ConfigurationManager(table_name, region=region)
         logger.info(f"Initialized ConfigurationReader with ConfigurationManager")
 
+    # `as_dict` carries its default here, matching the implementation below and the
+    # docstring's "If True (default)". Without it neither overload accepted a call
+    # that omitted `as_dict`, so the documented default form resolved to no overload
+    # at all — the same defect as `get_merged_configuration` further down, which had
+    # callers and was therefore the one that showed up as an error.
     @overload
     def get_configuration(
-        self, config_type: str, *, as_dict: Literal[True], version: Optional[str] = None
+        self,
+        config_type: str,
+        *,
+        as_dict: Literal[True] = True,
+        version: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]: ...
 
     @overload
     def get_configuration(
-        self, config_type: str, *, as_dict: Literal[False], version: Optional[str] = None
+        self,
+        config_type: str,
+        *,
+        as_dict: Literal[False],
+        version: Optional[str] = None,
     ) -> Optional[Union[IDPConfig, SchemaConfig, PricingConfig]]: ...
 
     def get_configuration(
-        self, config_type: str, *, as_dict: bool = True, as_model: bool = False, version: Optional[str] = None
-    ) -> Optional[Union[Dict[str, Any], IDPConfig, SchemaConfig, PricingConfig]]:
+        self,
+        config_type: str,
+        *,
+        as_dict: bool = True,
+        as_model: bool = False,
+        version: Optional[str] = None,
+    ) -> Optional[
+        Union[
+            Dict[str, Any],
+            IDPConfig,
+            SchemaConfig,
+            PricingConfig,
+            ModelConfigLimitsConfig,
+        ]
+    ]:
         """
         Retrieve a configuration item from DynamoDB with automatic migration
 
@@ -74,7 +137,7 @@ class ConfigurationReader:
         # Handle parameter precedence: as_model overrides as_dict
         if as_model:
             as_dict = False
-        
+
         # ConfigurationManager now returns IDPConfig by default
         idp_config = self.manager.get_configuration(config_type, version=version)
 
@@ -90,38 +153,58 @@ class ConfigurationReader:
 
         return idp_config
 
-
-    def simple_merge(
-        self, default: Dict[str, Any], custom: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        """
-        Deep merge with custom values overriding defaults.
-
-        Custom configuration should only contain fields that differ from default,
-        not a complete configuration tree. Nested dicts are merged recursively.
-
-        Args:
-            default: The default configuration dictionary
-            custom: The custom overrides dictionary
-
-        Returns:
-            Merged configuration dictionary (default updated with custom)
-        """
-        from copy import deepcopy
-
-        merged = deepcopy(default)
-        return deep_update(merged, custom)
-    
-    @overload
-    def get_merged_configuration(self, *, as_model: Literal[True], version: Optional[str] = None) -> IDPConfig: ...
+    # `simple_merge(default, custom)` was here: a `deep_update` of a deepcopied
+    # default with no migration of `custom`. It had no callers, and it is deleted
+    # rather than kept because config format 0.8 turned it from unused into a
+    # trap.
+    #
+    # ⚠️ The hazard is specific. A configuration stored by an earlier release
+    # carries `classificationMethod` and NO `granularity` key at all, and the
+    # 0.8 migration's "an explicit granularity wins" rule is `if not
+    # classification.get("granularity")`. The shipped default is `page`. So on
+    # any path that merges such a delta onto the defaults BEFORE migrating, that
+    # `page` arrives as the delta's own value, shadows `classificationMethod:
+    # textbasedHolisticClassification`, and silently runs page classification on
+    # a configuration asking for packet.
+    #
+    # Every live path migrates first, deliberately:
+    # `merge_utils.merge_config_with_defaults` migrates the delta at the top (its
+    # docstring has an "IMPORTANT -- migrate BEFORE merge" section naming this
+    # exact hazard),
+    # `ConfigurationManager.get_raw_configuration` and
+    # `get_merged_configuration` both migrate before their `deep_update`, and
+    # `update_configuration`'s handler goes through `merge_config_with_defaults`.
+    # Leaving a merge-first helper lying around is how a future caller reopens
+    # it; use `merge_config_with_defaults`, which takes `migrate=`.
 
     @overload
     def get_merged_configuration(
-        self, *, as_model: Literal[False], version: Optional[str] = None
+        self,
+        *,
+        as_model: Literal[True],
+        version: Optional[str] = None,
+        revision: Optional[int] = None,
+    ) -> IDPConfig: ...
+
+    # `as_model` carries its default here, matching the implementation below and
+    # the `get_config` overloads further down this file. Without it, neither
+    # overload accepts a call that omits `as_model`, so every caller relying on
+    # the documented dict default resolved to no overload at all.
+    @overload
+    def get_merged_configuration(
+        self,
+        *,
+        as_model: Literal[False] = False,
+        version: Optional[str] = None,
+        revision: Optional[int] = None,
     ) -> Dict[str, Any]: ...
 
     def get_merged_configuration(
-        self, *, as_model: bool = False, version: Optional[str] = None
+        self,
+        *,
+        as_model: bool = False,
+        version: Optional[str] = None,
+        revision: Optional[int] = None,
     ) -> Union[IDPConfig, Dict[str, Any]]:
         """
         Get the full configuration for a version, ready for runtime processing.
@@ -133,33 +216,41 @@ class ConfigurationReader:
 
         Args:
             as_model: If True, return IDPConfig Pydantic model. If False (default), return dict.
-            version: Optional version to load. If None, uses active version.
+            version: Optional Configuration Profile to load. If None, uses the active one.
+            revision: Optional revision of that profile to load instead of its current
+                configuration, for a document or test run pinned to a revision.
 
         Returns:
             Full configuration as IDPConfig or dictionary
         """
         try:
             # Use ConfigurationManager.get_merged_configuration which handles:
+            # - An explicitly pinned revision: read that revision's body
             # - Full config format (new): direct read
             # - Legacy sparse format: merge with default + auto-migrate
-            config = self.manager.get_merged_configuration(version=version)
+            config = self.manager.get_merged_configuration(
+                version=version, revision=revision
+            )
 
             if config is None:
                 raise ValueError(f"Configuration not found for version: {version}")
 
-            if as_model:
-                return config
-
-            # Return as dict
-            return config.model_dump(mode="python")
+            # Runtime readers never see prompt comments ({# ... #}); the stored
+            # configuration keeps them. See idp_common.prompt_comments.
+            return without_prompt_comments(config, as_model=as_model)
 
         except Exception as e:
             logger.error(f"Error getting merged configuration: {str(e)}")
             raise
 
+
 @overload
 def get_config(
-    *, table_name: Optional[str] = None, as_model: Literal[True], version: Optional[str] = None
+    *,
+    table_name: Optional[str] = None,
+    as_model: Literal[True],
+    version: Optional[str] = None,
+    revision: Optional[int] = None,
 ) -> IDPConfig:
     """
     Get configuration as Pydantic model.
@@ -173,22 +264,36 @@ def get_config(
 
 @overload
 def get_config(
-    *, table_name: Optional[str] = None, as_model: Literal[False] = False, version: Optional[str] = None
+    *,
+    table_name: Optional[str] = None,
+    as_model: Literal[False] = False,
+    version: Optional[str] = None,
+    revision: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Get configuration as mutable dictionary."""
     ...
 
 
 def get_config(
-    *, table_name: Optional[str] = None, as_model: bool = False, version: Optional[str] = None
+    *,
+    table_name: Optional[str] = None,
+    as_model: bool = False,
+    version: Optional[str] = None,
+    revision: Optional[int] = None,
+    region: Optional[str] = None,
 ) -> Union[IDPConfig, Dict[str, Any]]:
     """
     Get the merged configuration using the environment variable for table name.
 
     Args:
         table_name: Optional override for configuration table name
+        region: Optional AWS region for the underlying clients. None defers to
+            boto3, which is correct in Lambda; an out-of-region caller must pass it.
         as_model: If True, return IDPConfig Pydantic model. If False (default), return dict.
-        version: Optional version to load. If None, uses active version.
+        version: Optional Configuration Profile to load. If None, uses the active one.
+        revision: Optional revision of that profile. Pass document.config_revision so a
+            document keeps processing under the configuration it was queued with, even
+            if someone saves the profile mid-flight.
     Returns:
         Merged configuration as IDPConfig (with .to_dict() helper) or mutable dictionary.
 
@@ -201,5 +306,7 @@ def get_config(
         config = get_config(as_model=True)
         config_dict = config.to_dict(sagemaker_endpoint_name=endpoint)
     """
-    reader = ConfigurationReader(table_name)
-    return reader.get_merged_configuration(as_model=as_model, version=version)
+    reader = ConfigurationReader(table_name, region=region)
+    return reader.get_merged_configuration(
+        as_model=as_model, version=version, revision=revision
+    )

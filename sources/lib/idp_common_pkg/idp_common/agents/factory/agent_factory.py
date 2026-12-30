@@ -5,17 +5,77 @@
 Factory for creating IDP agents.
 """
 
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Mapping, Optional
+
+from idp_common import deployment_env
 
 from ..common.idp_agent import IDPAgent
+
+
+def _memory_expiry_seconds() -> Optional[int]:
+    """How long conversation memory is kept after its last write, or ``None``.
+
+    ``DATA_RETENTION_DAYS``, the period the chat history and the session owner
+    record are kept for, so memory never outlives the owner record that says
+    whether the session holds Analytics or Error Analyzer results. Read through
+    ``deployment_env.getenv``: a chat Lambda has it in its environment (the
+    stack's ``DataRetentionInDays``), and the SDK's chat binds its stack's value
+    for the call, so two stacks chatting in one process each write their own
+    expiry. ``None`` (no expiry) where nothing sets it.
+    """
+    days = deployment_env.getenv("DATA_RETENTION_DAYS", "")
+    try:
+        return int(days) * 24 * 60 * 60 if int(days) > 0 else None
+    except ValueError:
+        return None
 
 
 class IDPAgentFactory:
     """Factory for creating and managing IDP agents."""
 
-    def __init__(self):
-        """Initialize the factory with an empty registry."""
+    def __init__(
+        self,
+        dynamic_agents: Optional[Callable[[], Mapping[str, Dict[str, Any]]]] = None,
+    ):
+        """Initialize the factory with an empty registry.
+
+        Args:
+            dynamic_agents: Returns the agents of the deployment the current call
+                serves, by agent id, in the shape of a registry entry. Asked on
+                every lookup, so a process that serves several stacks (each bound
+                with ``idp_common.deployment_env``) sees each stack's own; the
+                global factory passes the External MCP agents
+                (``external_mcp.registration.external_mcp_agents``). An agent
+                registered with :meth:`register_agent` wins over one of these with
+                the same id.
+        """
         self._registry: Dict[str, Dict[str, Any]] = {}
+        self._dynamic_agents = dynamic_agents
+
+    def _dynamic(self) -> Mapping[str, Dict[str, Any]]:
+        if self._dynamic_agents is None:
+            return {}
+        return self._dynamic_agents()
+
+    def _entries(self) -> Dict[str, Dict[str, Any]]:
+        """Every agent of the current call: the registered ones, then the dynamic."""
+        entries = dict(self._registry)
+        for agent_id, info in self._dynamic().items():
+            entries.setdefault(agent_id, info)
+        return entries
+
+    def agent_info(self, agent_id: str) -> Dict[str, Any]:
+        """The registry entry of ``agent_id`` for the current call.
+
+        Raises:
+            ValueError: If agent_id is not registered
+        """
+        info = self._registry.get(agent_id)
+        if info is None:
+            info = self._dynamic().get(agent_id)
+        if info is None:
+            raise ValueError(f"Agent ID '{agent_id}' not found in registry")
+        return info
 
     def register_agent(
         self,
@@ -26,6 +86,7 @@ class IDPAgentFactory:
             ..., Any
         ],  # Now returns Strands Agent instead of IDPAgent
         sample_queries: List[str] = None,
+        opt_in: Optional[str] = None,
     ) -> None:
         """
         Register an agent creator function with metadata.
@@ -36,20 +97,27 @@ class IDPAgentFactory:
             agent_description: Description of what the agent does
             creator_func: Function that creates and returns a Strands Agent instance
             sample_queries: List of example queries for the agent
+            opt_in: For an agent that sends its query to a service outside the
+                deployment, the request flag that must opt in to it
+                (``idp_common.chat_session_agents.OPT_IN_*``). Such an agent is
+                left out of a chat orchestrator unless the request opts in, and
+                always in a session holding Analytics or Error Analyzer results.
         """
         self._registry[agent_id] = {
             "agent_name": agent_name,
             "agent_description": agent_description,
             "creator_func": creator_func,
             "sample_queries": sample_queries or [],
+            "opt_in": opt_in,
         }
 
-    def list_available_agents(self) -> List[Dict[str, str]]:
+    def list_available_agents(self) -> List[Dict[str, Any]]:
         """
         List all available agents with their metadata.
 
         Returns:
-            List of dicts containing agent_id, agent_name, agent_description, and sample_queries
+            List of dicts containing agent_id, agent_name, agent_description,
+            sample_queries, and opt_in (``None`` for an agent that needs none)
         """
         return [
             {
@@ -57,8 +125,9 @@ class IDPAgentFactory:
                 "agent_name": info["agent_name"],
                 "agent_description": info["agent_description"],
                 "sample_queries": info["sample_queries"],
+                "opt_in": info.get("opt_in"),
             }
-            for agent_id, info in self._registry.items()
+            for agent_id, info in self._entries().items()
         ]
 
     def create_agent(self, agent_id: str, **kwargs) -> IDPAgent:
@@ -75,10 +144,7 @@ class IDPAgentFactory:
         Raises:
             ValueError: If agent_id is not registered
         """
-        if agent_id not in self._registry:
-            raise ValueError(f"Agent ID '{agent_id}' not found in registry")
-
-        info = self._registry[agent_id]
+        info = self.agent_info(agent_id)
         creator_func = info["creator_func"]
 
         # Call creator function which now returns a Strands agent
@@ -124,9 +190,7 @@ class IDPAgentFactory:
             ValueError: If any agent_id is not registered
         """
         # Validate all agent IDs exist
-        for agent_id in agent_ids:
-            if agent_id not in self._registry:
-                raise ValueError(f"Agent ID '{agent_id}' not found in registry")
+        infos = {agent_id: self.agent_info(agent_id) for agent_id in agent_ids}
 
         # Import orchestrator here to avoid circular imports
         from ..orchestrator.agent import create_orchestrator_agent
@@ -135,7 +199,7 @@ class IDPAgentFactory:
         orchestrator_agent = create_orchestrator_agent(agent_ids=agent_ids, **kwargs)
 
         # Create orchestrator metadata
-        agent_names = [self._registry[aid]["agent_name"] for aid in agent_ids]
+        agent_names = [infos[aid]["agent_name"] for aid in agent_ids]
         orchestrator_description = (
             f"Orchestrator agent that routes queries to: {', '.join(agent_names)}"
         )
@@ -149,12 +213,92 @@ class IDPAgentFactory:
             sample_queries=[],
         )
 
+    def create_conversational_agent(
+        self,
+        agent_id: str,
+        session_id: str,
+        config: Dict[str, Any],
+        session: Any,
+        user_id: str = "",
+        **kwargs,
+    ) -> Any:
+        """Create a single specialized agent as the top-level conversational agent.
+
+        Use this instead of the orchestrator when a mode pins to exactly one
+        agent (e.g. Quick Start) and that agent is itself multi-turn. Returns the
+        raw Strands Agent (not wrapped in IDPAgent), matching
+        create_conversational_orchestrator.
+
+        ``user_id`` is the signed-in user the conversation belongs to (their
+        Cognito ``sub``). Memory is stored per user and session, so with no
+        ``user_id`` the agent is built without memory: it neither loads nor
+        stores any earlier turn.
+        """
+        import logging
+        import os
+
+        logger = logging.getLogger(__name__)
+
+        info = self.agent_info(agent_id)
+
+        from ..utils.conversation_manager import DropAndSlideConversationManager
+        from ..utils.memory_provider import DynamoDBMemoryHookProvider
+
+        logger.info(
+            f"Creating conversational agent '{agent_id}' for session {session_id}"
+        )
+
+        memory_table_name = deployment_env.getenv("ID_HELPER_CHAT_MEMORY_TABLE")
+        hooks = []
+        if not memory_table_name:
+            logger.warning(
+                "ID_HELPER_CHAT_MEMORY_TABLE not set, memory will not be persisted"
+            )
+        elif not user_id:
+            logger.warning(
+                "No user for session %s; building the agent without memory",
+                session_id,
+            )
+        else:
+            hooks.append(
+                DynamoDBMemoryHookProvider(
+                    table_name=memory_table_name,
+                    session_id=session_id,
+                    user_id=user_id,
+                    region_name=deployment_env.getenv("BEDROCK_REGION", "us-east-1"),
+                    max_message_size_kb=float(
+                        os.environ.get("MAX_MESSAGE_SIZE_KB", "8.5")
+                    ),
+                    max_history_turns=int(
+                        os.environ.get("MAX_CONVERSATION_TURNS", "20")
+                    ),
+                    expires_after_seconds=_memory_expiry_seconds(),
+                )
+            )
+            logger.info(f"Created memory provider for session {session_id}")
+
+        creator_func = info["creator_func"]
+        agent = creator_func(config=config, session=session, hooks=hooks, **kwargs)
+
+        agent.conversation_manager = DropAndSlideConversationManager(
+            tools_to_drop=(),
+            keep_call_stub=True,
+            window_size=int(os.environ.get("MAX_CONVERSATION_TURNS", "20")),
+            should_truncate_results=True,
+        )
+
+        logger.info(
+            f"Conversational agent '{agent_id}' created for session {session_id}"
+        )
+        return agent
+
     def create_conversational_orchestrator(
         self,
         agent_ids: List[str],
         session_id: str,
         config: Dict[str, Any],
         session: Any,
+        user_id: str = "",
         **kwargs,
     ) -> Any:
         """
@@ -170,6 +314,9 @@ class IDPAgentFactory:
             agent_ids: List of agent IDs to include as tools in the orchestrator
             session_id: Session ID for conversation memory
             config: Configuration dictionary
+            user_id: The signed-in user the conversation belongs to (their
+                Cognito ``sub``). Memory is keyed on user and session; with no
+                ``user_id`` the orchestrator is built without memory.
             session: Boto3 session for AWS operations
             **kwargs: Additional arguments passed to orchestrator creation
 
@@ -184,7 +331,8 @@ class IDPAgentFactory:
                 agent_ids=["document-analysis", "analytics"],
                 session_id="user-session-123",
                 config=config,
-                session=boto3.Session()
+                session=boto3.Session(),
+                user_id="<cognito sub>",
             )
 
             # Use with streaming
@@ -199,8 +347,7 @@ class IDPAgentFactory:
 
         # Validate all agent IDs exist
         for agent_id in agent_ids:
-            if agent_id not in self._registry:
-                raise ValueError(f"Agent ID '{agent_id}' not found in registry")
+            self.agent_info(agent_id)
 
         # Import orchestrator and utilities here to avoid circular imports
         from ..orchestrator.agent import create_orchestrator_agent
@@ -212,21 +359,28 @@ class IDPAgentFactory:
         )
 
         # Get memory table name from environment and create memory provider BEFORE agent creation
-        memory_table_name = os.environ.get("ID_HELPER_CHAT_MEMORY_TABLE")
+        memory_table_name = deployment_env.getenv("ID_HELPER_CHAT_MEMORY_TABLE")
         hooks = []
 
         if not memory_table_name:
             logger.warning(
                 "ID_HELPER_CHAT_MEMORY_TABLE not set, memory will not be persisted"
             )
+        elif not user_id:
+            logger.warning(
+                "No user for session %s; building the orchestrator without memory",
+                session_id,
+            )
         else:
             # Create memory hook for conversation history
             memory_provider = DynamoDBMemoryHookProvider(
                 table_name=memory_table_name,
                 session_id=session_id,
-                region_name=os.environ.get("BEDROCK_REGION", "us-east-1"),
+                user_id=user_id,
+                region_name=deployment_env.getenv("BEDROCK_REGION", "us-east-1"),
                 max_message_size_kb=float(os.environ.get("MAX_MESSAGE_SIZE_KB", "8.5")),
                 max_history_turns=int(os.environ.get("MAX_CONVERSATION_TURNS", "20")),
+                expires_after_seconds=_memory_expiry_seconds(),
             )
             hooks.append(memory_provider)
             logger.info(f"Created memory provider for session {session_id}")

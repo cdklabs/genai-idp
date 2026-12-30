@@ -1,11 +1,65 @@
 ---
 title: "IDP Configuration Best Practices Guide"
+description: "Guidelines for effective configuration design"
 ---
-
-# IDP Configuration Best Practices Guide
 
 Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 SPDX-License-Identifier: MIT-0
+
+# IDP Configuration Best Practices Guide
+
+## What to expect
+
+Each point below is stated in full in the section it links to.
+
+- **Many configuration mistakes are silent.** A key that does not exist, such as
+  `assessment.enabled_for_classes`, has no effect and produces no warning, and
+  `idp-cli config-validate` reports the config as valid
+  ([Common Configuration Pitfalls and Solutions](#common-configuration-pitfalls-and-solutions)).
+  A misspelled `ocr.backend` is accepted when the config is saved and fails each
+  document instead ([Bedrock OCR Configuration](#bedrock-ocr-configuration)). In a
+  classification call's `image` block, `dpi` and `preprocessing` validate and do
+  nothing ([Image dimensions default to the original resolution](#image-dimensions-default-to-the-original-resolution)).
+- **Only the active classification strategy's block is read.** Under
+  `split_then_classify`, `combined.granularity` is not read at all
+  ([Strategy comes first, then granularity](#strategy-comes-first-then-granularity)).
+- **Confidence `integrated` does not save money; `"off"` does.** In Simple mode
+  `integrated` cost the same as `separate`, and in Advanced mode it cost more. There
+  is no per-class switch for confidence
+  ([Common Configuration Pitfalls and Solutions](#common-configuration-pitfalls-and-solutions)).
+- **Bedrock OCR is the one backend measured to get values wrong.** On the v0.6.16
+  benchmark it returned every row but perturbed fixed-width identifiers such as
+  account numbers, so do not use it where identifiers or amounts matter
+  ([When to Configure Bedrock OCR](#when-to-configure-bedrock-ocr)).
+- **Images are sent at the resolution OCR produced unless you set dimensions,** and
+  above 20 image blocks in a single Bedrock request every image in it is downscaled
+  to 2,000 px ([Image Processing Configuration](#image-processing-configuration),
+  [Multi-Page Document Handling](#multi-page-document-handling)).
+- **Large lists need Advanced (agentic) extraction; forms do not.** In the v0.6.16
+  benchmark it was the only mode that returned every row with every row
+  confidence-scored at 1,200 rows and above, while on real-world forms Simple mode was
+  as accurate at less than half the cost
+  ([Best Practices for Confidence Configuration](#best-practices-for-confidence-configuration)).
+
+### Decisions to make
+
+- **Classification strategy, then granularity**: the strategy decides which block
+  every other classification setting goes in
+  ([Strategy comes first, then granularity](#strategy-comes-first-then-granularity),
+  [Granularity Comparison](#granularity-comparison)).
+- **OCR backend**: Textract, Bedrock, BDA, Textract Insights or none
+  ([Bedrock OCR Configuration](#bedrock-ocr-configuration),
+  [When to Configure Bedrock OCR](#when-to-configure-bedrock-ocr)).
+- **Simple or Advanced extraction, and the confidence mode**
+  ([Confidence modes](#confidence-modes),
+  [Best Practices for Confidence Configuration](#best-practices-for-confidence-configuration)).
+- **Image dimensions**: original resolution or a fixed size
+  ([Best Practices for Image Processing](#best-practices-for-image-processing)).
+- **Whether to add few-shot examples**
+  ([Few-Shot Prompting Mastery](#few-shot-prompting-mastery)).
+- **How each field is evaluated**: see
+  [Evaluation and Analytics](#evaluation-and-analytics), which links to the
+  [Evaluation Framework](./evaluation.md) page where evaluation is documented.
 
 ## Table of Contents
 
@@ -24,7 +78,7 @@ SPDX-License-Identifier: MIT-0
 ### Part II: IDP Configuration Best Practices
 - [Configuration Architecture Overview](#configuration-architecture-overview)
 - [Advanced Image Processing](#advanced-image-processing)
-- [Assessment and Quality Assurance](#assessment-and-quality-assurance)
+- [Confidence (Assessment) and Quality Assurance](#confidence-assessment-and-quality-assurance)
 - [Evaluation and Analytics](#evaluation-and-analytics)
 - [Advanced Configuration Management](#advanced-configuration-management)
 - [Testing and Validation](#testing-and-validation)
@@ -195,13 +249,12 @@ properties:
 
 #### Evaluation Methods Integration
 
-Choose appropriate evaluation methods based on data type:
-
-- **EXACT**: Precise string matching (names, IDs, codes)
-- **NUMERIC_EXACT**: Numeric comparison with format normalization (amounts, quantities)
-- **FUZZY**: Similarity matching with configurable thresholds (addresses, descriptions)
-- **SEMANTIC**: Meaning-based comparison using embeddings
-- **LLM**: AI-powered evaluation for complex comparisons
+Choose appropriate evaluation methods based on data type. The accepted values of
+`x-aws-idp-evaluation-method`, what each one compares and its default threshold are
+listed once, in
+[Supported Methods and Their Characteristics](./evaluation.md#supported-methods-and-their-characteristics),
+and how to set a method and threshold per field is in
+[Attribute-Specific Evaluation Methods](./evaluation.md#attribute-specific-evaluation-methods).
 
 ### Negative Prompting Techniques
 
@@ -396,107 +449,169 @@ properties:
 
 ## Classification Prompt Customization
 
-### TextBasedHolisticClassification (rvl-cdip)
+### Packet granularity (`combined.granularity: packet`)
 
-This approach analyzes entire document packages to identify logical document boundaries.
+This approach analyzes an entire packet in one call to identify its section boundaries.
+Its prompts live at `classification.combined.packet.system_prompt` and
+`classification.combined.packet.task_prompt`. No preset in `config_library/unified/`
+sets packet granularity; set `classification.combined.granularity: packet` to use it.
+See [Classification](./classification.md#packet-granularity-one-call-per-packet).
 
 #### Key Components
 
 **System Prompt Design:**
 ```yaml
-system_prompt: >-
-  You are a document classification expert who can analyze and classify multiple documents 
-  and their page boundaries within a document package from various domains. Your task is to 
-  determine the document type based on its content and structure, using the provided document 
-  type definitions. Your output must be valid JSON according to the requested format.
+classification:
+  combined:
+    packet:
+      system_prompt: >-
+        You are a document classification expert who can analyze and classify multiple documents
+        and their page boundaries within a document package from various domains. Your task is to
+        determine the document type based on its content and structure, using the provided document
+        type definitions. Your output must be valid JSON according to the requested format.
 ```
 
 **Task Prompt Structure:**
 ```yaml
-task_prompt: >-
-  <task-description>
-  You are a document classification system. Your task is to analyze a document package 
-  containing multiple pages and identify distinct document segments, classifying each 
-  segment according to the predefined document types provided below.
-  </task-description>
+classification:
+  combined:
+    packet:
+      task_prompt: >-
+        <task-description>
+        You are a document classification system. Your task is to analyze a document package
+        containing multiple pages and identify distinct document segments, classifying each
+        segment according to the predefined document types provided below.
+        </task-description>
 
-  <document-types>
-  {CLASS_NAMES_AND_DESCRIPTIONS}
-  </document-types>
+        <document-types>
+        {CLASS_NAMES_AND_DESCRIPTIONS}
+        </document-types>
 
-  <document-boundary-rules>
-  Rules for determining document boundaries:
-  - Content continuity: Pages with continuing paragraphs, numbered sections, or ongoing narratives belong to the same document
-  - Visual consistency: Similar layouts, headers, footers, and styling indicate pages belong together
-  - Logical structure: Documents typically have clear beginning, middle, and end sections
-  - New document indicators: Title pages, cover sheets, or significantly different subject matter signal a new document
-  </document-boundary-rules>
+        <document-boundary-rules>
+        Rules for determining document boundaries:
+        - Content continuity: Pages with continuing paragraphs, numbered sections, or ongoing narratives belong to the same document
+        - Visual consistency: Similar layouts, headers, footers, and styling indicate pages belong together
+        - Logical structure: Documents typically have clear beginning, middle, and end sections
+        - New document indicators: Title pages, cover sheets, or significantly different subject matter signal a new document
+        - Repeated table column headings do NOT start a new document; they are printed on every page of a long table
+        - Two copies of the same form filed back to back are TWO documents
+        </document-boundary-rules>
 
-  <<CACHEPOINT>>
+        <output-format>
+        Report page numbers exactly as they are labelled in the packet below, where the first page shown is page 1.
+        {
+          "segments": [
+            {
+              "ordinal_start_page": "<first page of this document>",
+              "ordinal_end_page": "<last page of this document>",
+              "type": "exact_document_type_from_list",
+              "reason": "the boundary and classification evidence for this range"
+            }
+          ]
+        }
+        </output-format>
 
-  <document-text>
-  {DOCUMENT_TEXT}
-  </document-text>
+        <<CACHEPOINT>>
+
+        <document-text>
+        {DOCUMENT_TEXT}
+        </document-text>
+
+        <document-images>
+        {DOCUMENT_IMAGE}
+        </document-images>
 ```
 
 **Key Features:**
 - Structured XML-like tags for organization
 - Clear boundary detection rules
 - Cache checkpoint placement for optimization
-- Specific output format requirements
+- An `<output-format>` asking for the `segments` array the packet parser reads —
+  `ordinal_start_page`, `ordinal_end_page` and `type` are the keys it needs, and
+  a packet prompt that asks for a single class instead cannot be parsed
+- Both `{DOCUMENT_TEXT}` and `{DOCUMENT_IMAGE}`. An unset
+  `combined.llm.modality.images` is inferred from this prompt, so omitting the
+  image placeholder makes the call text-only without saying so
 
-### MultimodalPageLevelClassification (lending-package-sample)
+### Page granularity (`combined.granularity: page`, the default)
 
 This approach classifies individual pages using both visual and textual information.
+Its prompts live at `classification.combined.page.system_prompt` and
+`classification.combined.page.task_prompt`. It is the default, so presets that carry
+no classification block of their own, such as `lending-package-sample` and `rvl-cdip`,
+run this way.
 
 #### Key Components
 
 **System Prompt Design:**
 ```yaml
-system_prompt: >-
-  You are a multimodal document classification expert that analyzes business documents using 
-  both visual layout and textual content. Your task is to classify single-page documents into 
-  predefined categories based on their structural patterns, visual features, and text content. 
-  Your output must be valid JSON according to the requested format.
+classification:
+  combined:
+    page:
+      system_prompt: >-
+        You are a multimodal document classification expert that analyzes business documents using
+        both visual layout and textual content. Your task is to classify single-page documents into
+        predefined categories based on their structural patterns, visual features, and text content.
+        Your output must be valid JSON according to the requested format.
 ```
 
 **Task Prompt with Image Integration:**
 ```yaml
-task_prompt: >-
-  <task-description>
-  Analyze the provided document using both its visual layout and textual content to determine 
-  its document type. You must classify it into exactly one of the predefined categories.
-  </task-description>
+classification:
+  combined:
+    page:
+      task_prompt: >-
+        <task-description>
+        Analyze the provided document using both its visual layout and textual content to determine
+        its document type, and whether this page begins a new document or continues the previous one.
+        </task-description>
 
-  <document-types>
-  {CLASS_NAMES_AND_DESCRIPTIONS}
-  </document-types>
+        <document-types>
+        {CLASS_NAMES_AND_DESCRIPTIONS}
+        </document-types>
 
-  <classification-instructions>
-  Follow these steps to classify the document:
-  1. Examine the visual layout: headers, logos, formatting, structure, and visual organization
-  2. Analyze the textual content: key phrases, terminology, purpose, and information type
-  3. Identify distinctive features that match the document type descriptions
-  4. Consider both visual and textual evidence together to determine the best match
-  5. CRITICAL: Only use document types explicitly listed in the <document-types> section
-  </classification-instructions>
+        <classification-instructions>
+        Follow these steps to classify the document:
+        1. Examine the visual layout: headers, logos, formatting, structure, and visual organization
+        2. Analyze the textual content: key phrases, terminology, purpose, and information type
+        3. Identify distinctive features that match the document type descriptions
+        4. Decide the document_boundary: "start" only if this page carries the document's opening
+           identity block (title or form name, issuer, addressee, date or period, reference numbers),
+           or pagination indicating a first page; otherwise "continue"
+        5. Consider both visual and textual evidence together to determine the best match
+        6. CRITICAL: Only use document types explicitly listed in the <document-types> section
+        </classification-instructions>
 
-  <<CACHEPOINT>>
+        <output-format>
+        {
+          "classification_reason": "the visual and textual evidence for this class and this boundary verdict",
+          "class": "exact_document_type_from_list",
+          "document_boundary": "start or continue"
+        }
+        </output-format>
 
-  <document-ocr-data>
-  {DOCUMENT_TEXT}
-  </document-ocr-data>
+        <<CACHEPOINT>>
 
-  <document-image>
-  {DOCUMENT_IMAGE}
-  </document-image>
+        <document-ocr-data>
+        {DOCUMENT_TEXT}
+        </document-ocr-data>
+
+        <document-image>
+        {DOCUMENT_IMAGE}
+        </document-image>
 ```
 
 **Key Features:**
 - Multi-modal analysis (visual + textual)
 - Step-by-step classification process
-- Image placement control with {DOCUMENT_IMAGE}
+- Image placement control with `{DOCUMENT_IMAGE}` — and both placeholders
+  present, since an unset `combined.llm.modality` flag is inferred from this
+  prompt
 - Strict constraint on using only defined document types
+- An `<output-format>` asking for `document_boundary` as well as `class`. That
+  verdict is what `classification.document_shape.sectionSplitting: llm_determined`
+  — the default — groups pages into sections with, so a page prompt that returns
+  only a class leaves every page looking like the start of a new section
 
 ## Extraction Prompt Customization
 
@@ -617,51 +732,61 @@ task_prompt: |
 
 ### Assessment Prompt Design
 
-Assessment prompts evaluate the confidence of extraction results:
+Confidence-assessment prompts evaluate the confidence of extraction results.
+They live under `extraction.confidence`:
 
 ```yaml
-assessment:
-  system_prompt: >-
-    You are a document analysis assessment expert. Your task is to evaluate the confidence 
-    of extraction results by analyzing the source document evidence. Respond only with JSON 
-    containing confidence scores for each extracted attribute.
-  
-  task_prompt: >-
-    <background>
-    You are an expert document analysis assessment system. Your task is to evaluate the 
-    confidence of extraction results for a document of class {DOCUMENT_CLASS}.
-    </background>
+extraction:
+  confidence:
+    system_prompt: >-
+      You are a document analysis assessment expert. Your task is to evaluate the
+      confidence of extraction results by analyzing the source document evidence.
+      Respond only with JSON containing confidence scores for each extracted attribute.
 
-    <task>
-    Analyze the extraction results against the source document and provide confidence 
-    assessments for each extracted attribute. Consider factors such as:
-    1. Text clarity and OCR quality in the source regions
-    2. Alignment between extracted values and document content
-    3. Presence of clear evidence supporting the extraction
-    4. Potential ambiguity or uncertainty in the source material
-    5. Completeness and accuracy of the extracted information
-    </task>
+    task_prompt: >-
+      <background>
+      You are an expert document analysis assessment system. Your task is to evaluate
+      the confidence of extraction results for a document of class {DOCUMENT_CLASS}.
+      </background>
 
-    <assessment-guidelines>
-    For each attribute, provide:
-    A confidence score between 0.0 and 1.0 where:
-       - 1.0 = Very high confidence, clear and unambiguous evidence
-       - 0.8-0.9 = High confidence, strong evidence with minor uncertainty
-       - 0.6-0.7 = Medium confidence, reasonable evidence but some ambiguity
-       - 0.4-0.5 = Low confidence, weak or unclear evidence
-       - 0.0-0.3 = Very low confidence, little to no supporting evidence
-    </assessment-guidelines>
+      <task>
+      Analyze the extraction results against the source document and provide confidence
+      assessments for each extracted attribute. Consider factors such as:
+      1. Text clarity and OCR quality in the source regions
+      2. Alignment between extracted values and document content
+      3. Presence of clear evidence supporting the extraction
+      4. Potential ambiguity or uncertainty in the source material
+      5. Completeness and accuracy of the extracted information
+      </task>
 
-    <<CACHEPOINT>>
+      <assessment-guidelines>
+      For each attribute, provide:
+      A confidence score between 0.0 and 1.0 where:
+         - 1.0 = Very high confidence, clear and unambiguous evidence
+         - 0.8-0.9 = High confidence, strong evidence with minor uncertainty
+         - 0.6-0.7 = Medium confidence, reasonable evidence but some ambiguity
+         - 0.4-0.5 = Low confidence, weak or unclear evidence
+         - 0.0-0.3 = Very low confidence, little to no supporting evidence
+      </assessment-guidelines>
 
-    <document-image>
-    {DOCUMENT_IMAGE}
-    </document-image>
+      <<CACHEPOINT>>
 
-    <extraction-results>
-    {EXTRACTION_RESULTS}
-    </extraction-results>
+      <document-image>
+      {DOCUMENT_IMAGE}
+      </document-image>
+
+      <extraction-results>
+      {EXTRACTION_RESULTS}
+      </extraction-results>
 ```
+
+> A top-level `assessment:` block is the pre-v0.6 spelling. Its recognised keys
+> — `system_prompt`, `task_prompt`, `model` and the rest — are relocated to
+> `extraction.confidence` (and `default_confidence_threshold` to
+> `hitl.confidence_threshold`) when the config is loaded, so an older config
+> still works. Keys it does **not** recognise are discarded with no warning, so
+> write new configs with the nesting above. See
+> [extraction-and-confidence.md](extraction-and-confidence.md).
 
 ### Evaluation Prompt Design
 
@@ -692,6 +817,10 @@ evaluation:
 
       Respond ONLY with the JSON and nothing else.
 ```
+
+The model and sampling settings these prompts are sent with, and what an omitted
+or empty prompt does, are in
+[Runtime Configuration](./evaluation.md#runtime-configuration).
 
 ## Summarization Prompts
 
@@ -742,12 +871,12 @@ Few-shot learning enhances AI model performance by providing concrete examples a
 
 ### Key Benefits
 
-- **🎯 Improved Accuracy**: Models understand document patterns and expected formats better through concrete examples
+- **🎯 Accuracy**: Concrete examples can help a model recognise document patterns and expected formats. The size of the effect has not been measured in this repository's benchmarks, so A/B test it on your own documents
 - **📏 Consistent Output**: Examples establish exact JSON structure and formatting standards
-- **🚫 Reduced Hallucination**: Examples reduce likelihood of made-up classification or attribute values
+- **🚫 Fewer made-up values**: Examples showing the expected output can discourage invented classification or attribute values
 - **🔧 Domain Adaptation**: Examples help models understand domain-specific terminology and conventions
 - **💡 Better Edge Case Handling**: Visual examples clarify ambiguous cases that text descriptions might miss
-- **💰 Cost Effectiveness with Caching**: Using prompt caching with few-shot examples can significantly reduce costs for repeated processing
+- **💰 Cost Effectiveness with Caching**: Examples placed before `<<CACHEPOINT>>` are billed at the cache-read price when the prefix is read again within five minutes; see Cost Benefits below for when caching costs more instead
 
 ### Configuration Structure
 
@@ -777,7 +906,7 @@ classes:
               "RecipientName": "The Honorable Wendell H. Ford",
               "Date": "10/31/1995",
               "Subject": null
-        x-aws-idp-image-path: "config_library/unified/few_shot_example/example-images/letter1.jpg"
+        x-aws-idp-image-path: "config_library/unified/rvl-cdip-with-few-shot-examples/example-images/letter1.jpg"
       - x-aws-idp-class-prompt: "This is an example of the class 'Letter'"
         name: "Letter2"
         x-aws-idp-attributes-prompt: |
@@ -787,7 +916,7 @@ classes:
               "RecipientName": "Mr. Addison Y. Yeaman",
               "Date": "10/14/1970",
               "Subject": "Invitation to the Twelfth Annual Meeting of the TGIC"
-        x-aws-idp-image-path: "config_library/unified/few_shot_example/example-images/letter2.png"
+        x-aws-idp-image-path: "config_library/unified/rvl-cdip-with-few-shot-examples/example-images/letter2.png"
 ```
 
 ### Example Fields Explained
@@ -812,12 +941,12 @@ The `x-aws-idp-image-path` field supports multiple formats:
 
 **Single Image File:**
 ```yaml
-x-aws-idp-image-path: "config_library/unified/few_shot_example/example-images/letter1.jpg"
+x-aws-idp-image-path: "config_library/unified/rvl-cdip-with-few-shot-examples/example-images/letter1.jpg"
 ```
 
 **Local Directory with Multiple Images:**
 ```yaml
-x-aws-idp-image-path: "config_library/unified/few_shot_example/example-images/"
+x-aws-idp-image-path: "config_library/unified/rvl-cdip-with-few-shot-examples/example-images/"
 ```
 
 **S3 Prefix with Multiple Images:**
@@ -837,19 +966,21 @@ Few-shot examples are automatically integrated using the `{FEW_SHOT_EXAMPLES}` p
 **Classification with Few-Shot Examples:**
 ```yaml
 classification:
-  task_prompt: |
-    Classify this document into exactly one of these categories:
-    {CLASS_NAMES_AND_DESCRIPTIONS}
+  combined:
+    page:
+      task_prompt: |
+        Classify this document into exactly one of these categories:
+        {CLASS_NAMES_AND_DESCRIPTIONS}
     
-    <few_shot_examples>
-    {FEW_SHOT_EXAMPLES}
-    </few_shot_examples>
+        <few_shot_examples>
+        {FEW_SHOT_EXAMPLES}
+        </few_shot_examples>
     
-    <<CACHEPOINT>>
+        <<CACHEPOINT>>
     
-    <document_content>
-    {DOCUMENT_TEXT}
-    </document_content>
+        <document_content>
+        {DOCUMENT_TEXT}
+        </document_content>
 ```
 
 **Extraction with Few-Shot Examples:**
@@ -879,7 +1010,7 @@ extraction:
 2. **Provide Complete Attribute Sets**
    ```yaml
    # Good - shows all attributes with realistic values
-   attributesPrompt: |
+   x-aws-idp-attributes-prompt: |
      For the sample document above, expected attributes are:
          "sender_name": "John Smith",
          "sender_address": "123 Main St, City, State 12345",
@@ -892,7 +1023,7 @@ extraction:
 
 3. **Handle Null Values Explicitly**
    ```yaml
-   attributesPrompt: |
+   x-aws-idp-attributes-prompt: |
      expected attributes are:
          "invoice_number": "INV-2024-001",
          "po_number": null,  # Explicitly show when fields are not present
@@ -902,7 +1033,7 @@ extraction:
 
 4. **Leverage Prompt Caching**
    - Always include `<<CACHEPOINT>>` to separate static examples from dynamic content
-   - Place all examples before the cache point for maximum cost savings
+   - Place all examples before the cache point so they are part of the cached prefix
 
 ## Cache Checkpoint Strategy
 
@@ -952,11 +1083,31 @@ task_prompt: >-
 ### Cost Benefits
 
 For models supporting cache checkpoints:
-- **Initial Request**: Full token cost
-- **Subsequent Requests**: Cache read cost (typically 10x cheaper) + new content cost
-- **Typical Savings**: 60-90% cost reduction for repeated processing
+- **Initial Request**: Full token cost, plus a write premium on the cached prefix (1.25× its input price on Claude models)
+- **Subsequent Requests**: Cache read cost (a tenth of the input price on most Claude models, a twentieth on Claude Sonnet 5.5, Opus 5.5, Sonnet 5.6 and Opus 5.6) + new content cost
+- **What it saves depends on the workload, and it can cost more.** Only the prefix
+  before `<<CACHEPOINT>>` is cached, and on the `ocr-benchmark` documents that was
+  about 1,000–2,900 of about 7,800 input tokens per request. A prefix shorter than the
+  model's minimum (1,024 tokens on Claude Sonnet 5) is never cached and raises no
+  error, and a prefix that is written but not read again within the five-minute
+  cache lifetime is billed at **about 25% more** than with no cache point (1.25× on
+  the cached prefix only, so a smaller share of the whole request)
+  ([prompt caching study](./benchmarking/studies/prompt-caching.md)). No end-to-end
+  saving for repeated processing has been measured here.
 
 ## LLM Inference Parameters
+
+⚠️ **The snippets in this section show values, not paths.** Each parameter lives
+inside the model block of the call that uses it, and classification has three of
+them: `classification.combined.llm`,
+`classification.split_then_classify.splitting.llm` and
+`classification.split_then_classify.section_classification.llm`. There is no
+`classification.temperature`. Writing one anyway is not an error — it is a
+pre-0.9 flat key, so it is converted on read and **copied into all three call
+blocks**, which means a flat parameter silently retunes the two calls you were
+not thinking about. Write the nested path of the call you mean. The same holds
+for `top_p`, `top_k`, `max_tokens`, `reasoning_effort`, `image` and `modality`.
+The classification calls ship `temperature: 0.0`, `top_p: 0.0` and `top_k: 5`.
 
 ### Temperature Settings
 
@@ -982,39 +1133,82 @@ temperature: 0.0  # Still deterministic for consistent summaries
 
 ### Top-p and Top-k Configuration
 
-**Balanced Configuration:**
+**Balanced Configuration** (what classification ships):
 ```yaml
-top_p: 0.1    # Focus on most likely tokens
+top_p: 0.0    # Take the most likely token
 top_k: 5      # Consider top 5 candidates
 ```
 
-**Conservative Configuration:**
+**Narrower alternative** (not shipped, and not measured to be more accurate):
 ```yaml
 top_p: 0.05   # More focused selection
 top_k: 3      # Fewer candidates
 ```
 
+The only top-k measurement in this repository found no effect: on Nova Lite
+Advanced extraction, `topK: 1` and the full greedy triple left the invalid
+tool-use failure rate unchanged
+([greedy-decoding study](./benchmarking/studies/greedy-decoding-tool-use.md)).
+The accelerator omits the sampling parameters for Claude 4.7 and later, xAI Grok and
+OpenAI GPT-6 Astra, so a configured `top_k` is silently ignored on those models.
+Which of them were measured rejecting `top_k`, and which are stripped without a
+recorded `top_k` measurement, is set out in the study's routing table. A/B test any
+change on your own documents.
+
 ### Max Tokens Sizing
 
-**Classification:**
+`max_tokens` is a cap on model output. Leave it empty and the service uses the
+selected model's maximum output limit, resolved at request time from the model
+limits list (editable in the web UI under **View / Edit Model Limits**), which
+avoids silent truncation when you switch to a model with a larger output limit.
+A positive value caps output *below* the model maximum, which bounds cost and
+latency on a task with short responses.
+
+The cap also decides how much of your tokens-per-minute quota a request holds
+while it runs: Amazon Bedrock deducts the request's input tokens plus its
+`max_tokens` when the request starts and returns the unused part when it
+finishes ([How tokens are counted in Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/quotas-token-burndown.html)).
+A model with a large output limit therefore runs fewer requests at once within
+the same quota if its calls ask for the maximum.
+
+For that reason the steps whose replies are short ship with `max_tokens: 10000`:
+all three classification calls (`classification.combined.llm`,
+`classification.split_then_classify.splitting.llm` and
+`classification.split_then_classify.section_classification.llm`), Bedrock OCR
+(`ocr.max_tokens`) and LLM evaluation (`evaluation.llm_method.max_tokens`). Their
+shipped model, Amazon Nova 2 Lite, allows 64,000 output tokens, so with the field
+empty each of those calls would hold 64,000 tokens of quota beyond its input.
+Every other step that has the knob ships it empty.
+
+Two things follow from where the value lives:
+
+- An empty value was not stored in a profile while empty was the shipped
+  default, so a profile saved before the cap shipped resolves to 10000 like the
+  `default` profile. A revision saved then does store the empty value, so the
+  stack update that ships the cap records a new revision of `default`, of each
+  stack-managed profile and of each custom profile whose configuration is its
+  current revision, and new documents run 10000
+  ([A save that changes nothing records nothing](./configuration-profiles.md#a-save-that-changes-nothing-records-nothing)).
+  A document or test run pinned to an earlier revision reads that revision as it
+  was saved, with `max_tokens` empty, so it requests the model's maximum (64,000
+  for Nova 2 Lite). A value you clear now is stored and kept.
+- The cap stays when you change the step's model. If you choose a model for one
+  of these steps that needs longer replies (Bedrock OCR of very dense pages, for
+  example), raise the value or clear it.
+
 ```yaml
-max_tokens: 4096  # Sufficient for classification responses
+# Empty: request the model's full output budget
+max_tokens: ""
+
+# Or set an explicit cap (must not exceed the model's limit)
+max_tokens: 4096
 ```
 
-**Extraction:**
-```yaml
-max_tokens: 10000  # Larger for complex structured data
-```
-
-**Assessment:**
-```yaml
-max_tokens: 10000  # Detailed confidence explanations
-```
-
-**Summarization:**
-```yaml
-max_tokens: 4096   # Comprehensive summaries
-```
+Extraction and the confidence pass have no `max_tokens` knob at all — they
+request the model's maximum output so long lists and large documents are never
+truncated (the one exception: a confidence call on Amazon Nova Lite/Micro requests
+a budget sized to its rows, because that model was measured looping to its cap —
+see the self-healing note in the extraction-and-confidence guide).
 
 ## Token Efficiency and Cost Optimization
 
@@ -1046,9 +1240,9 @@ extraction:
 
 #### Token Efficiency Benefits
 
-YAML format provides significant token savings for all processing tasks:
+YAML usually needs fewer tokens than the equivalent JSON, though the saving has
+not been measured here and depends on the shape of your data:
 
-- **10-30% fewer tokens** than equivalent JSON
 - No quotes required around keys
 - More compact syntax for nested structures
 - Natural support for multiline content
@@ -1103,13 +1297,13 @@ customer_name: John Smith
 customer_address: 456 Oak Ave, City, State 67890
 ```
 
-The YAML version uses approximately 25% fewer tokens while maintaining the same information content.
+The YAML version carries the same information with less punctuation, so it usually needs fewer tokens.
 
 ### OCR Confidence Data Integration
 
 The assessment feature implements several cost optimization techniques:
 
-1. **Text Confidence Data**: Uses condensed OCR confidence information instead of full raw OCR results (80-90% token reduction)
+1. **Text Confidence Data**: Uses condensed OCR confidence information instead of full raw OCR results, which is smaller
 2. **Conditional Image Processing**: Images only processed when `{DOCUMENT_IMAGE}` placeholder is present
 3. **Efficient Prompting**: Optimized prompt templates minimize token usage while maintaining accuracy
 
@@ -1119,18 +1313,49 @@ The assessment feature implements several cost optimization techniques:
 
 ## Configuration Architecture Overview
 
-The IDP accelerator supports two primary processing patterns, each with distinct configuration optimization strategies:
+### Strategy comes first, then granularity
 
-### Pattern Comparison
+Pipeline-mode classification makes a different *set* of model calls depending on
+`classification.strategy`, and only then a different *number* of them depending
+on granularity. Decide the strategy first, because it decides which block every
+other classification setting has to go in:
 
-| Aspect | Holistic Classification | Page-Level Classification |
+| `classification.strategy` | Configuration editor label | What it does |
+|---|---|---|
+| `combined` (default) | **Split and classify together (one call)** | One call per page, or per packet, returns the section boundaries and the classes together |
+| `split_then_classify` | **Split first, then classify each section** | A splitting call that is sent no class vocabulary, then one call per detected section to classify that section |
+
+The stored value is `combined` or `split_then_classify`. *Split and classify together
+(one call)* and *Split first, then classify each section* are the labels the
+configuration editor's form view shows; in its YAML or JSON view, and in a file you
+upload, write the stored value — the form labels are not accepted as values.
+[Classification](./classification.md#choosing-granularity-modality-and-strategy)
+has the full comparison and the cost argument.
+
+**Granularity is then read from the chosen strategy's own block.** Under
+`combined` it is `classification.combined.granularity`; under `split_then_classify` it
+is `classification.split_then_classify.splitting.llm.granularity`, and
+`combined.granularity` is not read at all. The same applies to the page and
+packet settings underneath each — `contextPagesCount`, `window_pages`,
+`overlap_pages` and the prompts exist in both blocks, and only the active
+strategy's copy is read.
+
+### Granularity Comparison
+
+| Aspect | Packet granularity | Page granularity (default) |
 |--------|------------------------|---------------------------|
-| **Primary Use Case** | Multi-document packages | Single-page documents |
-| **Input Data** | OCR text + document images | Document images only |
-| **Processing Method** | Document boundary detection | Independent page analysis |
-| **Example Config** | `rvl-cdip` | `lending-package-sample` |
+| **Primary Use Case** | Packets whose section boundaries need the whole packet in view | Single-section documents and packets alike (the default) |
+| **Input Data** | OCR text + page images (subject to `combined.llm.modality`) | OCR text + page image (subject to `combined.llm.modality`) |
+| **Processing Method** | One call per packet (or window of `window_pages` pages) returning segments | One call per page returning a class and a start/continue boundary marker |
+| **Example Config** | None shipped; set `combined.granularity: packet` | `lending-package-sample`, `rvl-cdip` |
 | **Configuration Complexity** | Higher (boundary rules) | Lower (direct classification) |
-| **Output Format** | Segmented page ranges | Single classification |
+| **Output Format** | Segmented page ranges | Per-page class and boundary marker |
+
+The paths in that table are the `combined` ones. Under `split_then_classify`, read
+`classification.split_then_classify.splitting.llm.…` for each of them — that is the
+call that reads pages — and note that the class no longer comes from it: the
+splitting call returns page ranges only, and
+`classification.split_then_classify.section_classification` classifies each range.
 
 ### Configuration Structure
 
@@ -1141,8 +1366,8 @@ Each configuration contains these essential components:
 ocr: [OCR method and parameters]
 classes: [Document type definitions]
 classification: [Classification prompts and parameters]
-extraction: [Extraction prompts and parameters]
-assessment: [Assessment prompts and parameters]
+extraction: [Extraction prompts and parameters, including confidence assessment under extraction.confidence]
+hitl: [Review Routing settings: the switch that holds documents for review, and the confidence threshold]
 evaluation: [Evaluation prompts and parameters]
 summarization: [Summarization prompts and parameters]
 pricing: [Cost calculation parameters]
@@ -1156,7 +1381,7 @@ The extraction and classification services support precise control over where do
 
 #### How {DOCUMENT_IMAGE} Works
 
-**Without Placeholder (Default Behavior):**
+**Without Placeholder (Text Only):**
 ```yaml
 task_prompt: |
   Extract the following fields from this {DOCUMENT_CLASS} document:
@@ -1167,7 +1392,20 @@ task_prompt: |
   
   Respond with valid JSON.
 ```
-Images are automatically appended after the text content.
+No page image is sent with a prompt that has no `{DOCUMENT_IMAGE}`. That holds for
+each step that reads the prompt:
+
+- **Extraction** sends the text alone. In agentic mode the page images are not
+  attached either, and the agent is given no `view_image` tool.
+- **The confidence pass** (`extraction.confidence.task_prompt`) sends the text
+  alone. Removing the placeholder is the documented way to make it text-only.
+  This applies to the LLM method only: `extraction.confidence.method:
+  decision_model` sends no task prompt, and its own `decision_model.input` setting
+  decides what it receives.
+- **Classification** infers each call's `modality.images` from its task prompt, so
+  the call sends the text alone. Setting that call's `modality.images: true` is the
+  exception: it appends a wrapped placeholder to the end of the prompt, so the
+  images are sent after everything else in it.
 
 **With Placeholder (Controlled Placement):**
 ```yaml
@@ -1183,7 +1421,9 @@ task_prompt: |
   
   Respond with valid JSON containing the extracted values.
 ```
-Images are inserted exactly where `{DOCUMENT_IMAGE}` appears in the prompt.
+Images are inserted exactly where `{DOCUMENT_IMAGE}` appears in the prompt. Use it
+once: extraction, classification and the confidence pass all refuse a prompt that
+contains it more than once, with `found N occurrences, but exactly 1 is required`.
 
 #### Usage Examples
 
@@ -1221,18 +1461,29 @@ task_prompt: |
 
 The services support configurable image dimensions for optimal performance:
 
-#### New Default Behavior (Preserves Original Resolution)
+#### Image dimensions default to the original resolution
 
-**Important Change**: Empty strings or unspecified image dimensions now preserve the original document resolution for maximum processing accuracy:
+An empty string, or an absent dimension, sends the image at the resolution OCR
+produced, which is what gives the best processing accuracy. That is the shipped
+setting:
 
 ```yaml
 classification:
-  model: us.amazon.nova-pro-v1:0
-  # Image processing settings - preserves original resolution
-  image:
-    target_width: ""     # Empty string = no resizing (recommended)
-    target_height: ""    # Empty string = no resizing (recommended)
+  combined:
+    llm:
+      model: us.amazon.nova-2-lite-v1:0
+      # Image processing settings - preserves original resolution
+      image:
+        target_width: ""     # Empty string = no resizing (recommended)
+        target_height: ""    # Empty string = no resizing (recommended)
 ```
+
+Under `strategy: split_then_classify` the equivalent blocks are
+`classification.split_then_classify.splitting.llm.image` and
+`classification.split_then_classify.section_classification.llm.image`; the `combined`
+block above is not read. A classification call's `image` block honours only
+`target_width` and `target_height` — `dpi` and `preprocessing` validate there and
+do nothing, because they are OCR-stage settings and belong under `ocr.image`.
 
 #### Custom Image Dimensions
 
@@ -1241,15 +1492,19 @@ Configure specific dimensions when performance optimization is needed:
 ```yaml
 # For high-accuracy processing with controlled dimensions
 classification:
-  image:
-    target_width: "1200"   # Resize to 1200 pixels wide
-    target_height: "1600"  # Resize to 1600 pixels tall
+  combined:
+    llm:
+      image:
+        target_width: "1200"   # Resize to 1200 pixels wide
+        target_height: "1600"  # Resize to 1600 pixels tall
 
 # For fast processing with lower resolution
 classification:
-  image:
-    target_width: "600"    # Smaller for faster processing
-    target_height: "800"   # Maintains reasonable quality
+  combined:
+    llm:
+      image:
+        target_width: "600"    # Smaller for faster processing
+        target_height: "800"   # Maintains reasonable quality
 ```
 
 #### Image Resizing Features
@@ -1265,7 +1520,13 @@ classification:
 For documents with multiple pages, the system provides comprehensive image support:
 
 - **Automatic Pagination**: Images are processed in page order
-- **No Image Limits**: All document pages are processed following Bedrock API removal of image count restrictions
+- **No cap on page count**: there is no limit on how many pages a document may
+  have. There is, however, a consequence to how many images one *request*
+  carries: above 20 image blocks in a single Bedrock request every image in it is
+  downscaled to 2,000 px. That is why `classification.combined.packet.window_pages`
+  ships at 20 — raising it buys fewer calls at the price of resolution on all of
+  them. Separately, a single image fails outright above 3.75 MiB stored or
+  8,000 px on a side
 - **Info Logging**: System logs image counts for monitoring purposes
 - **Comprehensive Processing**: Documents of any length are fully processed
 
@@ -1277,203 +1538,129 @@ For documents with multiple pages, the system provides comprehensive image suppo
 4. **Monitor Processing Time**: Balance processing accuracy with processing speed based on your requirements
 5. **Strategic Image Placement**: Position images where they provide maximum context for the specific task
 
-## Assessment and Quality Assurance
+## Confidence (Assessment) and Quality Assurance
 
 ### Overview
 
-The Assessment feature provides automated confidence evaluation of document extraction results using Large Language Models (LLMs). This feature analyzes extraction outputs against source documents to provide confidence scores and explanations for each extracted attribute.
+As of **config format 0.6**, per-field **confidence** and **geometry** are **outputs of
+extraction**, configured under `extraction.confidence.*` and
+`extraction.geometry.*` (there is no top-level `assessment.{model, geometry_mode,
+...}` block anymore). Confidence assessment analyzes extraction outputs against
+source documents to provide confidence scores and explanations for each extracted
+attribute. See [Extraction & Confidence](./extraction-and-confidence.md) for the
+full reference.
 
 ### Key Configuration Features
 
 - **Multimodal Analysis**: Combines text analysis with document images for comprehensive confidence assessment
 - **Per-Attribute Scoring**: Provides individual confidence scores and explanations for each extracted attribute
-- **Token-Optimized Processing**: Uses condensed text confidence data for 80-90% token reduction compared to full OCR results
-- **UI Integration**: Seamlessly displays assessment results in the web interface with explainability information
+- **Token-Optimized Processing**: Uses condensed text confidence data, which is smaller than the full OCR results
+- **UI Integration**: Seamlessly displays confidence results in the web interface with explainability information
 - **Confidence Threshold Support**: Configurable global and per-attribute confidence thresholds with color-coded visual indicators
-- **Optional Deployment**: Controlled by `IsAssessmentEnabled` parameter (defaults to false for cost optimization)
-- **Granular Assessment**: Advanced scalable approach for complex documents with many attributes or list items
+- **Runtime Control**: Enabled/disabled via configuration (`extraction.confidence.enabled` / `mode`), no stack redeployment required
+- **Large-list batching**: Long list fields (hundreds of rows) are scored in sequential batches so every row is covered
 
-### Standard vs Granular Assessment Configuration
+### Confidence modes
 
-#### Standard Assessment Configuration
-For documents with moderate complexity:
-```yaml
-assessment:
-  model: "anthropic.claude-3-5-sonnet-20241022-v2:0"
-  temperature: 0
-  # Standard assessment uses single-threaded processing
-```
+`extraction.confidence.mode` controls *where* per-field confidence is produced:
 
-#### Granular Assessment Configuration
-For complex documents with many attributes or large lists:
-```yaml
-assessment:
-  model: "us.anthropic.claude-3-7-sonnet-20250219-v1:0"
-  temperature: 0
-  
-  # Granular assessment configuration
-  granular:
-    max_workers: 6              # Parallel processing threads
-    simple_batch_size: 3        # Attributes per batch
-    list_batch_size: 1          # List items per batch
-```
-
-### When to Use Granular Assessment
-
-Consider granular assessment configuration for:
-- **Bank statements** with hundreds of transactions
-- **Documents with 10+ attributes** requiring individual attention
-- **Complex nested structures** (group and list attributes)
-- **Performance-critical scenarios** where parallel processing helps
-- **Cost optimization** when prompt caching is available
-
-### Assessment Deployment Configuration
-
-Assessment is controlled by the `IsAssessmentEnabled` deployment parameter:
+- **`separate`** *(default)* — on the Simple (non-agentic) path, confidence runs
+  as the standalone Assessment step; on the Advanced (agentic) path, it runs
+  inside each extraction shard and the standalone step auto-skips.
+- **`integrated`** — a single extraction inference returns values **and** inline
+  confidence together (works on **both** the simple and agentic paths); the
+  service splits the envelope, enriches with thresholds, and emits
+  `explainability_info`, so the standalone Assessment step auto-skips.
+- **`off`** — no confidence scoring (equivalent to `enabled: false`); zero LLM cost.
 
 ```yaml
-Parameters:
-  IsAssessmentEnabled:
-    Type: String
-    Default: "false"
-    AllowedValues: ["true", "false"]
-    Description: Enable assessment functionality for extraction confidence evaluation
+extraction:
+  confidence:
+    enabled: true             # false disables confidence entirely (zero LLM cost)
+    mode: separate            # off | separate (default) | integrated
+    model: "us.amazon.nova-lite-v1:0"
+    temperature: 0
+    list_batch_size: 25       # rows per assessment batch for large lists
+    image:
+      target_width: ""        # Empty string = no resizing (recommended)
+      target_height: ""       # Empty string = no resizing (recommended)
 ```
 
-### Assessment Image Processing Configuration
+### Large lists (`list_batch_size`)
 
-The assessment service supports configurable image dimensions:
+For complex documents with large lists (bank statements with hundreds of
+transactions, line-item tables, brokerage holdings), the standalone Assessment
+step **batches large lists automatically**: it slices the largest list field into
+`extraction.confidence.list_batch_size` chunks (default **25**), assesses each
+chunk sequentially with the shared scalars/context, then reconciles the results
+so **every** list cell gets its own confidence and bounding box. A bounded
+missing-row retry re-scores any rows the model dropped, so coverage reaches 100%.
+`list_batch_size` is a ceiling, not the batch size itself. The batch actually used
+is the smallest of three numbers: `list_batch_size`, the number of rows that fit the
+confidence model's output cap (derived from the list's column count and whether the
+geometry mode adds a bounding box per cell), and, for Nova Lite and Nova Micro, a
+measured ceiling of 12 rows. Lower `list_batch_size` if a model still struggles to
+enumerate a full chunk. Raising it reduces the number of inference calls only when the
+derived size is larger than the setting, which needs a confidence model with a large
+output cap and a narrow list; where the derived size is already smaller, as it is on
+Nova Lite, raising it changes nothing.
 
-```yaml
-assessment:
-  model: "us.amazon.nova-lite-v1:0"
-  # Image processing settings - preserves original resolution
-  image:
-    target_width: ""     # Empty string = no resizing (recommended)
-    target_height: ""    # Empty string = no resizing (recommended)
-```
+> **Granular assessment is retired.** The former "granular assessment" service
+> (parallel thread-pool fan-out with DynamoDB caching, formerly configured under
+> `assessment.granular` / `extraction.confidence.granular`) has been **retired and
+> deleted**. Large-list batching is its full replacement, and `list_batch_size` is
+> the one knob. Any leftover `granular.*` keys still validate but are ignored — no
+> config edit required. See
+> [Granular Assessment Retirement](./migration-granular-retirement.md).
 
 ### UI Integration Configuration
 
-Assessment results automatically appear in the web interface with color-coded displays:
+Confidence results automatically appear in the web interface with color-coded displays:
 
 - 🟢 **Green**: Confidence meets or exceeds threshold (high confidence)
 - 🔴 **Red**: Confidence falls below threshold (requires review)
 - ⚫ **Black**: Confidence available but no threshold for comparison
 
-### Best Practices for Assessment Configuration
+### Best Practices for Confidence Configuration
 
-1. **Enable Selectively**: Only enable assessment for critical document types to control costs
-2. **Use Granular for Complex Documents**: Leverage granular assessment for documents with many attributes
-3. **Configure Appropriate Image Dimensions**: Use original resolution for maximum accuracy
-4. **Set Deployment Parameters**: Control assessment deployment through CloudFormation parameters
-5. **Monitor Resource Usage**: Track processing time and costs when using assessment features
+1. **Turn Confidence Off Where You Do Not Need It**: `mode: "off"` turns confidence off for every document processed with the configuration profile; there is no per-class switch. To score only some document types, process the others under a separate profile (see the confidence pitfall under [Common Configuration Pitfalls and Solutions](#common-configuration-pitfalls-and-solutions))
+2. **Use Advanced (agentic) for Large Lists**: For sections that can hold more than about 400 list rows, and for very large documents, use agentic extraction — it shards both extraction and confidence assessment, and in the v0.6.16 benchmark it was the only mode that returned every row with every row confidence-scored at 1,200 rows and above (at the study's control extraction model). With Textract `TABLES` or BDA OCR it was also the cheaper mode on statements of 100 rows or more. On real-world forms Simple mode was as accurate at less than half the cost, so do not switch for forms ([config-guidance §2c](./benchmarking/config-guidance.md#2c-real-corpus-accuracy-realkie-fcc-verified-omniai-ocr-benchmark), [§3](./benchmarking/config-guidance.md#3-scaling-limits-by-document-size))
+3. **Lower `list_batch_size` for Large Lists** if a chunk under-enumerates. It is a ceiling on a derived size, so raising it cuts the inference count only when the derived size is larger (see [Large lists](#large-lists-list_batch_size))
+4. **Configure Appropriate Image Dimensions**: Use original resolution for maximum accuracy
+5. **Monitor Resource Usage**: Track processing time and costs when using confidence features
 
 ## Evaluation and Analytics
 
-### Overview
+Evaluation is documented in one place, the [Evaluation Framework](./evaluation.md)
+page. Its configuration is covered there as follows:
 
-The GenAIIDP solution includes a comprehensive evaluation framework configuration to assess the accuracy of document processing outputs by comparing them against baseline (ground truth) data.
-
-### Evaluation Configuration Parameters
-
-Set the following parameters during stack deployment:
-
-```yaml
-EvaluationBaselineBucketName:
-  Description: Existing bucket with baseline data, or leave empty to create new bucket
-```
-
-**Note:** Evaluation is now controlled via configuration file (`evaluation.enabled: true/false`) rather than stack parameters. See the [evaluation.md](./evaluation.md) documentation for details.
-
-### Evaluation Methods Configuration
-
-Configure evaluation methods for specific document classes and attributes using JSON Schema format:
-
-```yaml
-classes:
-  - $schema: "https://json-schema.org/draft/2020-12/schema"
-    $id: Invoice
-    x-aws-idp-document-type: Invoice
-    type: object
-    description: A commercial invoice
-    properties:
-      InvoiceNumber:
-        type: string
-        description: The unique identifier for the invoice
-        x-aws-idp-evaluation-method: EXACT  # Use exact string matching
-      AmountDue:
-        type: string
-        description: The total amount to be paid
-        x-aws-idp-evaluation-method: NUMERIC_EXACT  # Use numeric comparison
-      VendorName:
-        type: string
-        description: Name of the vendor
-        x-aws-idp-evaluation-method: FUZZY  # Use fuzzy matching
-        x-aws-idp-confidence-threshold: 0.8  # Minimum similarity threshold
-```
-
-### Supported Evaluation Methods
-
-The framework supports multiple comparison methods:
-
-- **Exact Match (EXACT)**: Compares values character-by-character after normalizing whitespace and punctuation
-- **Numeric Exact Match (NUMERIC_EXACT)**: Compares numeric values after normalizing formats
-- **Fuzzy Match (FUZZY)**: Allows for minor variations in formatting with configurable similarity thresholds
-- **Semantic Match (SEMANTIC)**: Evaluates meaning equivalence using embedding-based similarity
-- **List Matching (HUNGARIAN)**: Uses the Hungarian algorithm for optimal bipartite matching of lists
-- **LLM-Powered Analysis (LLM)**: Uses AI to determine functional equivalence with detailed explanations
-
-### Baseline Data Configuration
-
-#### Baseline Bucket Structure Configuration
-```
-baseline-bucket/
-├── document1.pdf.json    # Baseline for document1.pdf
-├── document2.pdf.json    # Baseline for document2.pdf
-└── subfolder/
-    └── document3.pdf.json  # Baseline for subfolder/document3.pdf
-```
-
-### Aggregate Evaluation Analytics Configuration
-
-The solution includes comprehensive analytics through a structured database:
-
-#### ReportingDatabase Configuration
-
-The evaluation framework automatically saves detailed metrics to an AWS Glue database:
-
-1. **document_evaluations**: Document-level metrics configuration
-2. **section_evaluations**: Section-level metrics configuration
-3. **attribute_evaluations**: Detailed attribute-level metrics configuration
-
-#### Data Retention Configuration
-
-```yaml
-DataRetentionInDays:
-  Type: Number
-  Default: 90
-  Description: Number of days to retain evaluation data
-```
-
-### Best Practices for Evaluation Configuration
-
-1. **Enable auto-evaluation during testing/tuning phases**
-2. **Disable auto-evaluation in production for cost efficiency**
-3. **Configure appropriate evaluation methods for each attribute type**
-4. **Set up baseline bucket structure properly**
-5. **Configure data retention policies based on compliance requirements**
+- **The baseline bucket and the `evaluation.enabled` switch**:
+  [Stack Deployment Parameters](./evaluation.md#stack-deployment-parameters) and
+  [Runtime Configuration](./evaluation.md#runtime-configuration).
+- **Evaluation methods and thresholds per field**:
+  [Attribute-Specific Evaluation Methods](./evaluation.md#attribute-specific-evaluation-methods),
+  [Supported Methods and Their Characteristics](./evaluation.md#supported-methods-and-their-characteristics)
+  and [Understanding Threshold vs Match-Threshold](./evaluation.md#understanding-threshold-vs-match-threshold).
+- **The baseline bucket's layout**:
+  [Understanding the Baseline Structure](./evaluation.md#understanding-the-baseline-structure).
+- **The ReportingDatabase tables and data retention**:
+  [Aggregate Evaluation Analytics and Reporting](./evaluation.md#aggregate-evaluation-analytics-and-reporting)
+  and [Data Retention and Partitioning](./evaluation.md#data-retention-and-partitioning).
+- **Best practices**: [Baseline Management](./evaluation.md#baseline-management),
+  [Evaluation Strategy](./evaluation.md#evaluation-strategy) and
+  [Configuration Best Practices](./evaluation.md#configuration-best-practices).
 
 ## Advanced Configuration Management
 
 ### Bedrock OCR Configuration
 
-Pattern 2 supports Amazon Bedrock LLMs (Claude, Nova) as an alternative OCR backend alongside Amazon Textract:
+Pipeline mode supports Amazon Bedrock LLMs (Claude, Nova) as an alternative OCR backend alongside Amazon Textract:
 
 ```yaml
 ocr:
-  backend: "bedrock"  # Options: "textract", "bedrock", "none"
-  model_id: "us.anthropic.claude-3-7-sonnet-20250219-v1:0"
+  backend: "bedrock"  # Options: "textract", "bedrock", "bda", "textract-insights", "none"
+  model_id: "us.anthropic.claude-sonnet-4-6"
+  max_tokens: "10000"  # output cap per page call; empty = the model's maximum
   system_prompt: "You are an expert OCR system. Extract all text from the provided image accurately, preserving layout where possible."
   task_prompt: "Extract all text from this document image. Preserve the layout, including paragraphs, tables, and formatting."
   
@@ -1484,72 +1671,81 @@ ocr:
     preprocessing: true  # Enable adaptive binarization
 ```
 
+`ocr.backend` takes one of five values:
+
+| Value | Behaviour |
+|---|---|
+| `textract` | Amazon Textract (the default) |
+| `bedrock` | LLM-based OCR through the model in `ocr.model_id`, as configured above |
+| `bda` | Amazon Bedrock Data Automation. On the table-heavy statements of the v0.6.16 benchmark it tied Textract `TABLES` and `LAYOUT` on accuracy (every row and every value right) and cost the same as `TABLES` in both extraction modes; in Advanced mode both cost well under half of `LAYOUT` ([config-guidance §2a](./benchmarking/config-guidance.md#2a-ocr-backend-extraction-mode-and-confidence-mode), [§4](./benchmarking/config-guidance.md#4-cost-and-its-run-to-run-variation-5-repeats-of-one-400-row-document)) |
+| `textract-insights` | Amazon Textract Insights standard output: Markdown with tables and layout, and every line and word with its confidence and bounding box. Available in fewer Regions; see [Amazon Textract Insights as an OCR backend](./textract-insights.md#as-an-ocr-backend-in-pipeline-mode) |
+| `none` | No text extraction; page images only |
+
+> ⚠️ **The value is not validated when the config is saved.** A misspelled
+> backend is accepted by the configuration models and by `idp-cli
+> config-validate`, and is refused only when the OCR service starts up for a
+> document, which fails that document rather than the configuration. Check the
+> spelling against the table above.
+
 #### Supported Vision-Capable Models
 
-Configure from these supported models:
+The authoritative list is the **Model** dropdown under OCR in the configuration
+editor, which is generated from the `ocr.model_id` enum in
+`patterns/unified/template.yaml`. It spans the `us.`, `eu.` and `global.`
+Claude and Nova families plus `qwen.qwen3-vl-235b-a22b`, Grok and the OpenAI
+models, and includes the `:priority` and `:flex` Nova tiers. It is not
+reproduced here, because a copy of a picklist goes stale silently — which is
+what had happened to the list this paragraph replaced.
 
-- `us.amazon.nova-lite-v1:0`
-- `us.amazon.nova-pro-v1:0`
-- `us.amazon.nova-premier-v1:0`
-- `us.amazon.nova-2-lite-v1:0`
-- `us.anthropic.claude-3-haiku-20240307-v1:0`
-- `us.anthropic.claude-haiku-4-5-20251001-v1:0`
-- `us.anthropic.claude-3-5-sonnet-20241022-v2:0`
-- `us.anthropic.claude-3-7-sonnet-20250219-v1:0`
-- `us.anthropic.claude-sonnet-4-20250514-v1:0`
-- `us.anthropic.claude-sonnet-4-20250514-v1:0:1m`
-- `us.anthropic.claude-sonnet-4-5-20250929-v1:0`
-- `us.anthropic.claude-sonnet-4-5-20250929-v1:0:1m`  
-- `us.anthropic.claude-sonnet-4-6`
-- `us.anthropic.claude-sonnet-4-6:1m`
-- `us.anthropic.claude-opus-4-20250514-v1:0`
-- `us.anthropic.claude-opus-4-1-20250805-v1:0`
-- `us.anthropic.claude-opus-4-5-20251101-v1:0`
-- `us.anthropic.claude-opus-4-6-v1`
-- `us.anthropic.claude-opus-4-6-v1:1m`
-- `eu.amazon.nova-lite-v1:0`
-- `eu.amazon.nova-pro-v1:0`
-- `eu.amazon.nova-2-lite-v1:0`
-- `eu.anthropic.claude-3-haiku-20240307-v1:0`
-- `eu.anthropic.claude-haiku-4-5-20251001-v1:0`
-- `eu.anthropic.claude-3-5-sonnet-20241022-v2:0`
-- `eu.anthropic.claude-3-7-sonnet-20250219-v1:0`
-- `eu.anthropic.claude-sonnet-4-20250514-v1:0`
-- `eu.anthropic.claude-sonnet-4-5-20250929-v1:0`
-- `eu.anthropic.claude-sonnet-4-5-20250929-v1:0:1m`
-- `eu.anthropic.claude-sonnet-4-6`
-- `eu.anthropic.claude-sonnet-4-6:1m`
-- `eu.anthropic.claude-opus-4-5-20251101-v1:0`
-- `eu.anthropic.claude-opus-4-6-v1`
-- `eu.anthropic.claude-opus-4-6-v1:1m`
-- `qwen.qwen3-vl-235b-a22b`
-- `global.amazon.nova-2-lite-v1:0`
-- `global.anthropic.claude-haiku-4-5-20251001-v1:0`
-- `global.anthropic.claude-sonnet-4-5-20250929-v1:0`
-- `global.anthropic.claude-sonnet-4-5-20250929-v1:0:1m`
-- `global.anthropic.claude-sonnet-4-6`
-- `global.anthropic.claude-sonnet-4-6:1m`
-- `global.anthropic.claude-opus-4-5-20251101-v1:0`
-- `global.anthropic.claude-opus-4-6-v1`
-- `global.anthropic.claude-opus-4-6-v1:1m`
+Commonly used choices:
+
+- `us.amazon.nova-2-lite-v1:0` — the default `ocr.model_id` (used only when the
+  backend is `bedrock`), and the one the v0.6.16 benchmark measured (below)
+- `us.amazon.nova-lite-v1:0`, `us.amazon.nova-pro-v1:0` — Amazon Nova
+- `us.anthropic.claude-haiku-4-5-20251001-v1:0`, `us.anthropic.claude-sonnet-4-6` —
+  Anthropic Claude
+- `qwen.qwen3-vl-235b-a22b` — Qwen vision-language model
+
+No benchmark in this repository compares OCR models with one another, so this list
+says nothing about which is more accurate on a given kind of document. Compare
+candidates on a sample of your own documents, and compare their per-token prices in
+`config_library/pricing.yaml`.
+
+Select `LambdaHook` instead of a model to route OCR to your own Lambda function.
 
 #### When to Configure Bedrock OCR
 
+> ⚠️ **Bedrock OCR is the one backend measured to get values wrong.** On the v0.6.16
+> benchmark (typed synthetic bank statements, the default OCR model Amazon Nova 2
+> Lite) it returned every row, but at cell accuracy **0.9956** where Textract
+> `TABLES`, Textract `LAYOUT` and BDA were all at 1.000, it got the document's
+> account number and statement period right 10 times in 14 where every other
+> configuration got 13 or 14, and it perturbed fixed-width identifiers such as
+> account numbers. It was also the cheapest Simple-mode backend: $0.3465 per
+> document against $0.5592 for Textract `TABLES`. Its OCR phase cost about $0.004
+> per page against `TABLES`' $0.015 on the v0.6.14 benchmark (the OCR phase of
+> `benchmarks/results/v0.6.14/core/summary.json`). Do not use it where identifiers
+> or amounts matter ([config-guidance §2a, finding 4](./benchmarking/config-guidance.md#2a-ocr-backend-extraction-mode-and-confidence-mode)).
+> Handwritten and low-quality documents were not measured, so the list below is
+> not a measured result.
+
 Configure Bedrock OCR for:
 - **Complex layouts** or mixed content types
-- **Handwritten or low-quality documents** where Textract struggles
+- **Handwritten or low-quality documents** where Textract struggles (not measured;
+  test on your own documents)
 - **Domain-specific documents** requiring contextual understanding
 - **Unified processing** across the entire pipeline
 - **Experimental or specialized use cases** requiring prompt customization
 
 ### Configuration Presets
 
-The IDP accelerator supports multiple configuration presets for different use cases:
-
-- **Default**: Standard processing configuration
-- **few_shot_example**: Enhanced with few-shot learning examples
-- **medical_records_summarization**: Specialized for medical document processing
-- **checkboxed_attributes_extraction**: Optimized for form processing
+The configuration presets are the directories under `config_library/unified/`.
+The `ConfigurationPreset` stack parameter takes a directory name, though it offers
+only some of them: its `AllowedValues` in `template.yaml` list which, and any other
+preset can be loaded as a custom configuration instead. List that directory for the
+current set; most presets carry a `README.md` saying what they are
+for. Few-shot examples, for instance, are demonstrated by
+`rvl-cdip-with-few-shot-examples`.
 
 ### Dynamic Configuration Updates
 
@@ -1558,15 +1754,15 @@ Configuration management features:
 - **Web UI Configuration**: Update configurations through the web interface without stack redeployment
 - **Configuration Library**: Organized preset configurations for different document types
 - **Runtime Updates**: Changes take effect immediately without code deployment
-- **Version Control**: Configuration versioning for rollback capabilities
+- **Revision History**: Every save of a configuration profile cuts a numbered [revision](./configuration-profiles.md#revision-history) you can compare and restore
 
 ### Best Practices for Configuration Management
 
 1. **Use Configuration Library**: Leverage pre-built configurations for common use cases
 2. **Test Configuration Changes**: Thoroughly validate changes before production deployment
 3. **Monitor Performance**: Track metrics after configuration updates
-4. **Version Control**: Maintain configuration versions for rollback capabilities
-5. **Environment-Specific Configs**: Use different configurations for development and production
+4. **Use Revision History for Rollback**: Restore an earlier revision of a profile rather than keeping a separately named copy per iteration
+5. **Environment-Specific Configs**: Use separate configuration profiles for development and production
 6. **OCR Backend Selection**: Choose appropriate OCR backend based on document types and requirements
 
 ## Testing and Validation
@@ -1585,7 +1781,7 @@ Configuration management features:
 
 3. **Incorporate Advanced Features**
    - Add few-shot examples
-   - Configure granular assessment
+   - Tune confidence (`list_batch_size` for large lists; consider Advanced agentic extraction)
    - Test multi-modal understanding
 
 4. **Optimize for Performance**
@@ -1631,20 +1827,54 @@ ocr:
 
 # Better - explicit OCR backend
 ocr:
-  backend: "textract"  # or "bedrock" based on requirements
+  backend: "textract"  # or "bedrock", "bda", "textract-insights" or "none"; see Bedrock OCR Configuration
 ```
 
-**Pitfall: Inappropriate Assessment Configuration**
+**Pitfall: Paying for confidence scoring you do not need**
+
+Confidence assessment costs a model call per section, so on a high-volume
+workload you may not want it. **There is no per-class switch.** The control is
+`extraction.confidence.mode`, and it applies to every document processed with the
+configuration profile:
+
 ```yaml
-# Poor - assessment enabled for all documents
-assessment:
-  # No selective configuration
-
-# Better - selective assessment
-assessment:
-  # Only enable for critical document types
-  enabled_for_classes: ["invoice", "bank_statement"]
+extraction:
+  confidence:
+    mode: separate     # default — a distinct inference scores every field
 ```
+
+```yaml
+extraction:
+  confidence:
+    mode: integrated   # the extraction inference emits confidence in one pass,
+                       # which saves the second model call
+```
+
+```yaml
+extraction:
+  confidence:
+    mode: "off"        # no confidence scoring at all, and no extra model call
+                       # quote it — bare `off` is YAML's boolean false and is rejected
+```
+
+`integrated` does not save money: in Simple mode it cost the same as `separate`,
+and in Advanced mode it cost more — about 11% more at the shipped default on a
+100-row statement, and 8.6× at the benchmark's control model over seven statements
+([config-guidance §2a, §2.1](./benchmarking/config-guidance.md#2a-ocr-backend-extraction-mode-and-confidence-mode)).
+`"off"` is the setting that saves money, when you do not need confidence. Unlike most of the settings on this page,
+`mode` *is* validated: a value other than `off`, `separate` or `integrated` is
+rejected when the config is saved. If you only need confidence on *some*
+document types, process them under a separate
+[configuration profile](./configuration.md#configuration-profiles), selected when
+the documents are uploaded, rather than trying to express it in one configuration.
+
+> ⚠️ **A key that does not exist is not reported.** There is no
+> `assessment.enabled_for_classes`, and writing one has no effect and produces no
+> warning: the pre-v0.6 top-level `assessment:` block is discarded on load apart
+> from the keys that have a current home, so an unrecognised key inside it leaves
+> nothing for the unknown-key check to see. `idp-cli config-validate` reports
+> such a config as valid, nothing appears in CloudWatch, and confidence
+> assessment stays on for every class. Set `extraction.confidence.mode` instead.
 
 ---
 
@@ -1726,14 +1956,23 @@ properties:
 
 ### Prompt Templates
 
-**Classification Template:**
+**Classification Template** (combined strategy, page granularity — under
+`strategy: split_then_classify` the equivalents are
+`classification.split_then_classify.splitting.llm.page.*` for the splitting call and
+`classification.split_then_classify.section_classification.llm.*` for section
+classification):
 ```yaml
-system_prompt: "Classification expert with domain knowledge"
-task_prompt: >-
-  <instructions>Clear classification steps</instructions>
-  <document-types>{CLASS_NAMES_AND_DESCRIPTIONS}</document-types>
-  <<CACHEPOINT>>
-  <document-content>{DOCUMENT_TEXT}</document-content>
+classification:
+  combined:
+    page:
+      system_prompt: "Classification expert with domain knowledge"
+      task_prompt: >-
+        <instructions>Clear classification steps, including when a page is a document's first page</instructions>
+        <document-types>{CLASS_NAMES_AND_DESCRIPTIONS}</document-types>
+        <output-format>{"class": "...", "document_boundary": "start or continue"}</output-format>
+        <<CACHEPOINT>>
+        <document-content>{DOCUMENT_TEXT}</document-content>
+        <document-image>{DOCUMENT_IMAGE}</document-image>
 ```
 
 **Extraction Template:**
@@ -1776,8 +2015,8 @@ ocr:
 
 classes: [Document type definitions with examples]
 classification: [Classification configuration with few-shot]
-extraction: [Extraction configuration with few-shot]
-assessment: [Assessment configuration]
+extraction: [Extraction configuration with few-shot, and confidence assessment under extraction.confidence]
+hitl: [Review Routing settings]
 evaluation: [Evaluation configuration]
 summarization: [Summarization configuration]
 pricing: [Cost calculation parameters]

@@ -7,9 +7,14 @@ query GetConfigVersions {
       createdAt
       updatedAt
       description
+      managed
+      adminOnlyWrite
+      requireLambdaHook
       bdaProjectArn
       bdaSyncStatus
       bdaLastSyncedAt
+      latestRevision
+      publishedRevision
     }
     error {
       type

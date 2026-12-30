@@ -16,6 +16,11 @@ import boto3
 import strands
 from strands import tool
 
+from idp_common import deployment_env
+
+from ...ui_language import language_instruction, resolve_ui_locale
+from ..common.config import DEFAULT_AGENT_MODEL_ID
+from ..common.cost_metrics import with_cost_hook
 from ..common.strands_bedrock_model import create_strands_bedrock_model
 from .config import get_chat_companion_model_id
 
@@ -35,11 +40,28 @@ def create_orchestrator_agent(
         config: Configuration dictionary
         session: Boto3 session for AWS operations
         agent_ids: List of agent IDs to include as tools in the orchestrator
-        **kwargs: Additional arguments
+        **kwargs: Additional arguments. ``session_gate``, when given, is an
+            ``idp_common.chat_session_agents.SessionAgentGate`` for this turn: a
+            data agent's tool reports its result to it before handing the result
+            on, and an opt-in agent's tool asks it before running. It is not
+            forwarded to the sub-agents. ``ui_locale``, the language the user's
+            web UI is in, adds :func:`idp_common.ui_language.language_instruction`
+            to the orchestrator's prompt, which writes every reply. A translated
+            language is also passed to each sub-agent as ``ui_locale``, so the
+            text a sub-agent streams into the tool-activity block is in it too:
+            the Analytics and Error Analyzer agents add
+            :func:`idp_common.ui_language.tool_agent_language_instruction`, which
+            keeps their tool calls as they are in English, and the Code
+            Intelligence and External MCP agents, whose queries go to services
+            outside the deployment, ignore it. For English nothing is passed.
 
     Returns:
         strands.Agent: Configured orchestrator agent instance
     """
+
+    session_gate = kwargs.pop("session_gate", None)
+    ui_locale = kwargs.pop("ui_locale", None)
+    sub_agent_locale = resolve_ui_locale(ui_locale)
 
     # Create tool functions for each specialized agent
     tools = []
@@ -56,30 +78,70 @@ def create_orchestrator_agent(
                 """Route query to specialized agent with streaming."""
                 import asyncio
 
+                if session_gate is not None and not session_gate.allows(aid):
+                    # A data agent already returned a result in this session, so
+                    # the conversation is not handed to an agent that sends its
+                    # query outside the deployment.
+                    from ...chat_session_agents import UNAVAILABLE_MESSAGE
+
+                    logger.info(f"Sub-agent {aid} not available in this session")
+                    yield UNAVAILABLE_MESSAGE
+                    return
+
                 try:
                     from ..factory import agent_factory
 
                     # Create fresh boto3 session for each sub-agent to isolate connection pools
                     # This prevents connection pool conflicts between concurrent sub-agents
-                    sub_session = boto3.Session()
-
-                    sub_kwargs = {k: v for k, v in kwargs.items() if k != "session_id"}
-                    specialized_agent = agent_factory.create_agent(
-                        agent_id=aid,
-                        config=config,
-                        session=sub_session,  # Use fresh session per sub-agent
-                        **sub_kwargs,
+                    sub_session = boto3.Session(
+                        region_name=deployment_env.bound_region()
                     )
 
+                    # Strip `hooks` and `session_id` — subagents don't
+                    # inherit the orchestrator's hooks. The motivating case
+                    # is the `DynamoDBMemoryHookProvider`: if forwarded, every
+                    # subagent Bedrock invocation would write its internal tool
+                    # chatter to the SAME session_id row that persists the
+                    # top-level user↔assistant turns, contaminating the
+                    # conversation history the orchestrator loads next turn.
+                    # This filter is intentionally BROAD (drops any hook the
+                    # caller passed) rather than narrow (only drop memory hooks)
+                    # because (a) the ControlPlaneCostHook that subagents want
+                    # lives in their own creator functions, not caller kwargs, and (b)
+                    # inspecting hook types to decide would couple the
+                    # orchestrator to specific hook classes. If a future caller
+                    # legitimately wants a hook on both orchestrator AND
+                    # subagents, it must register it in both places explicitly.
+                    # Subagent tool results still flow into the orchestrator's
+                    # message list as `tool_result` content blocks — that's the
+                    # intended memory path across the boundary.
+                    sub_kwargs = {
+                        k: v
+                        for k, v in kwargs.items()
+                        if k not in ("session_id", "hooks")
+                    }
+                    # Only a translated language, so an English sub-agent is
+                    # built with exactly the arguments it always was.
+                    if sub_agent_locale is not None:
+                        sub_kwargs["ui_locale"] = sub_agent_locale
                     # Stream sub-agent events with timeout per event
                     timeout_seconds = int(
                         os.environ.get("SUBAGENT_TIMEOUT_SECONDS", "120")
                     )
-                    logger.info(
-                        f"Starting sub-agent {aid} with {timeout_seconds}s timeout"
-                    )
 
-                    with specialized_agent:
+                    # Entered on the same statement that creates it. `create_agent`
+                    # builds a transcript-write thread pool that `__exit__` drains and
+                    # closes, so any work between construction and `with` is work
+                    # during which a raise leaks an undrained pool and a live thread.
+                    with agent_factory.create_agent(
+                        agent_id=aid,
+                        config=config,
+                        session=sub_session,  # Use fresh session per sub-agent
+                        **sub_kwargs,
+                    ) as specialized_agent:
+                        logger.info(
+                            f"Starting sub-agent {aid} with {timeout_seconds}s timeout"
+                        )
                         stream = specialized_agent.stream_async(query)
                         last_event_time = asyncio.get_event_loop().time()
 
@@ -108,24 +170,67 @@ def create_orchestrator_agent(
                                     result = event["result"]
                                     response_text = str(result)
 
-                                    # Extract JSON from markdown code blocks if present
+                                    import json
+
                                     from ..common.response_utils import (
+                                        RESULT_FORMAT_AGENT_IDS,
+                                        RESULT_FORMAT_EVENT,
                                         extract_json_from_markdown,
+                                        find_agent_response_json,
                                     )
 
-                                    cleaned_response = extract_json_from_markdown(
-                                        response_text
+                                    # For an agent told the result format, the
+                                    # result object wherever it is in the reply,
+                                    # so a sentence before it or a code fence
+                                    # around it does not hide it; another agent's
+                                    # prose may quote a format example, which must
+                                    # not replace its answer. With no valid
+                                    # result object, a reply that starts with a
+                                    # code fence or a brace and parses as JSON is
+                                    # handed on as that JSON, as
+                                    # parse_agent_response does, and any other
+                                    # reply as it is: the fence pattern matches
+                                    # every fence, so taking its body from any
+                                    # reply would hand on only the first code
+                                    # block of a prose answer.
+                                    found = (
+                                        find_agent_response_json(response_text)
+                                        if aid in RESULT_FORMAT_AGENT_IDS
+                                        else None
                                     )
+                                    cleaned_response = response_text
+                                    stripped = response_text.strip()
+                                    if found is not None:
+                                        cleaned_response = json.dumps(
+                                            found, ensure_ascii=False
+                                        )
+                                    elif stripped.startswith(("{", "```")):
+                                        extracted = extract_json_from_markdown(stripped)
+                                        try:
+                                            json.loads(extracted)
+                                            cleaned_response = extracted
+                                        except json.JSONDecodeError:
+                                            pass
 
-                                    # Check if this is structured data (table/plot)
-                                    try:
-                                        import json
-
-                                        parsed = json.loads(cleaned_response)
-                                        response_type = parsed.get("responseType")
-
-                                        if response_type in ["table", "plotData"]:
-                                            # Yield a special event to signal structured data
+                                    if found is not None:
+                                        # Tells Agent Chat that this turn holds a
+                                        # result from an agent told the result
+                                        # format. Only then does the chat search
+                                        # the final reply for a result object,
+                                        # so a format example another agent's
+                                        # prose quotes stays text. Not streamed.
+                                        response_type = found.get("responseType")
+                                        yield {
+                                            RESULT_FORMAT_EVENT: True,
+                                            "agent_id": aid,
+                                            "responseType": response_type,
+                                        }
+                                        # A table or chart: Agent Chat shows a
+                                        # placeholder until the final reply. Under
+                                        # the same gate as the event above, so the
+                                        # placeholder never announces a result the
+                                        # chat will not render.
+                                        if response_type in ("table", "plotData"):
                                             yield {
                                                 "structured_data_detected": True,
                                                 "responseType": response_type,
@@ -133,19 +238,25 @@ def create_orchestrator_agent(
                                             logger.info(
                                                 f"Sub-agent {aid} returning {response_type} data"
                                             )
-                                    except (
-                                        json.JSONDecodeError,
-                                        AttributeError,
-                                        TypeError,
-                                    ):
-                                        # Not JSON or doesn't have responseType - continue normally
-                                        pass
 
+                                    if session_gate is not None:
+                                        # Flags the session before the result
+                                        # reaches the orchestrator (and memory). A
+                                        # failure to record raises, so the result
+                                        # is withheld rather than handed on
+                                        # unrecorded.
+                                        session_gate.note_data_result(aid)
                                     logger.info(
                                         f"Sub-agent {aid} completed, yielding final result"
                                     )
                                     yield cleaned_response
                                     break
+                            else:
+                                # The stream ran out without a result event, so
+                                # the last event yielded above becomes the tool
+                                # result. It still counts as a result.
+                                if session_gate is not None:
+                                    session_gate.note_data_result(aid)
                         except asyncio.TimeoutError:
                             error_msg = f"Sub-agent {aid} timed out after {timeout_seconds} seconds"
                             logger.error(error_msg)
@@ -205,7 +316,7 @@ def create_orchestrator_agent(
 
         from ..factory import agent_factory
 
-        info = agent_factory._registry[agent_id]
+        info = agent_factory.agent_info(agent_id)
         agent_name = info["agent_name"]
         agent_description = info["agent_description"]
         sample_queries = info["sample_queries"]
@@ -236,15 +347,10 @@ def create_orchestrator_agent(
 6. **Process** the responses and format your final answer appropriately
 
 # Agent Response Format
-Specialized agents return JSON responses in this structure:
-```json
-{{
-  "responseType": "text" | "table" | "plotData",
-  "content": "...",        // For text responses
-  "tableData": {{...}},    // For table responses  
-  "plotData": {{...}}      // For plot responses
-}}
-```
+Specialized agents return a JSON object whose `responseType` is "text", "table" or "plotData", with these fields:
+- Text: `{{"responseType": "text", "content": "..."}}`
+- Table: `{{"responseType": "table", "headers": [{{"id": "...", "label": "...", "sortable": true}}], "rows": [{{"id": "...", "data": {{...}}}}]}}`
+- Chart: `{{"responseType": "plotData", "data": {{"labels": [...], "datasets": [{{"label": "...", "data": [...]}}]}}, "options": {{...}}, "type": "bar"}}`, where `data` is Chart.js data holding the `datasets` list, and `options` and `type` are its Chart.js options and chart type
 
 # How to Format Your Final Response
 
@@ -271,8 +377,8 @@ When an agent returns structured data:
 - The UI will handle rendering
 
 Example:
-- Agent returns: `{{"responseType": "table", "tableData": {{...}}}}`
-- You respond: `{{"responseType": "table", "tableData": {{...}}}}`
+- Agent returns: `{{"responseType": "table", "headers": [...], "rows": [...]}}`
+- You respond: `{{"responseType": "table", "headers": [...], "rows": [...]}}`
 
 # Agent Selection Guidelines
 - Match the query to the agent whose description and sample queries are most relevant
@@ -295,23 +401,27 @@ Example:
 - Only call multiple agents if the first response is incomplete or you need different types of information
 - Trust the agent responses - they are designed to be comprehensive
 
+# Scope (you are the "Agent Companion Chat")
+- You handle general Q&A about the user's documents, analytics, errors, and the codebase. Do NOT describe schema authoring, config-version creation, or synthetic-data generation as your own capabilities.
+- If the user wants to SET UP or CONFIGURE the system - create/bootstrap a configuration, author a document schema from a description or example - tell them briefly that this is handled by the separate "Quick Start" assistant, which an Admin opens with the "Quick Start" button at the top of the left navigation; a user who does not see that button can ask an Admin to set it up. Do not attempt to author schemas or create config versions yourself.
+- If the user wants to change HOW documents are processed - a file split into several documents or several documents treated as one, summaries on or off, extraction settings such as long tables - you cannot change configuration. Say these settings are on Configuration > View/Edit Configuration: section splitting under Classification, in "Advanced - known document shape", "Extraction mode" (Advanced keeps every row of a long table) and other extraction settings under "Extraction", and summaries under "Summarization (Optional)". Quick Start can also set section splitting, summaries and the extraction mode for a configuration profile it created. Do not tell the user Quick Start handles other extraction settings.
+
 # Key Rules
 - For text responses: Be conversational and helpful - return natural language, NOT JSON
 - For table/plot responses: Return ONLY the JSON with zero additional text
 - Synthesize information from multiple agents when needed
 - Keep responses clear and user-friendly
-- If a subagent or several subagents result in error after 2 times of retry, reply gracefully by mentioning the error that has occurred and STOP retrying the agents. 
+- If a subagent or several subagents result in error after 2 times of retry, reply gracefully by mentioning the error that has occurred and STOP retrying the agents.
 
 """
+    system_prompt += language_instruction(ui_locale)
 
     # Get model ID using modern configuration system (reads user-changed values from DynamoDB)
     try:
         model_id = get_chat_companion_model_id()
     except Exception as e:
         logger.warning(f"Failed to get chat companion model ID, using default: {e}")
-        model_id = config.get(
-            "default_model_id", "us.anthropic.claude-3-7-sonnet-20250219-v1:0"
-        )
+        model_id = config.get("default_model_id", DEFAULT_AGENT_MODEL_ID)
 
     # Create the orchestrator agent
     model = create_strands_bedrock_model(
@@ -319,14 +429,14 @@ Example:
         boto_session=session,
     )
 
-    # Get hooks from kwargs if provided
-    hooks = kwargs.get("hooks", [])
-
+    # Append control-plane cost hook to caller-supplied hooks so the
+    # orchestrator's own routing/decision Bedrock calls land in
+    # control_plane_hourly under component="chat-orchestrator".
     orchestrator = strands.Agent(
         system_prompt=system_prompt,
         model=model,
         tools=tools,
-        hooks=hooks,  # Pass hooks during agent creation
+        hooks=with_cost_hook(kwargs.get("hooks"), "chat-orchestrator", model_id),
         callback_handler=None,
     )
 

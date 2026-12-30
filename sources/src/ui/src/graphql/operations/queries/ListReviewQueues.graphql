@@ -1,0 +1,32 @@
+query ListReviewQueues($limit: Int, $nextToken: String) {
+  listReviewQueues(limit: $limit, nextToken: $nextToken) {
+    items {
+      id
+      name
+      description
+      priority
+      checklist
+      rejectReasons
+      releaseReasons
+      acceptedReasons {
+        key
+        label
+        target
+      }
+      reroutedReasons {
+        key
+        label
+        target
+      }
+      timeLimitMinutes
+      eligibleAnnotators
+      isDefaultQueue
+      enabled
+      version
+      questionnaire
+      extractedData
+      documentPages
+    }
+    nextToken
+  }
+}

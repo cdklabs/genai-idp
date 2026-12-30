@@ -1,33 +1,128 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
 
-# Specifies models available in GovCloud. All other settings are currently
-# inherited from system defaults.
+# Pins the Bedrock models used by the GovCloud lending preset.
+#
+# Claude Sonnet 5.5 and Claude Haiku 5.5 GovCloud inference profiles both
+# responded to Bedrock Runtime Converse in us-gov-west-1 on 2026-12-02.
+# With a synthetic prompt and a default cachePoint, both reported 20,802
+# cache-write tokens on the first request and 20,802 cache-read tokens on
+# an identical second request. Confirm a live Converse call for each new
+# profile before adding it to this preset.
 
-use_bda: false
+use_aws_blueprints: false
 
-notes: "Lending package sample - processes payslips, driver licenses, bank checks, bank statements, W2s, and insurance applications - Pipeline mode (Bedrock LLM) - GovCloud. Set use_bda: true to use BDA mode instead."
+notes: "Lending package sample - processes payslips, driver licenses, bank checks, bank statements, W2s, and insurance applications - Pipeline mode (Bedrock LLM) - GovCloud. Set use_aws_blueprints: true to use Blueprint mode instead."
+
+# Every model-bearing setting below is pinned, including ones for features that
+# are off by default, because a setting this preset leaves out inherits the
+# system default, and the system defaults name commercial cross-region profiles
+# (us.*, global.*) that do not exist in GovCloud. The deploy-time model swap in
+# update_configuration treats a us-gov-* region as "us" and rewrites nothing for
+# it, so this file is the only place those values are corrected. The one
+# setting left at a commercial default is discovery.multi_document's
+# embedding_model_id; see the note there.
+# lib/idp_common_pkg/tests/unit/config/test_govcloud_preset_models.py merges
+# this preset with the system defaults and fails on any model value outside
+# its GOVCLOUD_ALLOWED_MODELS (the models listed in this preset's
+# README, each admitted under the rule at the top of this file).
+
+ocr:
+  # The backend stays the default, textract. model_id is read only when
+  # ocr.backend is set to bedrock; the system default
+  # (us.amazon.nova-2-lite-v1:0) is not available in GovCloud.
+  model_id: us-gov.anthropic.claude-haiku-5-5
 
 classification:
-  model: amazon.nova-pro-v1:0
+  combined:
+    llm:
+      model: us-gov.anthropic.claude-sonnet-5-5
+      max_tokens: '4096'
+  split_then_classify:
+    splitting:
+      llm:
+        model: us-gov.anthropic.claude-sonnet-5-5
+        max_tokens: '4096'
+    section_classification:
+      llm:
+        model: us-gov.anthropic.claude-sonnet-5-5
+        max_tokens: '4096'
 extraction:
-  model: amazon.nova-pro-v1:0
+  model: us-gov.anthropic.claude-haiku-5-5
+  # v0.6: confidence scoring settings (was the top-level `assessment` block —
+  # GovCloud pins a GovCloud-available assessment model).
+  confidence:
+    model: us-gov.anthropic.claude-haiku-5-5
+    # Self-healing escalation model (escalation_enabled defaults to true in
+    # base-confidence.yaml) — used when the confidence model leaves rows unscored
+    # after hitting its output cap. The system default
+    # (us.anthropic.claude-sonnet-5:1m) is invalid in GovCloud.
+    escalation_model: us-gov.anthropic.claude-haiku-5-5
+  # Schema-validation re-extraction model, used when
+  # extraction.validation.fail_action is escalate. The system default
+  # (us.anthropic.claude-sonnet-5:1m) is not available in GovCloud.
+  validation:
+    escalation_model: us-gov.anthropic.claude-haiku-5-5
 summarization:
-  model: anthropic.claude-3-7-sonnet-20250219-v1:0
-assessment:
-  model: amazon.nova-lite-v1:0
+  model: us-gov.anthropic.claude-haiku-5-5
+chat:
+  # GovCloud: Claude models are invoked through the us-gov. cross-region
+  # inference profile; the bare anthropic.* id does not support on-demand
+  # throughput in GovCloud.
+  model: us-gov.anthropic.claude-haiku-5-5
 evaluation:
-  model: anthropic.claude-3-7-sonnet-20250219-v1:0
+  # The actual model field consumed by the LLM-based semantic comparator is
+  # evaluation.llm_method.model (see idp_common/evaluation/service.py) — a
+  # top-level evaluation.model key is NOT read anywhere and silently does
+  # nothing. Verified live: system default (us.amazon.nova-2-lite-v1:0) is
+  # invalid in GovCloud (ValidationException).
+  llm_method:
+    model: us-gov.anthropic.claude-haiku-5-5
+    # Within Claude Haiku 5.5's 128000-token maximum output. The system default
+    # caps evaluation at 10000 for Nova 2 Lite, which is not this preset's
+    # model. Written as a number rather than
+    # empty: an empty value is stored as null, which older releases reject when
+    # a stack update rolls back.
+    max_tokens: '64000'
 discovery:
   with_ground_truth:
-    model_id: amazon.nova-pro-v1:0
+    model_id: us-gov.anthropic.claude-haiku-5-5
   without_ground_truth:
-    model_id: amazon.nova-pro-v1:0
+    model_id: us-gov.anthropic.claude-haiku-5-5
+  # Multi-page document splitting (Claude, text-only).
+  auto_split:
+    model_id: us-gov.anthropic.claude-haiku-5-5
+  # Multi-Doc Discovery clustering (src/lambda/multi_doc_discovery). Only
+  # analysis_model_id (Claude, text) is fixed here — embedding_model_id has NO
+  # working substitute: neither the system default (cohere.embed-v4) nor its
+  # documented fallback (amazon.titan-embed-image-v1, a multimodal/image
+  # embedding model) exists in the us-gov-west-1 model catalog as of
+  # 2026-07-17 (only amazon.titan-embed-text-v2:0, text-only, is offered).
+  # Multi-Doc Discovery's embedding step will fail in GovCloud until AWS adds
+  # a multimodal embedding model there or this feature is reworked to use a
+  # text-only embedding path.
+  #
+  # embedding_model_id is therefore deliberately NOT set here, and the merged
+  # configuration still carries the system default (us.cohere.embed-v4:0).
+  # multi_document has no enable flag to turn off — the feature runs only when
+  # a user starts Multi-Doc Discovery — so this is a known residual rather than
+  # a guess at an ID. lib/idp_common_pkg/tests/unit/config/
+  # test_govcloud_preset_models.py names it as the one model value it excuses
+  # (GOVCLOUD_UNAVAILABLE_MODEL_EXEMPT), and fails when the value changes so
+  # the excuse is re-read.
+  multi_document:
+    analysis_model_id: us-gov.anthropic.claude-haiku-5-5
+  # Rule Discovery (extracting business rules from policy documents). The
+  # system default (global.anthropic.claude-sonnet-4-6) doesn't exist as a
+  # foundation model in the GovCloud catalog at all (ValidationException,
+  # even without the global. prefix).
+  rules:
+    model: us-gov.anthropic.claude-haiku-5-5
 agents:
   error_analyzer:
-    model_id: anthropic.claude-3-7-sonnet-20250219-v1:0
+    model_id: us-gov.anthropic.claude-haiku-5-5
   chat_companion:
-    model_id: anthropic.claude-3-7-sonnet-20250219-v1:0
+    model_id: us-gov.anthropic.claude-haiku-5-5
 
 classes:
   - $schema: https://json-schema.org/draft/2020-12/schema
@@ -121,7 +216,7 @@ classes:
           indicating when the earning  period started for the compensation
           shown.
         type: string
-        x-aws-idp-evaluation-method: EXACT
+        x-aws-idp-evaluation-method: DATE
       FederalTaxes:
         description: >-
           List of federal tax withholdings showing different types of federal
@@ -164,14 +259,14 @@ classes:
           The ending date of the pay period covered by this payslip, indicating
           when the earning  period ended for the compensation shown.
         type: string
-        x-aws-idp-evaluation-method: EXACT
+        x-aws-idp-evaluation-method: DATE
       PayDate:
         format: date
         description: >-
           The actual date when the employee was paid, representing when the
           compensation was issued  or deposited.
         type: string
-        x-aws-idp-evaluation-method: EXACT
+        x-aws-idp-evaluation-method: DATE
       currency:
         type: string
         description: >-
@@ -212,8 +307,12 @@ classes:
       EmployeeNumber:
         type: string
         description: >-
-          The unique identifier assigned to the employee by the employer for
-          payroll and  administrative purposes.
+          The employer's unique identifier for the employee. Also labelled 'Employee
+          No.', 'Emp #', 'Employee ID' or 'File No.'. On ADP-style earnings statements
+          the header row reads 'CO. FILE DEPT. CLOCK NUMBER' and the employee number is
+          the value in the FILE column (the second of the five codes) - not the CLOCK
+          value (the employee's clock/badge number) and not the NUMBER value (the check
+          or advice number).
         x-aws-idp-evaluation-method: EXACT
       RegularHourlyRate:
         type: number
@@ -252,8 +351,11 @@ classes:
       PayrollNumber:
         type: string
         description: >-
-          The payroll batch or sequence number for this pay period, used for
-          payroll processing  identification and tracking.
+          The payroll check, advice or voucher number that identifies this specific
+          payment. Also labelled 'Check No.', 'Advice No.', 'Voucher No.' or 'Payroll
+          No.'. On ADP-style earnings statements it is the value in the NUMBER column
+          (the fifth of the five codes in the 'CO. FILE DEPT. CLOCK NUMBER' header row),
+          typically zero-padded.
         x-aws-idp-evaluation-method: EXACT
       YTDStateTax:
         description: >-
@@ -302,38 +404,40 @@ classes:
       Address:
         type: object
         description: >-
-          The complete business address of the employing company, including
-          street address,  city, state, and postal code information.
+          The complete address of the license holder, including street address,
+          city, state, and postal code information.
         properties:
           City:
             type: string
-            description: The city portion of the company's business address.
+            description: >-
+              The city portion of the license holder's address.
             x-aws-idp-evaluation-method: EXACT
           Line1:
             type: string
             description: >-
-              The primary street address line of the company's business
-              location.
+              The primary street address line of the license holder's address.
             x-aws-idp-evaluation-method: EXACT
           State:
             type: string
-            description: The state or province portion of the company's business address.
+            description: >-
+              The state or province portion of the license holder's address.
             x-aws-idp-evaluation-method: EXACT
           ZipCode:
             type: string
-            description: The postal code portion of the company's business address.
+            description: >-
+              The postal code portion of the license holder's address.
             x-aws-idp-evaluation-method: EXACT
           Line2:
             type: string
             description: >-
-              The secondary address line for the company, such as suite or floor
-              number.
+              The secondary address line of the license holder's address, such
+              as an apartment or unit number.
             x-aws-idp-evaluation-method: EXACT
       EmployeeName:
         type: object
         description: >-
-          The complete name information of the employee, including first name,
-          middle name,  last name, and any suffix.
+          The complete name of the license holder, including first name, middle
+          name, last name, and any suffix.
         properties:
           SuffixName:
             type: string
@@ -341,15 +445,18 @@ classes:
             x-aws-idp-evaluation-method: EXACT
           LastName:
             type: string
-            description: The family name or surname of the employee.
+            description: >-
+              The family name or surname of the license holder.
             x-aws-idp-evaluation-method: EXACT
           MiddleName:
             type: string
-            description: The middle name or initial of the employee.
+            description: >-
+              The middle name or initial of the license holder.
             x-aws-idp-evaluation-method: EXACT
           FirstName:
             type: string
-            description: The given name of the employee.
+            description: >-
+              The given name of the license holder.
             x-aws-idp-evaluation-method: EXACT
       PERSONAL_DETAILS:
         type: object
@@ -367,8 +474,8 @@ classes:
           HEIGHT:
             type: string
             description: >-
-              The physical height of the license holder, often in feet-inches
-              format like '5-10'.
+              The physical height of the license holder, in feet and inches as
+              printed on the license, for example 5'11".
             x-aws-idp-evaluation-method: EXACT
           WEIGHT:
             type: string
@@ -420,7 +527,7 @@ classes:
           The date when the driver's license expires and requires renewal,
           typically in  YYYY-MM-DD format indicating when the license becomes
           invalid.
-        x-aws-idp-evaluation-method: EXACT
+        x-aws-idp-evaluation-method: DATE
       ENDORSEMENTS:
         description: >-
           List of special driving endorsements or certifications held by the
@@ -470,14 +577,14 @@ classes:
         description: >-
           The birth date of the license holder in YYYY-MM-DD format, used for
           age verification  and identification purposes.
-        x-aws-idp-evaluation-method: EXACT
+        x-aws-idp-evaluation-method: DATE
       DATE_OF_ISSUE:
         type: string
         description: >-
           The date when the driver's license was originally issued by the state
           authority,  typically in YYYY-MM-DD format showing the license
           creation date.
-        x-aws-idp-evaluation-method: EXACT
+        x-aws-idp-evaluation-method: DATE
       COUNTY:
         type: string
         description: >-
@@ -500,7 +607,7 @@ classes:
           The date when the check was written, typically handwritten or printed
           in the  date field of the check.
         type: string
-        x-aws-idp-evaluation-method: EXACT
+        x-aws-idp-evaluation-method: DATE
       dollar_amount:
         type: number
         description: >-
@@ -567,32 +674,34 @@ classes:
       Address:
         type: object
         description: >-
-          The complete business address of the employing company, including
-          street address,  city, state, and postal code information.
+          The complete address of the account holder, including street address,
+          city, state, and postal code information.
         properties:
           City:
             type: string
-            description: The city portion of the company's business address.
+            description: >-
+              The city portion of the account holder's address.
             x-aws-idp-evaluation-method: EXACT
           Line1:
             type: string
             description: >-
-              The primary street address line of the company's business
-              location.
+              The primary street address line of the account holder's address.
             x-aws-idp-evaluation-method: EXACT
           State:
             type: string
-            description: The state or province portion of the company's business address.
+            description: >-
+              The state or province portion of the account holder's address.
             x-aws-idp-evaluation-method: EXACT
           ZipCode:
             type: string
-            description: The postal code portion of the company's business address.
+            description: >-
+              The postal code portion of the account holder's address.
             x-aws-idp-evaluation-method: EXACT
           Line2:
             type: string
             description: >-
-              The secondary address line for the company, such as suite or floor
-              number.
+              The secondary address line of the account holder's address, such
+              as an apartment or unit number.
             x-aws-idp-evaluation-method: EXACT
       account_summaryItem:
         type: object
@@ -613,7 +722,7 @@ classes:
           date:
             type: string
             description: The date when the transaction occurred.
-            x-aws-idp-evaluation-method: EXACT
+            x-aws-idp-evaluation-method: DATE
           description:
             type: string
             description: Description of the transaction or merchant information.
@@ -668,17 +777,19 @@ classes:
       statement_end_date:
         format: date
         description: >-
-          The ending date of the statement period in MM/DD/YYYY format,
-          indicating when  the reporting period concluded.
+          The ending date of the statement period, in ISO-8601 format
+          (YYYY-MM-DD) to match this field's `format: date`, indicating when
+          the reporting period concluded.
         type: string
-        x-aws-idp-evaluation-method: EXACT
+        x-aws-idp-evaluation-method: DATE
       statement_start_date:
         format: date
         description: >-
-          The beginning date of the statement period in MM/DD/YYYY format,
-          indicating  when the reporting period began.
+          The beginning date of the statement period, in ISO-8601 format
+          (YYYY-MM-DD) to match this field's `format: date`, indicating when
+          the reporting period began.
         type: string
-        x-aws-idp-evaluation-method: EXACT
+        x-aws-idp-evaluation-method: DATE
       account_holder_name:
         type: string
         description: >-
@@ -1024,7 +1135,7 @@ classes:
           Date of Birth:
             type: string
             description: The birth date of the co-applicant.
-            x-aws-idp-evaluation-method: EXACT
+            x-aws-idp-evaluation-method: DATE
           Gender:
             type: string
             description: The gender of the co-applicant.
@@ -1103,7 +1214,7 @@ classes:
           Date of Birth:
             type: string
             description: The birth date of the primary applicant.
-            x-aws-idp-evaluation-method: EXACT
+            x-aws-idp-evaluation-method: DATE
           Years with Prior Property Company:
             type: string
             description: >-
@@ -1123,7 +1234,7 @@ classes:
         description: >-
           The date when the insurance policy expires and requires renewal,
           indicating when  coverage will terminate if not renewed.
-        x-aws-idp-evaluation-method: EXACT
+        x-aws-idp-evaluation-method: DATE
       Purchase Date and Time:
         type: string
         description: >-
@@ -1185,7 +1296,7 @@ classes:
         description: >-
           The date when the insurance coverage begins and becomes active,
           marking the  start of the policy period.
-        x-aws-idp-evaluation-method: EXACT
+        x-aws-idp-evaluation-method: DATE
       Primary Email:
         type: string
         description: >-
@@ -1202,3 +1313,10 @@ classes:
     $id: Homeowners-Insurance-Application
 rule_validation:
   enabled: false
+  # Off in this preset, but pinned for when it is turned on: both stages
+  # default to us.anthropic.claude-sonnet-4-6, which is not available in
+  # GovCloud.
+  fact_extraction:
+    model: us-gov.anthropic.claude-haiku-5-5
+  rule_validation_orchestrator:
+    model: us-gov.anthropic.claude-haiku-5-5
