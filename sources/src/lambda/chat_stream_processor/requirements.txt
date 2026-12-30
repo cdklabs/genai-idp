@@ -1,0 +1,10 @@
+../../../lib/idp_common_pkg[agents,dmn,docs_service,image]
+# Thin ASGI web stack for the Lambda Web Adapter streaming endpoint. idp_common
+# carries the extras of both processor functions (agents for the agent chat).
+fastapi>=0.115.0
+uvicorn>=0.30.0
+
+# Match the processor functions' boto3 pin so converse_stream accepts the
+# serviceTier parameter (see chat_with_document_processor/requirements.txt).
+boto3>=1.42.0
+botocore>=1.42.0

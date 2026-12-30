@@ -1,0 +1,1256 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  VPC Interface and Gateway Endpoints for an IDP private-network deployment
+  (ApiGatewayVisibility=PRIVATE). Run scripts/check-vpc-endpoints.sh first to
+  detect pre-existing endpoints and generate the exact deploy command. Deploy
+  AFTER the IDP stack.
+
+Parameters:
+  VpcId:
+    Type: String
+    Description: VPC ID where the IDP application is deployed.
+
+  SubnetIds:
+    Type: CommaDelimitedList
+    Description: >-
+      Comma-separated subnet IDs for the VPC Interface Endpoints.
+      Must match the LambdaSubnetIds used in the IDP application stack.
+
+  LambdaSecurityGroupId:
+    Type: String
+    Description: >-
+      Security Group ID exported from the IDP stack Output "LambdaVpcSecurityGroupId".
+      This SG is attached to all Lambda functions; endpoints allow inbound HTTPS from it.
+
+  # No Default, on purpose: a fresh deploy and an update of a stack that predates
+  # this parameter need different answers, and a default would give one of them the
+  # wrong one silently. See LambdaToVpcEndpointsEgress below.
+  LambdaSecurityGroupEgressRule:
+    Type: String
+    AllowedValues: ["none", "https-to-endpoints"]
+    Description: >-
+      Required. "none" leaves LambdaSecurityGroupId unchanged; choose it when the
+      group already allows outbound HTTPS, as the group the IDP stack creates and a
+      group with the default allow-all rule both do. "https-to-endpoints" adds an
+      outbound HTTPS rule to the endpoint security group; CloudFormation then
+      removes the group's default allow-all outbound rules if it has them, and
+      deleting this stack removes the rule. A stack created before this parameter
+      existed already has that rule: choose "https-to-endpoints" to keep it,
+      because "none" deletes it and can leave the group with no outbound rule.
+      check-vpc-endpoints.sh and deploy-vpc-endpoints.py choose for you.
+
+  RouteTableIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >-
+      (Optional) Comma-separated route table IDs for the private subnets.
+      When provided, free S3 and DynamoDB Gateway endpoints are created.
+      Leave empty to skip Gateway endpoints.
+
+  IDPStackName:
+    Type: String
+    Description: Name of the IDP application CloudFormation stack (used for tagging).
+
+  EnvironmentTag:
+    Type: String
+    Default: "private"
+    Description: Value for the Environment tag applied to all resources.
+
+  VpcCidr:
+    Type: String
+    Description: >-
+      Primary CIDR block of the VPC (e.g. 10.1.0.0/16).
+      Added to the VPC endpoint security group so that browsers running
+      inside the VPC (WorkSpaces, VPN clients, bastions) can reach the
+      execute-api and other Interface Endpoints directly on port 443.
+      Auto-detected by deploy-vpc-endpoints.py if not supplied manually.
+
+  # ----------------------------------------------------------
+  # Per-endpoint creation flags. scripts/vpc_endpoint_inventory.yaml is the
+  # maintained list of every service the function code calls and how each is
+  # reached; scripts/tests/test_vpc_endpoint_inventory.py checks this template
+  # against it.
+  #
+  # On by default:
+  #   execute-api (the private API Gateway REST API the Web UI calls - and, when
+  #     WebUIHosting=APIGateway, the UI itself; this is what a private deployment
+  #     is unreachable without),
+  #   sqs, states, kms, logs,
+  #   bedrock-runtime, ssm (Lambda->SSM Parameter Store calls),
+  #   secretsmanager, lambda, events, athena,
+  #   cloudformation (the image bootstrap's preflight: stack status, ListImports),
+  #   ecr.api (the image bootstrap writes the release's images into the stack's
+  #     ECR repository through ECR's layer-upload API; ecr.dkr is not used, and
+  #     Lambda pulls each function's image outside the VPC),
+  #   textract (OCR pattern - ocr/service.py calls Textract API),
+  #   sts (BDA pattern - bda/bda_service.py and bda/blueprint_optimizer.py call STS for AssumeRole),
+  #   monitoring (CloudWatch - workflow_tracker publishes metrics, dashboard_merger manages dashboards)
+  #
+  # NOT required: appsync-api and appsync. AWS AppSync has been removed from the
+  # solution - no template creates an AppSync API - and the two Create*AppSync*
+  # flags below default to "false" for that reason. They exist only so an older
+  # parameter file keeps working; do not turn them on for a new deployment.
+  #
+  # REQUIRED only for SSM Session Manager testing bastion (2 endpoints):
+  #   ssmmessages  - SSM Session Manager port-forwarding channel
+  #   ec2messages  - SSM agent <-> SSM service communication
+  #   (If you are accessing the UI via VPN/Direct Connect in production,
+  #    you do NOT need ssmmessages or ec2messages.)
+  #
+  # NOTE: Cognito endpoints (cognito-idp, cognito-identity) are NOT included.
+  # AWS blocks PrivateLink when the User Pool has a domain configured.
+  # Cognito auth traffic must flow through the NAT gateway. The inventory lists
+  # every other service with no usable endpoint under needs_egress.
+  #
+  # Set any flag to "false" if the endpoint already exists in the VPC.
+  # Use scripts/check-vpc-endpoints.sh to auto-detect and generate the correct deploy command.
+  # ----------------------------------------------------------
+
+  CreateExecuteApiEndpoint:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the execute-api Interface endpoint. Required when the IDP stack is
+      deployed with ApiGatewayVisibility=PRIVATE (the private REST API - which
+      also serves the Web UI when WebUIHosting=APIGateway - is reachable only via
+      this endpoint). Set to "false" if it already exists.
+
+  CreateAppSyncApiEndpoint:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      DEPRECATED (AppSync removed; the UI/API transport is now a REST API - see
+      CreateExecuteApiEndpoint). Left for backward compatibility; defaults off.
+
+  CreateAppSyncControlEndpoint:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      DEPRECATED (AppSync removed). Left for backward compatibility; defaults off.
+
+  CreateSqsEndpoint:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the sqs Interface endpoint. Set to "false" if already exists.
+
+  CreateStatesEndpoint:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the states (Step Functions) Interface endpoint. Set to "false" if already exists.
+
+  CreateKmsEndpoint:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the kms Interface endpoint. Set to "false" if already exists.
+
+  CreateLogsEndpoint:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the logs (CloudWatch Logs) Interface endpoint. Set to "false" if already exists.
+
+  CreateBedrockRuntimeEndpoint:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the bedrock-runtime Interface endpoint. Set to "false" if already exists.
+
+  CreateSsmEndpoint:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the ssm Interface endpoint. Set to "false" if already exists.
+
+  CreateSsmMessagesEndpoint:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the ssmmessages Interface endpoint. Required for SSM Session Manager port forwarding. Set to "false" if already exists.
+
+  CreateEc2MessagesEndpoint:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the ec2messages Interface endpoint. Required for SSM Session Manager. Set to "false" if already exists.
+
+  CreateSecretsManagerEndpoint:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the secretsmanager Interface endpoint. Set to "false" if already exists.
+
+  CreateLambdaEndpoint:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the lambda Interface endpoint. Set to "false" if already exists.
+
+  CreateCloudFormationEndpoint:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the cloudformation Interface endpoint (the image bootstrap's preflight reads the stack status and the importers of changing exports). Set to "false" if already exists.
+
+  CreateEcrApiEndpoint:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the ecr.api Interface endpoint (the image bootstrap writes the release's images into the stack's ECR repository through ECR's layer-upload API on every create and update). Set to "false" if already exists.
+
+  CreateEventsEndpoint:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the events (EventBridge) Interface endpoint. Set to "false" if already exists.
+
+  CreateAthenaEndpoint:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the athena Interface endpoint. Set to "false" if already exists.
+
+  CreateTextractEndpoint:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the textract Interface endpoint. Required for OCR pattern Lambda functions
+      that call the Textract API (ocr/service.py). Set to "false" if already exists.
+
+  CreateStsEndpoint:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the sts Interface endpoint. Required for BDA pattern Lambda functions
+      that call STS AssumeRole (bda/bda_service.py, bda/blueprint_optimizer.py).
+      Set to "false" if already exists.
+
+  CreateMonitoringEndpoint:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the monitoring (CloudWatch Metrics) Interface endpoint. Required for
+      workflow_tracker Lambda (publishes custom metrics via put_metric_data) and
+      dashboard_merger Lambda (manages CloudWatch dashboards).
+      Set to "false" if already exists.
+
+  # ----------------------------------------------------------
+  # Optional endpoints (all default "false"). Turn one on when the
+  # feature that calls the service runs inside the VPC without an egress route.
+  # scripts/vpc_endpoint_inventory.yaml lists which functions call each one.
+  # ----------------------------------------------------------
+
+  CreateGlueEndpoint:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the glue Interface endpoint. Off by default; needed when this runs in
+      the VPC without egress: Reporting catalog partitions and data-mart rollup.
+      See scripts/vpc_endpoint_inventory.yaml.
+
+  CreateSnsEndpoint:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the sns Interface endpoint. Off by default; needed when this runs in
+      the VPC without egress: Alert notifications (workflow failures, queue
+      alarms, circuit breaker). See scripts/vpc_endpoint_inventory.yaml.
+
+  CreateServiceQuotasEndpoint:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the servicequotas Interface endpoint. Off by default; needed when
+      this runs in the VPC without egress: The capacity view and its alerts. See
+      scripts/vpc_endpoint_inventory.yaml.
+
+  CreateTaggingEndpoint:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the tagging Interface endpoint. Off by default; needed when this runs
+      in the VPC without egress: Resource discovery by tag in the data-mart
+      rollup. See scripts/vpc_endpoint_inventory.yaml.
+
+  CreateBedrockDataAutomationEndpoint:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the bedrock-data-automation Interface endpoint. Off by default;
+      needed when this runs in the VPC without egress: The deploy-time Bedrock
+      Data Automation OCR project and Blueprint mode project management. See
+      scripts/vpc_endpoint_inventory.yaml.
+
+  CreateBedrockDataAutomationRuntimeEndpoint:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the bedrock-data-automation-runtime Interface endpoint. Off by
+      default; needed when this runs in the VPC without egress: Blueprint mode on
+      Bedrock Data Automation and the bda OCR backend. See
+      scripts/vpc_endpoint_inventory.yaml.
+
+  CreateBedrockEndpoint:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the bedrock Interface endpoint. Off by default; needed when this runs
+      in the VPC without egress: Bedrock control plane (inference profile lookups,
+      model fine-tuning). See scripts/vpc_endpoint_inventory.yaml.
+
+  CreateBedrockAgentEndpoint:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the bedrock-agent Interface endpoint. Off by default; needed when
+      this runs in the VPC without egress: Document knowledge base ingestion
+      (optional knowledge base stack). See scripts/vpc_endpoint_inventory.yaml.
+
+  CreateBedrockAgentRuntimeEndpoint:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the bedrock-agent-runtime Interface endpoint. Off by default; needed
+      when this runs in the VPC without egress: Document knowledge base queries.
+      See scripts/vpc_endpoint_inventory.yaml.
+
+  CreateBedrockAgentCoreControlEndpoint:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the bedrock-agentcore-control Interface endpoint. Off by default;
+      needed when this runs in the VPC without egress: AgentCore gateway and MCP
+      credential provider management. See scripts/vpc_endpoint_inventory.yaml.
+
+  CreateBedrockAgentCoreEndpoint:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the bedrock-agentcore Interface endpoint. Off by default; needed when
+      this runs in the VPC without egress: AgentCore Code Interpreter sessions for
+      the analytics agent. See scripts/vpc_endpoint_inventory.yaml.
+
+  CreateRdsDataEndpoint:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the rds-data Interface endpoint. Off by default; needed when this
+      runs in the VPC without egress: Aurora vector store index setup (optional
+      knowledge base stack). See scripts/vpc_endpoint_inventory.yaml.
+
+  CreateSageMakerRuntimeEndpoint:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the sagemaker.runtime Interface endpoint. Off by default; needed when
+      this runs in the VPC without egress: Classification through a SageMaker
+      endpoint you configure. See scripts/vpc_endpoint_inventory.yaml.
+
+  CreateWafv2Endpoint:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the wafv2 Interface endpoint. Off by default; needed when this runs
+      in the VPC without egress: Updating the WAF IP set with the published Lambda
+      service IP ranges (deploy time). See scripts/vpc_endpoint_inventory.yaml.
+
+  CreateXrayEndpoint:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the xray Interface endpoint. Off by default; needed when this runs in
+      the VPC without egress: Trace lookups by the error analyzer agent and
+      monitoring. See scripts/vpc_endpoint_inventory.yaml.
+
+  CreateS3VectorsEndpoint:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create the s3vectors Interface endpoint. Off by default; needed when this
+      runs in the VPC without egress: S3 Vectors index management (optional
+      knowledge base stack). See scripts/vpc_endpoint_inventory.yaml.
+
+Conditions:
+  AddLambdaEgressRule: !Equals [ !Ref LambdaSecurityGroupEgressRule, "https-to-endpoints" ]
+  CreateGatewayEndpoints: !Not
+    - !Equals [ !Join [ "", !Ref RouteTableIds ], "" ]
+  ShouldCreateExecuteApiEndpoint: !Equals [ !Ref CreateExecuteApiEndpoint, "true" ]
+  ShouldCreateAppSyncApiEndpoint: !Equals [ !Ref CreateAppSyncApiEndpoint, "true" ]
+  ShouldCreateAppSyncControlEndpoint: !Equals [ !Ref CreateAppSyncControlEndpoint, "true" ]
+  ShouldCreateSqsEndpoint: !Equals [ !Ref CreateSqsEndpoint, "true" ]
+  ShouldCreateStatesEndpoint: !Equals [ !Ref CreateStatesEndpoint, "true" ]
+  ShouldCreateKmsEndpoint: !Equals [ !Ref CreateKmsEndpoint, "true" ]
+  ShouldCreateLogsEndpoint: !Equals [ !Ref CreateLogsEndpoint, "true" ]
+  ShouldCreateBedrockRuntimeEndpoint: !Equals [ !Ref CreateBedrockRuntimeEndpoint, "true" ]
+  ShouldCreateSsmEndpoint: !Equals [ !Ref CreateSsmEndpoint, "true" ]
+  ShouldCreateSsmMessagesEndpoint: !Equals [ !Ref CreateSsmMessagesEndpoint, "true" ]
+  ShouldCreateEc2MessagesEndpoint: !Equals [ !Ref CreateEc2MessagesEndpoint, "true" ]
+  ShouldCreateSecretsManagerEndpoint: !Equals [ !Ref CreateSecretsManagerEndpoint, "true" ]
+  ShouldCreateLambdaEndpoint: !Equals [ !Ref CreateLambdaEndpoint, "true" ]
+  ShouldCreateEventsEndpoint: !Equals [ !Ref CreateEventsEndpoint, "true" ]
+  ShouldCreateCloudFormationEndpoint: !Equals [ !Ref CreateCloudFormationEndpoint, "true" ]
+  ShouldCreateEcrApiEndpoint: !Equals [ !Ref CreateEcrApiEndpoint, "true" ]
+  ShouldCreateAthenaEndpoint: !Equals [ !Ref CreateAthenaEndpoint, "true" ]
+  ShouldCreateTextractEndpoint: !Equals [ !Ref CreateTextractEndpoint, "true" ]
+  ShouldCreateStsEndpoint: !Equals [ !Ref CreateStsEndpoint, "true" ]
+  ShouldCreateMonitoringEndpoint: !Equals [ !Ref CreateMonitoringEndpoint, "true" ]
+  ShouldCreateGlueEndpoint: !Equals [ !Ref CreateGlueEndpoint, "true" ]
+  ShouldCreateSnsEndpoint: !Equals [ !Ref CreateSnsEndpoint, "true" ]
+  ShouldCreateServiceQuotasEndpoint: !Equals [ !Ref CreateServiceQuotasEndpoint, "true" ]
+  ShouldCreateTaggingEndpoint: !Equals [ !Ref CreateTaggingEndpoint, "true" ]
+  ShouldCreateBedrockDataAutomationEndpoint: !Equals [ !Ref CreateBedrockDataAutomationEndpoint, "true" ]
+  ShouldCreateBedrockDataAutomationRuntimeEndpoint: !Equals [ !Ref CreateBedrockDataAutomationRuntimeEndpoint, "true" ]
+  ShouldCreateBedrockEndpoint: !Equals [ !Ref CreateBedrockEndpoint, "true" ]
+  ShouldCreateBedrockAgentEndpoint: !Equals [ !Ref CreateBedrockAgentEndpoint, "true" ]
+  ShouldCreateBedrockAgentRuntimeEndpoint: !Equals [ !Ref CreateBedrockAgentRuntimeEndpoint, "true" ]
+  ShouldCreateBedrockAgentCoreControlEndpoint: !Equals [ !Ref CreateBedrockAgentCoreControlEndpoint, "true" ]
+  ShouldCreateBedrockAgentCoreEndpoint: !Equals [ !Ref CreateBedrockAgentCoreEndpoint, "true" ]
+  ShouldCreateRdsDataEndpoint: !Equals [ !Ref CreateRdsDataEndpoint, "true" ]
+  ShouldCreateSageMakerRuntimeEndpoint: !Equals [ !Ref CreateSageMakerRuntimeEndpoint, "true" ]
+  ShouldCreateWafv2Endpoint: !Equals [ !Ref CreateWafv2Endpoint, "true" ]
+  ShouldCreateXrayEndpoint: !Equals [ !Ref CreateXrayEndpoint, "true" ]
+  ShouldCreateS3VectorsEndpoint: !Equals [ !Ref CreateS3VectorsEndpoint, "true" ]
+
+Resources:
+
+  ##########################################################################
+  # Endpoint Security Group
+  # Allows inbound HTTPS (443) from:
+  #   1. The Lambda security group (Lambda -> AWS service calls)
+  #   2. The VPC CIDR (browser clients inside the VPC - WorkSpaces, VPN,
+  #      bastion - reaching the private REST API / Web UI via the execute-api
+  #      Interface Endpoint)
+  ##########################################################################
+
+  VpcEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "VPC Endpoints for IDP stack ${IDPStackName}"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref LambdaSecurityGroupId
+          Description: !Sub "Allow HTTPS from IDP Lambda functions (${IDPStackName})"
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref VpcCidr
+          Description: "Allow HTTPS from VPC clients (WorkSpaces, VPN, bastion) reaching the private REST API / Web UI"
+      # Explicit egress instead of the implicit allow-all-outbound that CFN adds
+      # when SecurityGroupEgress is omitted (cfn-nag F1000). Interface-endpoint
+      # ENIs only ever answer inbound 443, and security groups are stateful, so
+      # replies to established connections need no egress rule of their own -
+      # this pins outbound to HTTPS inside the VPC and nothing else.
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref VpcCidr
+          Description: "Allow HTTPS to VPC-internal destinations only"
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-vpc-endpoints-sg"
+        - Key: ManagedBy
+          Value: "networking-team"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  # Egress rule on the Lambda SG allowing it to reach these VPC endpoints, only
+  # when LambdaSecurityGroupEgressRule=https-to-endpoints. It is needed only when
+  # the group has no outbound HTTPS rule of its own. Creating it is not additive:
+  # CloudFormation revokes the group's default allow-all outbound rules when it
+  # adds this rule (measured for IPv4; the IPv6 revoke is issued too), and deleting it leaves the group with whatever
+  # else it has, which after that revoke can be nothing. The logical id and the
+  # properties are unchanged, so a stack created before the parameter existed
+  # keeps its rule untouched when updated with https-to-endpoints.
+  LambdaToVpcEndpointsEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: AddLambdaEgressRule
+    Properties:
+      GroupId: !Ref LambdaSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      DestinationSecurityGroupId: !Ref VpcEndpointSecurityGroup
+      Description: !Sub "Allow HTTPS to VPC endpoints (${IDPStackName})"
+
+  ##########################################################################
+  # UI/API transport endpoints
+  #
+  # execute-api is the live one. The two AppSync endpoints below are retained
+  # only for backward compatibility with existing parameter files and are OFF
+  # by default - AppSync was removed from the solution and no template creates
+  # an AppSync API.
+  ##########################################################################
+
+  # execute-api endpoint - required for ApiGatewayVisibility=PRIVATE. The
+  # private REST API (and the Web UI, when WebUIHosting=APIGateway) is reachable
+  # only through this endpoint. PrivateDnsEnabled makes the regional execute-api
+  # hostname resolve to it inside the VPC.
+  ExecuteApiVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateExecuteApiEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.execute-api"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-execute-api"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  # DEPRECATED - AppSync data-plane endpoint. Created only if an existing
+  # parameter file still sets CreateAppSyncApiEndpoint=true. Nothing in the
+  # solution uses it.
+  AppSyncApiVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateAppSyncApiEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.appsync-api"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-appsync-api"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  # DEPRECATED - AppSync control-plane endpoint. Same rationale as above.
+  AppSyncControlVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateAppSyncControlEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.appsync"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-appsync-control"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  ##########################################################################
+  # AWS Service Interface Endpoints
+  ##########################################################################
+
+  SqsVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateSqsEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.sqs"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-sqs"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  StatesVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateStatesEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.states"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-states"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  KmsVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateKmsEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.kms"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-kms"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  CloudWatchLogsVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateLogsEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.logs"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-logs"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  BedrockRuntimeVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateBedrockRuntimeEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.bedrock-runtime"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-bedrock-runtime"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  SsmVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateSsmEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ssm"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-ssm"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  SsmMessagesVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateSsmMessagesEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ssmmessages"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-ssmmessages"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  Ec2MessagesVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateEc2MessagesEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ec2messages"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-ec2messages"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  SecretsManagerVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateSecretsManagerEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.secretsmanager"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-secretsmanager"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  LambdaVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateLambdaEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.lambda"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-lambda"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  EventsVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateEventsEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.events"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-events"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  CloudFormationVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateCloudFormationEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.cloudformation"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-cloudformation"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  EcrApiVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateEcrApiEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ecr.api"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-ecr-api"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  AthenaVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateAthenaEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.athena"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-athena"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  TextractVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateTextractEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.textract"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-textract"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  StsVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateStsEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.sts"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-sts"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  ##########################################################################
+  # CloudWatch Monitoring Endpoint
+  ##########################################################################
+
+  MonitoringVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateMonitoringEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.monitoring"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-monitoring"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  ##########################################################################
+  # Optional Interface Endpoints (off by default; see the parameters above)
+  ##########################################################################
+
+  GlueVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateGlueEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.glue"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-glue"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  SnsVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateSnsEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.sns"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-sns"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  ServiceQuotasVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateServiceQuotasEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.servicequotas"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-servicequotas"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  TaggingVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateTaggingEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.tagging"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-tagging"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  BedrockDataAutomationVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateBedrockDataAutomationEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.bedrock-data-automation"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-bedrock-data-automation"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  BedrockDataAutomationRuntimeVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateBedrockDataAutomationRuntimeEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.bedrock-data-automation-runtime"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-bedrock-data-automation-runtime"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  BedrockVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateBedrockEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.bedrock"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-bedrock"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  BedrockAgentVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateBedrockAgentEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.bedrock-agent"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-bedrock-agent"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  BedrockAgentRuntimeVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateBedrockAgentRuntimeEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.bedrock-agent-runtime"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-bedrock-agent-runtime"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  BedrockAgentCoreControlVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateBedrockAgentCoreControlEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.bedrock-agentcore-control"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-bedrock-agentcore-control"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  BedrockAgentCoreVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateBedrockAgentCoreEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.bedrock-agentcore"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-bedrock-agentcore"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  RdsDataVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateRdsDataEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.rds-data"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-rds-data"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  SageMakerRuntimeVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateSageMakerRuntimeEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.sagemaker.runtime"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-sagemaker.runtime"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  Wafv2VpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateWafv2Endpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.wafv2"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-wafv2"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  XrayVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateXrayEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.xray"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-xray"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  S3VectorsVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: ShouldCreateS3VectorsEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3vectors"
+      VpcEndpointType: Interface
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds:
+        - !Ref VpcEndpointSecurityGroup
+      PrivateDnsEnabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${IDPStackName}-s3vectors"
+        - Key: IDPStack
+          Value: !Ref IDPStackName
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  ##########################################################################
+  # Gateway Endpoints (free - only created when RouteTableIds are provided)
+  ##########################################################################
+
+  S3VpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateGatewayEndpoints
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      VpcEndpointType: Gateway
+      RouteTableIds: !Ref RouteTableIds
+
+  DynamoDbVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateGatewayEndpoints
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.dynamodb"
+      VpcEndpointType: Gateway
+      RouteTableIds: !Ref RouteTableIds
+
+Outputs:
+  VpcEndpointSecurityGroupId:
+    Description: Security Group ID attached to all VPC Interface Endpoints
+    Value: !Ref VpcEndpointSecurityGroup
+
+  S3EndpointId:
+    Condition: CreateGatewayEndpoints
+    Description: VPC Endpoint ID for S3 (Gateway)
+    Value: !Ref S3VpcEndpoint
+
+  DynamoDbEndpointId:
+    Condition: CreateGatewayEndpoints
+    Description: VPC Endpoint ID for DynamoDB (Gateway)
+    Value: !Ref DynamoDbVpcEndpoint

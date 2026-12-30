@@ -8,6 +8,18 @@ query ListDiscoveryJobs {
       createdAt
       updatedAt
       errorMessage
+      version
+      discoveredClassName
+      statusMessage
+      pageRange
+      multiInstanceHint
+      warnings
+      jobType
+      currentStep
+      totalDocuments
+      clustersFound
+      discoveredClasses
+      reflectionReport
     }
     nextToken
   }

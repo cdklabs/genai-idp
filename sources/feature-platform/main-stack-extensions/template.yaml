@@ -1,0 +1,2509 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Feature Platform extensions - nested stack deployed from the main IDP stack
+  when EnableFeaturePlatform=true. Adds the InstalledFeatures table, the
+  feature-platform resolver Lambdas, and the prefix-scoped bucket policy that
+  lets feature stacks write their UI bundles under features/<id>/* in the main
+  WebUIBucket.
+
+  The UI-facing fields are served by the main stack's HTTP API dispatcher
+  (their function ARNs flow up to the dispatcher's FIELD_FUNCTION_MAP via stack
+  Outputs). The install-hook fields are invoked directly (Lambda Invoke) by
+  feature stacks at install time, using the function ARN Exports below.
+
+  Nothing here is destructive: the template is purely additive. It references
+  the main stack's existing WebUIBucket, UserPool via parameters - the main
+  stack passes !Ref / !GetAtt values through.
+
+Parameters:
+
+  MainStackName:
+    Type: String
+    Description: Name of the parent IDP stack. Stamped into CloudFormation
+      Console quick-create URLs for feature stacks so they can look up the
+      main stack's Exports.
+
+  UserPoolId:
+    Type: String
+    Description: Cognito User Pool id of the main stack.
+
+  UserPoolClientId:
+    Type: String
+    Description: Cognito User Pool Client id of the main stack. Feature stacks
+      use this as the JWT audience when verifying tokens issued by the User
+      Pool (HTTP API JwtConfiguration.audience).
+
+  TrackingTableName:
+    Type: String
+    Description: DynamoDB TrackingTable name from the main stack. Feature
+      stacks that need to read document state (e.g. docs-by-status) grant
+      themselves `dynamodb:Scan`/`Query` on this table name. Re-exported as
+      `<MainStackName>-TrackingTableName` for Fn::ImportValue usage by
+      feature stacks. This nested stack is its sole producer, because the main
+      stack keeps a plain `TrackingTableName` Output with no `Export` and so can
+      never collide with it.
+
+  CustomerManagedEncryptionKeyArn:
+    Type: String
+    Default: ''
+    Description: ARN of the main stack's customer-managed KMS key used to
+      encrypt the TrackingTable (and other main-stack DynamoDB tables).
+      Re-exported as `<MainStackName>-CustomerManagedEncryptionKeyArn` so
+      feature stacks that query encrypted main-stack tables can grant
+      themselves `kms:Decrypt` on the correct key. Leave blank if the main
+      stack uses AWS-managed encryption only - feature stacks will just
+      skip the grant.
+
+  WebUIBucketName:
+
+    Type: String
+    Description: S3 bucket serving the web UI. Feature stacks will write their
+      UMD UI bundles under features/<featureId>/* inside this bucket.
+
+  OutputBucketName:
+    Type: String
+    Default: ''
+    Description: Name of the main stack's Output bucket (processed-document
+      results). Re-exported as `<MainStackName>-OutputBucketName` so feature
+      stacks that read processing results (e.g. sample-health-insurance-review reads
+      `<doc_id>/rule_validation/consolidated/consolidated_summary.json`)
+      can grant themselves scoped s3:GetObject. Leave blank to skip the
+      export.
+
+  WorkingBucketName:
+    Type: String
+    Default: ''
+    Description: Name of the main stack's Working bucket (intermediate
+      workflow state). Pipeline-hook payloads carry the document as a
+      compressed reference into this bucket
+      (Document.serialize_document), so feature hook Lambdas need
+      s3:GetObject here to load the document. Re-exported as
+      `<MainStackName>-WorkingBucketName`. Leave blank to skip the export.
+
+  DiscoveryBucketName:
+    Type: String
+    Default: ''
+    Description: Name of the main stack's Discovery bucket (where
+      uploadDiscoveryDocument presigns uploads). Re-exported as
+      `<MainStackName>-DiscoveryBucketName` so feature UIs that drive the
+      host's Rules Discovery flow (e.g. sample-health-insurance-review) can learn the bucket
+      to pass to uploadDiscoveryDocument. Leave blank to skip the export.
+
+  InputBucketName:
+    Type: String
+    Default: ''
+    Description: Name of the main stack's Input bucket (where source documents
+      are uploaded to trigger processing). Re-exported as
+      `<MainStackName>-InputBucketName` so a preprocessing feature (e.g. PII
+      anonymization) can read the source document AND write a redacted copy
+      back under a reserved prefix to spawn a new, de-identified execution.
+      Grant write access scoped to that reserved prefix only. Leave blank to
+      skip the export.
+
+  UsersTableName:
+    Type: String
+    Default: ''
+    Description: Name of the main stack's UsersTable (stores per-user
+      allowedConfigVersions scope). Re-exported as `<MainStackName>-UsersTableName`
+      / `-UsersTableArn` so a feature can RBAC-gate a sensitive view by the
+      caller's config-version access (has an EmailIndex GSI). Leave blank to skip.
+
+  TenantIsolationMode:
+    Type: String
+    Default: "Off"
+    AllowedValues: ["Off", "Strict"]
+    Description: The main stack's TenantIsolationMode, published as the SSM
+      parameter `/<MainStackName>/tenant-isolation-mode` so a feature that resolves
+      a caller's configuration scope applies the same strict-mode rule the host does.
+
+  TenantGrantSource:
+    Type: String
+    Default: "Manual"
+    AllowedValues: ["Manual", "IdpClaim", "Api"]
+    Description: The main stack's TenantGrantSource, published as the SSM parameter
+      `/<MainStackName>/tenant-grant-source`. Under IdpClaim and Api a feature that
+      resolves a caller's scope denies an unscoped non-Admin, as the host does.
+
+  UsersTableArn:
+    Type: String
+    Default: ''
+    Description: ARN of the main stack's UsersTable (for the re-exported
+      `<MainStackName>-UsersTableArn`).
+  TestSetBucketName:
+    Type: String
+    Default: ''
+    Description: Name of the main stack's Test Set bucket (where Test Studio test
+      sets live and are auto-discovered). Re-exported as
+      `<MainStackName>-TestSetBucketName` so feature stacks that generate test
+      sets (e.g. idp-data-generator) can write documents Test Studio will list.
+      Leave blank to skip the export.
+
+  WebUIBucketArn:
+    Type: String
+    Description: ARN of the WebUIBucket.
+
+  ArtifactRegion:
+    Type: String
+    Default: 'us-east-1'
+    Description: Region of the host's artifacts bucket, used to build the bare
+      S3 HTTPS template URL for OSS feature installs (getFeatureLaunchUrl).
+      Typically the main stack's own region.
+
+  SimulatorEntitlementEndpoint:
+    Type: String
+    Default: ''
+    Description: Override for the marketplace-entitlement endpoint (e.g.
+      https://mp-sim.example.com). Leave blank to use the real AWS Marketplace
+      endpoint. Also used by subscribeFeature / unsubscribeFeature resolvers
+      (they POST to `<endpoint>/admin/entitlements[/expire]`).
+
+  # The simulator's IAM-authorized control endpoint and the ARN of the function
+  # behind it. Forwarded from the main stack's
+  # FeaturePlatformSimulatorControlEndpoint and
+  # FeaturePlatformSimulatorControlFunctionArn, whose patterns and pairing rules
+  # are enforced there. Empty (default) keeps the unsigned call to
+  # SimulatorEntitlementEndpoint.
+  SimulatorControlEndpoint:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^https://[a-z0-9]+\.lambda-url\.[a-z0-9-]+\.on\.aws/?$'
+    ConstraintDescription: must be empty or an https Lambda function URL.
+    Description: >-
+      The marketplace simulator's IAM-authorized control endpoint, a Lambda
+      function URL with AuthType AWS_IAM. When set, unsubscribeFeature sends its
+      expire call there, SigV4-signed with its role, instead of to
+      SimulatorEntitlementEndpoint. Published as
+      /idp/<MainStackName>/FeaturePlatformSimulatorControlEndpoint.
+
+  SimulatorControlFunctionArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:aws[a-z-]*:lambda:[a-z0-9-]+:[0-9]{12}:function:[a-zA-Z0-9_-]{1,64}(:[a-zA-Z0-9_$-]{1,128})?$'
+    ConstraintDescription: must be empty or a Lambda function ARN.
+    Description: >-
+      ARN of the function behind SimulatorControlEndpoint (with its alias
+      qualifier when the URL is on an alias). The resolver role is granted
+      lambda:InvokeFunctionUrl and lambda:InvokeFunction on this ARN only.
+
+  SubscriptionMode:
+    Type: String
+    # Matches the main stack's FeaturePlatformSubscriptionMode default. These
+    # deliberately agree: the main stack always passes a value down, so this
+    # default only applies to a standalone nested deploy - and there the safe
+    # landing place is the real check. It previously defaulted to 'marketplace',
+    # which silently lands on the seller-side API that cannot verify anything
+    # from a buyer account.
+    Default: 'marketplace-live'
+    # REDUCED TO A KILL SWITCH. This parameter used to do three jobs - pick the
+    # authority, name the reported source, and switch checks off - and only the
+    # last is genuinely stack-scoped. The authority is now declared PER EXTENSION
+    # (`licenseMode` in config_library/extensions-marketplace.yaml and in the
+    # extension's own template), because choosing it once for the whole stack made
+    # it impossible to host a listed product checked against real AWS Marketplace
+    # alongside in-development extensions checked against a simulator.
+    #
+    # Only 'auto' still has a live meaning: check nothing on this stack. The other
+    # three values are accepted for backward compatibility and are read solely as
+    # step 3 of the resolver's migration chain, for a catalog.json published
+    # before `licenseMode` existed. They are scheduled for removal - see
+    # CHANGELOG.
+    #
+    # This parameter cannot make the host claim a verified subscription. The
+    # reported entitlementSource is derived from the endpoint the resolver
+    # actually called for that feature, so a simulator-backed answer is always
+    # reported as 'simulated'. See _reported_source and _resolve_authority in
+    # lambdas/check_feature_entitlement/index.py.
+    AllowedValues: ['auto', 'simulator', 'marketplace', 'marketplace-live']
+    Description: Stack-wide KILL SWITCH for host-side subscription checks, via
+      the SIMULATOR_SOURCE_TAG env var. Set 'auto' to switch checks off
+      entirely - every catalog feature is treated as subscribed, no Marketplace
+      call is made, and the UI goes straight to the Install prompt (a dev escape
+      hatch; it reports entitlementSource='auto', which extensions treat as
+      unverified). The other values are DEPRECATED and no longer select which
+      API the host calls - that is now each extension's own `licenseMode`
+      declaration. They remain only so a stack whose catalog predates
+      `licenseMode` keeps behaving as it did.
+
+  MarketplaceAgreementRegion:
+    Type: String
+    Default: 'us-east-1'
+    Description: Region the AWS Marketplace Agreement API (SearchAgreements) is
+      called in for any extension whose licenseMode is 'marketplace-live'. In the 'aws'
+      partition the API exists ONLY in us-east-1 (verified against the SDK's
+      endpoint data) - setting this to the stack's own Region makes every
+      SearchAgreements call fail to connect and every entitlement degrade
+      permanently to 'advisory'. Leave it at the default unless AWS documents an
+      endpoint for your partition; the resolver logs a loud warning at cold
+      start if the value isn't a Region the Agreement API is published in.
+      Not constrained by AllowedValues so GovCloud/ISO partitions can still set
+      their own endpoint if one appears.
+
+  DefaultCustomerIdentifier:
+    Type: String
+    Default: ''
+    Description: Fallback CustomerIdentifier used when no
+      X-Amzn-Marketplace-Customer-Identifier header is present. Useful in
+      dev/simulator setups where the main stack wasn't launched through
+      Marketplace.
+
+  FeatureOfferIdMap:
+    Type: String
+    Default: '{}'
+    Description: JSON map from featureId to Marketplace offerId used by the
+      subscribeFeature redirect. In simulator mode the simulator auto-creates
+      a default public offer when this is empty. In production (real AWS
+      Marketplace) a pre-existing offerId must be provided per feature.
+
+  DefaultBuyerAccountId:
+    Type: String
+    Default: '111122223333'
+    Description: 12-digit simulator buyer account id used as the default
+      subscriber in the Marketplace Simulation flow. Ignored in real AWS
+      Marketplace mode (the buyer is resolved from AWS account context).
+
+  AdminGroupName:
+    Type: String
+    Default: 'Admin'
+    Description: Cognito group that getFeatureLaunchUrl requires.
+
+  ConfigurationTableName:
+    Type: String
+    Default: ''
+    Description: Name of the host's ConfigurationTable. The
+      registerFeatureHooks resolver writes hook registrations to a
+      System#PipelineHooks row in this table; the SFN's LoadPipelineHooks
+      step reads the same row. Leave blank to disable the
+      registerFeatureHooks resolvers (vertical-product packs only).
+
+  ReportingBucketName:
+    Type: String
+    Default: ''
+    Description: Name of the host's Reporting bucket (analytics/Athena results
+      and reporting data). Re-exported as `<MainStackName>-ReportingBucketName`
+      (and `-ReportingBucketArn`) so feature stacks that read reporting data or
+      write Athena query results (e.g. idp-monitor) can grant themselves scoped
+      s3 access. Leave blank to skip the export.
+
+  ReportingBucketKmsKeyArn:
+    Type: String
+    Default: ''
+    Description: >-
+      The KMS key that encrypts the reporting bucket's objects, as the main
+      stack resolves it: its own key for the bucket it creates, the stack
+      parameter ReportingBucketKmsKeyArn for an existing bucket, or blank when an
+      existing bucket was given without one. Published as the host value
+      ReportingBucketKmsKeyArn when it is not blank.
+
+  TrackingIndexBackfillStateMachineArn:
+    Type: String
+    Default: ''
+    Description: >-
+      The main stack's tracking-index backfill state machine (its
+      TRACKING_INDEX_BACKFILL_STATE_MACHINE_ARN). Published as the host value
+      TrackingIndexBackfillStateMachineArn for an extension that lists Test
+      Studio runs. Leave blank to skip it.
+
+  ConfigurationBucketName:
+    Type: String
+    Default: ''
+    Description: Name of the host's ConfigurationBucket. The catalog manifest
+      (catalog.json) is copied here at deploy time; listCatalogFeatures and
+      getFeatureLaunchUrl read it at runtime with a single GetObject (no
+      ListObjectsV2). Leave blank to disable catalog-driven discovery.
+
+  ImageRepositoryUri:
+    Type: String
+    Description: >-
+      The main stack's image repository (its ImageRepository, or
+      ExternalImageRepositoryUri), as <account>.dkr.ecr.<region>.<URLSuffix>/<name>.
+      Every function here is a container image the main stack's ImageBootstrap
+      has copied into it, and pulls that image by digest.
+    AllowedPattern: "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.[a-z0-9.-]+/[a-z0-9][a-z0-9._/-]*$"
+    ConstraintDescription: >-
+      Must be an ECR repository URI without a tag or digest:
+      <account>.dkr.ecr.<region>.<URLSuffix>/<name>
+
+  CatalogKey:
+    Type: String
+    Default: 'config_library/catalog.json'
+    Description: Key of the catalog manifest within ConfigurationBucket.
+
+  SellerBucketObjectArns:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: >-
+      (Optional) Object-level S3 ARNs (each ending in /*) of PRIVATE extension
+      artifact buckets, e.g. an OSS extension self-published to your own bucket.
+      Grants this stack's role s3:GetObject so listInstalledFeatures can fall
+      back to a SIGNED read of latest.json for "Update available" badges when
+      the anonymous read is refused. Leave blank in the normal case - published
+      extension artifacts are public-read, so the unsigned read works and no
+      grant is needed. Not required for launching a Marketplace extension; its
+      template URL is a bare public S3 URL (there is no presign, see the
+      getFeatureLaunchUrl module docstring).
+
+  LogLevel:
+    Type: String
+    Default: 'WARN'
+    AllowedValues: [DEBUG, INFO, WARN, WARNING, ERROR]
+
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    Description: >-
+      Number of days to retain this stack's CloudWatch log groups, the
+      install-hook Lambdas' included. Forwarded from the main stack's
+      LogRetentionDays.
+    AllowedValues:
+      [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1827, 3653]
+
+  PermissionsBoundaryArn:
+    Type: String
+    Default: ""
+    Description: >-
+      (Optional) ARN of an existing IAM Permissions Boundary policy to attach to
+      all IAM roles. Required by some organizations with Service Control
+      Policies (SCPs). Forwarded from the main stack's PermissionsBoundaryArn.
+
+  EnableXRayTracing:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Enable X-Ray tracing for this stack's resolver and install-hook
+      Lambdas. Forwarded from the main stack's EnableXRayTracing, so one
+      setting covers the whole deployment. This is the only feature-platform
+      template the main stack's parameter can reach: the rest are installed
+      from the Extensions catalog as separate stacks with their own
+      parameters - see docs/monitoring.md.
+
+  # What deployed this host. The parent never passes it, so a CloudFormation stack
+  # always has 'cloudformation'; the Terraform translator fixes it to 'terraform'
+  # in the host's module (terraform/translator/idp_tf/expand.py
+  # TERRAFORM_FIXED_PARAMETERS). Published as /idp/<host>/HostDeploymentTool and
+  # read by the extension pages, which on a Terraform host install extensions as
+  # Terraform modules instead of opening the CloudFormation console.
+  HostDeploymentTool:
+    Type: String
+    Default: cloudformation
+    AllowedValues: [cloudformation, terraform]
+    Description: >-
+      What deployed this host: cloudformation, or terraform, which only the
+      Terraform module sets. Do not pass it.
+
+  # The client values (idp_feature_sdk.host_values.CLIENT_VALUE_NAMES) and the
+  # host value EvaluationBaselineBucketName: what idp-cli and the SDK need to address the host by name without CloudFormation
+  # (idp_sdk._core.stack_info.CONTRACT_RESOURCES), published under
+  # /idp/<MainStackName>/ from contract revision 2. Required, so the parent cannot
+  # leave one out and publish a partial set.
+  StateMachineArn:
+    Type: String
+    Description: ARN of the main stack's document processing state machine.
+
+  LookupFunctionName:
+    Type: String
+    Description: Name of the main stack's document status lookup function.
+
+  DocumentQueueUrl:
+    Type: String
+    Description: URL of the main stack's document queue.
+
+  HITLTableName:
+    Type: String
+    Description: Name of the main stack's review queue (HITL) table.
+
+  EvaluationBaselineBucketName:
+    Type: String
+    Description: Name of the main stack's evaluation baseline bucket.
+
+  EnableExtensionTerraformRunner:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Retired in 0.7.1: no extension Terraform runner is created. On a Terraform
+      host that had it set to 'true' it keeps what the runner left (its state
+      bucket, the boundary policy of the roles it created and the two Parameter
+      Store values idp-feature-cli deploy --terraform --terraform-state runner
+      reads), so leave it as it was. Forwarded from the main stack's
+      EnableExtensionTerraformRunner.
+
+  ArtifactBucketName:
+    Type: String
+    Default: ''
+    Description: >-
+      The bucket this release was published to. On a Terraform host the extension
+      pages read only extension modules published there (under
+      ArtifactPrefix/extensions/), or a marketplace extension's seller bucket.
+
+  LoggingBucketName:
+    Type: String
+    Default: ''
+    Description: >-
+      The host's access-log bucket. The extension Terraform state bucket (kept
+      from the retired runner) logs its access there, and the stack publishes it as the host value
+      LoggingBucketName for an extension's custom-resource bridge bucket.
+
+  ArtifactPrefix:
+    Type: String
+    Default: ''
+    Description: The prefix this release was published under in ArtifactBucketName.
+
+  # VPC placement (issue 2572). The parent passes these only with DeployInVPC=true,
+  # so with it false they keep their empty defaults and no function is attached.
+  PrivateSubnetIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >-
+      (Optional) Subnet IDs for the Lambda functions' VpcConfig. Passed by the
+      parent stack only with DeployInVPC=true.
+  LambdaSecurityGroupId:
+    Type: String
+    Default: ""
+    Description: >-
+      (Optional) Security group for the Lambda functions' VpcConfig. Passed by
+      the parent stack only with DeployInVPC=true; it also decides the
+      DeployInVPC condition of this stack.
+  EgressSubnetIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >-
+      (Optional) Subnet IDs with a NAT or proxy route for the resources that must
+      reach a public endpoint. Passed by the parent stack only when its
+      EgressSubnetIds is set with DeployInVPC=true.
+  EgressSecurityGroupId:
+    Type: String
+    Default: ""
+    Description: >-
+      (Optional) Security group for the resources on the egress subnets. Passed by
+      the parent stack only when its EgressSecurityGroupId and EgressSubnetIds are
+      set with DeployInVPC=true.
+
+Conditions:
+  DeployInVPC: !Not [!Equals [!Ref LambdaSecurityGroupId, ""]]
+  UseEgressSubnets: !And
+    - !Condition DeployInVPC
+    - !Not [!Equals [!Join ["", !Ref EgressSubnetIds], ""]]
+  UseEgressSecurityGroup: !And
+    - !Condition UseEgressSubnets
+    - !Not [!Equals [!Ref EgressSecurityGroupId, ""]]
+
+  HasConfigurationTable: !Not [!Equals [!Ref ConfigurationTableName, '']]
+  HasConfigurationBucket: !Not [!Equals [!Ref ConfigurationBucketName, '']]
+  HasReportingBucket: !Not [!Equals [!Ref ReportingBucketName, '']]
+  HasOutputBucket: !Not [!Equals [!Ref OutputBucketName, '']]
+  HasWorkingBucket: !Not [!Equals [!Ref WorkingBucketName, '']]
+  HasInputBucket: !Not [!Equals [!Ref InputBucketName, '']]
+  HasUsersTable: !Not [!Equals [!Ref UsersTableName, '']]
+  HasTestSetBucket: !Not [!Equals [!Ref TestSetBucketName, '']]
+  HasDiscoveryBucket: !Not [!Equals [!Ref DiscoveryBucketName, '']]
+  HasCustomerManagedEncryptionKey: !Not [!Equals [!Ref CustomerManagedEncryptionKeyArn, '']]
+  # The host value ReportingBucketKmsKeyArn has a value: a reporting bucket whose
+  # key the main stack knows.
+  HasReportingBucketKmsKey: !And
+    - !Condition HasReportingBucket
+    - !Not [!Equals [!Ref ReportingBucketKmsKeyArn, '']]
+  HasSellerBuckets: !Not [!Equals [!Join ['', !Ref SellerBucketObjectArns], '']]
+  HasPermissionsBoundary: !Not [!Equals [!Ref PermissionsBoundaryArn, '']]
+  HasLoggingBucket: !Not [!Equals [!Ref LoggingBucketName, '']]
+  HasTrackingIndexBackfillStateMachine: !Not [!Equals [!Ref TrackingIndexBackfillStateMachineArn, '']]
+  HasSimulatorControlEndpoint: !Not [!Equals [!Ref SimulatorControlEndpoint, '']]
+  HasSimulatorControlFunctionArn: !Not [!Equals [!Ref SimulatorControlFunctionArn, '']]
+  # A Terraform host: its extension pages serve Terraform modules, never a
+  # CloudFormation console link. Always false on a CloudFormation stack.
+  IsTerraformHost: !Equals [!Ref HostDeploymentTool, terraform]
+  # A Terraform host that had the extension Terraform runner (retired in 0.7.1)
+  # and so keeps its state location. Not widened to every Terraform host: a host
+  # that installed extensions with local state would then be shown the runner's
+  # backend, and an apply there would start an empty state beside resources that
+  # exist. Not narrowed either: a host that had the runner would lose its state
+  # bucket's policy, its boundary policy and its SSM values.
+  IsExtensionTerraformRunner: !And
+    - !Condition IsTerraformHost
+    - !Equals [!Ref EnableExtensionTerraformRunner, 'true']
+    - !Condition HasConfigurationBucket
+  IsExtensionTerraformRunnerWithoutBoundary: !And
+    - !Condition IsExtensionTerraformRunner
+    - !Not [!Condition HasPermissionsBoundary]
+  # Gates every Lambda's Tracing mode in this stack. Each function writes
+  # `Tracing: !If [EnableXRayTracingCondition, Active, PassThrough]` rather than
+  # a literal, so the main stack's EnableXRayTracing=false actually turns Lambda
+  # tracing off here. The mode is written per function and NOT in `Globals`,
+  # matching template.yaml and patterns/unified/template.yaml: no template in
+  # this repo uses an intrinsic inside `Globals`, and the per-resource form is
+  # the one `sam build` is known to accept. Enforced by
+  # scripts/tests/test_xray_tracing.py.
+  EnableXRayTracingCondition: !Equals [!Ref EnableXRayTracing, 'true']
+
+Globals:
+
+  Function:
+    # No Runtime here: every function is a container image, which takes none.
+    Timeout: 30
+    MemorySize: 256
+    # Tracing is deliberately NOT global here - see EnableXRayTracingCondition.
+    # Warning: Consequence: a function added to this template inherits NO tracing mode,
+    # where it used to inherit `Active` from this block. Every function must write
+    # `Tracing: !If [EnableXRayTracingCondition, Active, PassThrough]` itself, and
+    # scripts/tests/test_xray_tracing.py's
+    # test_every_function_here_declares_a_tracing_mode fails if one does not -
+    # rule 1 alone would not, because it only judges a mode that is present.
+    # Architectures is deliberately NOT global here. SAM COMBINES a Globals list
+    # with a function's own rather than overriding it, so a function that needs a
+    # different architecture cannot override this - `sam build` fails with
+    # "property Architectures should be a list of length 1". Every function below
+    # therefore states its own, arm64, which is the architecture its image is
+    # built for.
+
+Resources:
+
+  ###########################################################################
+  # DynamoDB - one row per installed feature
+  ###########################################################################
+  InstalledFeaturesTable:
+    Type: AWS::DynamoDB::Table
+    UpdateReplacePolicy: Retain
+    DeletionPolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: featureId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: featureId
+          KeyType: HASH
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      # The main stack's key, as its own tables use: the key it creates, or the
+      # one CustomerManagedKmsKeyArn supplies. The main stack always passes it, so
+      # the AWS managed key is used only by a stack deployed on its own without
+      # one. Changing a table's key is an in-place update (UpdateTable), measured
+      # on both CloudFormation and Terraform: the table and its items are kept.
+      # SSEType KMS with no key id is the AWS managed key, what SSEEnabled alone
+      # selected before.
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !If [HasCustomerManagedEncryptionKey, !Ref CustomerManagedEncryptionKeyArn, !Ref 'AWS::NoValue']
+
+  ###########################################################################
+  # IAM role shared by the feature-platform Lambdas that name it as their Role
+  # (smaller blast radius than inheriting the main-stack Lambda role)
+  ###########################################################################
+  FeaturePlatformLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref 'AWS::NoValue']
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: !Sub "lambda.${AWS::URLSuffix}" }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+        # X-Ray write. Every function in this template shares this explicit
+        # role, and SAM attaches an X-Ray policy only to roles it GENERATES - so
+        # before this line every one of them declared `Tracing: Active` and
+        # could not write a segment: tracing was on, cost nothing, and produced
+        # nothing. Attached unconditionally, matching what SAM does for a
+        # generated role and what PipelineHooksDispatcherFunctionRole in
+        # patterns/unified/template.yaml does: the grant is write-only and
+        # useless without a segment to write, so a conditional attachment would
+        # give this role a different shape for no benefit. Enforced by
+        # scripts/tests/test_xray_tracing.py.
+        #
+        # The policy NAME is the one SAM uses in the `aws` partition. SAM's
+        # get_xray_managed_policy_name() switches to AWSXRayDaemonWriteAccess in
+        # aws-cn and aws-us-gov; AWSXrayWriteOnlyAccess exists in all four
+        # partitions per SAM's own managed-policy table, so `${AWS::Partition}`
+        # resolves everywhere, but this role and a SAM-generated one therefore
+        # carry DIFFERENT policies outside commercial. Both grant
+        # xray:PutTraceSegments, so nothing behaves differently - worth
+        # confirming on the --govcloud transform-deploy tier rather than assuming.
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AWSXrayWriteOnlyAccess"
+        - !If
+          - DeployInVPC
+          - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+          - !Ref AWS::NoValue
+      Policies:
+        # The install hooks log to explicitly named groups. A late log delivery
+        # after this stack deletes a group would recreate it with no retention or
+        # key, under a name the next stack of the same name cannot create (#1754).
+        - !If
+          - HasConfigurationTable
+          - PolicyName: KeepInstallHookLogGroupsDeleted
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Deny
+                  Action: logs:CreateLogGroup
+                  Resource:
+                    - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${RegisterFeatureHooksFunctionLogGroup}"
+                    - !GetAtt RegisterFeatureHooksFunctionLogGroup.Arn
+                    - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ApplyFeatureConfigPresetFunctionLogGroup}"
+                    - !GetAtt ApplyFeatureConfigPresetFunctionLogGroup.Arn
+          - !Ref AWS::NoValue
+        # The same for every other function sharing this role: Lambda recreates a
+        # deleted log group on the function's next log delivery, with no retention
+        # and no key; denying the create keeps it deleted (#2736).
+        - PolicyName: KeepLogGroupsDeleted
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Deny
+                Action: logs:CreateLogGroup
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ListInstalledFeaturesFunctionLogGroup}"
+                  - !GetAtt ListInstalledFeaturesFunctionLogGroup.Arn
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ListCatalogFeaturesFunctionLogGroup}"
+                  - !GetAtt ListCatalogFeaturesFunctionLogGroup.Arn
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${GetFeatureLaunchUrlFunctionLogGroup}"
+                  - !GetAtt GetFeatureLaunchUrlFunctionLogGroup.Arn
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${CheckFeatureEntitlementFunctionLogGroup}"
+                  - !GetAtt CheckFeatureEntitlementFunctionLogGroup.Arn
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${SubscribeFeatureFunctionLogGroup}"
+                  - !GetAtt SubscribeFeatureFunctionLogGroup.Arn
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${UnsubscribeFeatureFunctionLogGroup}"
+                  - !GetAtt UnsubscribeFeatureFunctionLogGroup.Arn
+        - PolicyName: InstalledFeaturesTableAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Scan
+                Resource: !GetAtt InstalledFeaturesTable.Arn
+              # The table is encrypted with the main stack's key (SSESpecification
+              # above), and DynamoDB uses it with the caller's credentials.
+              - !If
+                - HasCustomerManagedEncryptionKey
+                - Effect: Allow
+                  Action:
+                    - kms:Encrypt
+                    - kms:Decrypt
+                    - kms:GenerateDataKey
+                    - kms:DescribeKey
+                  Resource: !Ref CustomerManagedEncryptionKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "dynamodb.${AWS::Region}.${AWS::URLSuffix}"
+                - !Ref AWS::NoValue
+        # NB: the host resolvers no longer read OSS feature artifacts from a
+        # stack-owned feature bucket. list_installed_features + getFeatureLaunchUrl
+        # read the catalog (CatalogRead below) for versions/locations; OSS launch
+        # URLs are bare artifacts-bucket URLs (no GetObject by the host), and the
+        # feature stack's own role reads its artifacts at install time.
+        - !If
+          - HasConfigurationBucket
+          - PolicyName: CatalogRead
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                # GetObject on the catalog manifest in the stack's own
+                # ConfigurationBucket. Single-object read, no ListBucket.
+                - Effect: Allow
+                  Action: s3:GetObject
+                  Resource: !Sub 'arn:${AWS::Partition}:s3:::${ConfigurationBucketName}/${CatalogKey}'
+          - !Ref AWS::NoValue
+        # Configuration revision bodies. A feature's config preset is recorded as a
+        # revision of the feature's profile (issue #697), and the bodies live in the
+        # ConfigurationBucket under config_revisions/ - DynamoDB holds only the index
+        # and counters, because a scan bills on full item size regardless of the
+        # projection. Delete is needed too: removeFeatureConfigPreset drops the
+        # profile's history with the profile, and retention pruning deletes bodies
+        # that fall outside the cap. Scoped to that prefix, no ListBucket.
+        - !If
+          - HasConfigurationBucket
+          - PolicyName: ConfigRevisionBodies
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - s3:GetObject
+                    - s3:PutObject
+                    - s3:DeleteObject
+                  Resource: !Sub 'arn:${AWS::Partition}:s3:::${ConfigurationBucketName}/config_revisions/*'
+                - Effect: Allow
+                  Action: s3:ListBucket
+                  Resource: !Sub 'arn:${AWS::Partition}:s3:::${ConfigurationBucketName}'
+                  Condition:
+                    StringLike:
+                      s3:prefix: 'config_revisions/*'
+          - !Ref AWS::NoValue
+        - !If
+          - HasSellerBuckets
+          - PolicyName: PrivateExtensionArtifactRead
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                # GetObject on PRIVATE extension artifact buckets, so
+                # list_installed_features can fall back to a signed read of
+                # latest.json when the anonymous read is refused. Only needed for
+                # a self-published private bucket; published artifacts are
+                # public-read. The bucket's own policy must also grant this role.
+                # GetObject-only - no ListBucket.
+                - Effect: Allow
+                  Action: s3:GetObject
+                  Resource: !Ref SellerBucketObjectArns
+          - !Ref AWS::NoValue
+        # unsubscribeFeature signs its expire call to the simulator's
+        # IAM-authorized control endpoint (a Lambda function URL). The Lambda
+        # Developer Guide ("Control access to Lambda function URLs", AWS_IAM auth
+        # type) requires both lambda:InvokeFunctionUrl and lambda:InvokeFunction
+        # for such a call, as CognitoAuthorizedRole's chat grant in the root
+        # template.yaml does. InvokeFunction also permits a direct Invoke of
+        # that one function; a simulator that wants URL calls only can say so in
+        # its resource policy (lambda:InvokedViaFunctionUrl). Scoped to the one
+        # function ARN the operator names; absent when none is.
+        - !If
+          - HasSimulatorControlFunctionArn
+          - PolicyName: InvokeSimulatorControlEndpoint
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - lambda:InvokeFunctionUrl
+                    - lambda:InvokeFunction
+                  Resource: !Ref SimulatorControlFunctionArn
+          - !Ref AWS::NoValue
+        - PolicyName: MarketplaceEntitlement
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # GetEntitlements: the simulator / endpoint-override path, and a
+              # secondary signal for SaaS *Contract* products.
+              # SearchAgreements: the BUYER-side subscription check used by
+              # SubscriptionMode=marketplace-live. Buyer-side by design - no
+              # License Manager service role required (ListReceivedLicenses
+              # fails with "Service role not found" until one is created, which
+              # we cannot require of a customer account). Neither action
+              # supports resource-level permissions.
+              - Effect: Allow
+                Action:
+                  - aws-marketplace:GetEntitlements
+                  - aws-marketplace:SearchAgreements
+                  - aws-marketplace:DescribeAgreement
+                Resource: '*'
+        # `getFeatureLaunchUrl` calls cloudformation:DescribeStacks to resolve
+        # an existing feature stack's ARN. The ARN is then embedded in a
+        # CloudFormation Console "update stack" URL, which avoids the
+        # AlreadyExistsException users hit when re-running quickcreate against
+        # a feature that is already installed. Scoped to feature stacks
+        # launched under this main stack's namespace
+        # (`<MainStackName>-feature-*`).
+        - PolicyName: DescribeFeatureStacks
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudformation:DescribeStacks
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${MainStackName}-feature-*/*'
+        # registerFeatureHooks / unregisterFeatureHooks resolver writes
+        # the active `Config#<version>` row in the host's
+        # ConfigurationTable. Hooks are stored INLINE in each step's
+        # `postHook` list within the active version (since v0.1.x); the
+        # resolver needs Scan to find which version is active and
+        # GetItem/PutItem on the row itself.
+        # applyFeatureConfigPreset / removeFeatureConfigPreset shares this
+        # policy: it writes `Config#<featureId>-v<version>` preset rows and
+        # needs DeleteItem to remove inactive preset versions at uninstall.
+        - !If
+          - HasConfigurationTable
+          - PolicyName: WriteActiveConfigForHooks
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - dynamodb:GetItem
+                    - dynamodb:PutItem
+                    - dynamodb:UpdateItem
+                    - dynamodb:DeleteItem
+                    - dynamodb:Scan
+                  Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ConfigurationTableName}'
+                - !If
+                  - HasCustomerManagedEncryptionKey
+                  - Effect: Allow
+                    Action:
+                      - kms:Encrypt
+                      - kms:Decrypt
+                      - kms:GenerateDataKey
+                      - kms:DescribeKey
+                    Resource: !Ref CustomerManagedEncryptionKeyArn
+                  - !Ref AWS::NoValue
+          - !Ref AWS::NoValue
+
+  ###########################################################################
+  # Lambdas
+  ###########################################################################
+  ListInstalledFeaturesFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      IdpImage:
+        source: feature-platform/main-stack-extensions/lambdas/list_installed_features
+        recipe: python
+    Properties:
+      PackageType: Image
+      ImageUri: !Sub "${ImageRepositoryUri}@<IMAGE_DIGEST:list-installed-features>"
+      Architectures: [arm64]
+      VpcConfig: !If
+        - DeployInVPC
+        - SubnetIds: !Ref PrivateSubnetIds
+          SecurityGroupIds:
+            - !Ref LambdaSecurityGroupId
+        - !Ref AWS::NoValue
+      Tags:
+        idp:api-resolver: "true"
+      Role: !GetAtt FeaturePlatformLambdaRole.Arn
+      Tracing: !If [EnableXRayTracingCondition, Active, PassThrough]
+      Environment:
+        Variables:
+          INSTALLED_FEATURES_TABLE: !Ref InstalledFeaturesTable
+          # Reads catalog.json (ConfigurationBucket) for each feature's
+          # latestVersion to flag "update available". No feature-bucket access.
+          CONFIGURATION_BUCKET: !Ref ConfigurationBucketName
+          CATALOG_KEY: !Ref CatalogKey
+          LOG_LEVEL: !Ref LogLevel
+      LoggingConfig:
+        LogGroup: !Ref ListInstalledFeaturesFunctionLogGroup
+
+  ListInstalledFeaturesFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${AWS::StackName}/lambda/ListInstalledFeaturesFunction'
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !If [HasCustomerManagedEncryptionKey, !Ref CustomerManagedEncryptionKeyArn, !Ref 'AWS::NoValue']
+
+  # Lists the feature catalog from catalog.json (ConfigurationBucket) so the nav
+  # can show entries for features that are installable/subscribe-able but not yet
+  # installed. Single GetObject of the catalog - no bucket listing.
+  ListCatalogFeaturesFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      IdpImage:
+        source: feature-platform/main-stack-extensions/lambdas/list_catalog_features
+        recipe: python
+    Properties:
+      PackageType: Image
+      ImageUri: !Sub "${ImageRepositoryUri}@<IMAGE_DIGEST:list-catalog-features>"
+      Architectures: [arm64]
+      VpcConfig: !If
+        - DeployInVPC
+        - SubnetIds: !Ref PrivateSubnetIds
+          SecurityGroupIds:
+            - !Ref LambdaSecurityGroupId
+        - !Ref AWS::NoValue
+      Tags:
+        idp:api-resolver: "true"
+      Role: !GetAtt FeaturePlatformLambdaRole.Arn
+      Tracing: !If [EnableXRayTracingCondition, Active, PassThrough]
+      Environment:
+        Variables:
+          HOST_DEPLOYMENT_TOOL: !Ref HostDeploymentTool
+          CONFIGURATION_BUCKET: !Ref ConfigurationBucketName
+          CATALOG_KEY: !Ref CatalogKey
+          LOG_LEVEL: !Ref LogLevel
+      LoggingConfig:
+        LogGroup: !Ref ListCatalogFeaturesFunctionLogGroup
+
+  ListCatalogFeaturesFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${AWS::StackName}/lambda/ListCatalogFeaturesFunction'
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !If [HasCustomerManagedEncryptionKey, !Ref CustomerManagedEncryptionKeyArn, !Ref 'AWS::NoValue']
+
+  # registerFeature / unregisterFeature has its own role, because it is the one
+  # function here that checks a feature's Workflow API service-role registration
+  # against the registering stack's resources (cloudformation:ListStackResources),
+  # and the other functions sharing FeaturePlatformLambdaRole have no use for that.
+  # It needs nothing of that role's Marketplace, configuration or stack grants.
+  RegisterFeatureFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref 'AWS::NoValue']
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: !Sub "lambda.${AWS::URLSuffix}" }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+        # X-Ray write, as for FeaturePlatformLambdaRole (see the note there).
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AWSXrayWriteOnlyAccess"
+        - !If
+          - DeployInVPC
+          - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+          - !Ref AWS::NoValue
+      Policies:
+        # The install hooks log to explicitly named groups. A late log delivery
+        # after this stack deletes a group would recreate it with no retention or
+        # key, under a name the next stack of the same name cannot create (#1754).
+        - PolicyName: KeepInstallHookLogGroupsDeleted
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Deny
+                Action: logs:CreateLogGroup
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${RegisterFeatureFunctionLogGroup}"
+                  - !GetAtt RegisterFeatureFunctionLogGroup.Arn
+        - PolicyName: InstalledFeaturesTableAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                Resource: !GetAtt InstalledFeaturesTable.Arn
+              # The table is encrypted with the main stack's key (SSESpecification
+              # above), and DynamoDB uses it with the caller's credentials.
+              - !If
+                - HasCustomerManagedEncryptionKey
+                - Effect: Allow
+                  Action:
+                    - kms:Encrypt
+                    - kms:Decrypt
+                    - kms:GenerateDataKey
+                    - kms:DescribeKey
+                  Resource: !Ref CustomerManagedEncryptionKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "dynamodb.${AWS::Region}.${AWS::URLSuffix}"
+                - !Ref AWS::NoValue
+        # The catalog entry's declared workflowServiceRoles. Single-object read of
+        # catalog.json, as listCatalogFeatures does; no ListBucket.
+        - !If
+          - HasConfigurationBucket
+          - PolicyName: CatalogRead
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action: s3:GetObject
+                  Resource: !Sub 'arn:${AWS::Partition}:s3:::${ConfigurationBucketName}/${CatalogKey}'
+                # The ConfigurationBucket is encrypted with the host's key.
+                - !If
+                  - HasCustomerManagedEncryptionKey
+                  - Effect: Allow
+                    Action: kms:Decrypt
+                    Resource: !Ref CustomerManagedEncryptionKeyArn
+                  - !Ref AWS::NoValue
+          - !Ref AWS::NoValue
+        # A role named in workflowServicePrincipals must be an AWS::IAM::Role
+        # resource of the stack calling registerFeature. Feature stacks have no
+        # name convention the host can rely on (an admin names them at launch), so
+        # the grant covers the stacks of this account and Region; it cannot be
+        # narrowed further by resource, and the action reads resource ids and
+        # types only, never a template, parameter or output.
+        - PolicyName: ListRegisteringStackResources
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: cloudformation:ListStackResources
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/*/*'
+
+  RegisterFeatureFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      IdpImage:
+        source: feature-platform/main-stack-extensions/lambdas/register_feature
+        recipe: python
+    Properties:
+      PackageType: Image
+      # Fixed name, and the export below is built from it rather than read with
+      # !GetAtt. The export is a contract with independently deployed extension
+      # stacks, and CloudFormation cannot change an export's value while a stack
+      # imports it, so the value must never move again. A later release cannot
+      # replace this function without giving it a new name (and a new export).
+      FunctionName: !Sub "${MainStackName}-fp-register-feature"
+      ImageUri: !Sub "${ImageRepositoryUri}@<IMAGE_DIGEST:register-feature>"
+      VpcConfig: !If
+        - DeployInVPC
+        - SubnetIds: !Ref PrivateSubnetIds
+          SecurityGroupIds:
+            - !Ref LambdaSecurityGroupId
+        - !Ref AWS::NoValue
+      Architectures: [arm64]
+      Role: !GetAtt RegisterFeatureFunctionRole.Arn
+      Tracing: !If [EnableXRayTracingCondition, Active, PassThrough]
+      Environment:
+        Variables:
+          INSTALLED_FEATURES_TABLE: !Ref InstalledFeaturesTable
+          CONFIGURATION_BUCKET: !Ref ConfigurationBucketName
+          CATALOG_KEY: !Ref CatalogKey
+          # Decides how a role in workflowServicePrincipals is tied to the
+          # registering deployment: only a Terraform host accepts the check for a
+          # Terraform install, which has no stack to list (see the function).
+          HOST_DEPLOYMENT_TOOL: !Ref HostDeploymentTool
+          # A Terraform install's deployment is <MainStackName>-feature-<featureId>.
+          MAIN_STACK_NAME: !Ref MainStackName
+          LOG_LEVEL: !Ref LogLevel
+      LoggingConfig:
+        LogGroup: !Ref RegisterFeatureFunctionLogGroup
+
+  # The install hooks run only during a feature stack's operation. They get their
+  # own group, like the resolvers, so that every log group the main deployment
+  # owns uses its key and its retention (#2626).
+  RegisterFeatureFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${AWS::StackName}/lambda/RegisterFeatureFunction'
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !If [HasCustomerManagedEncryptionKey, !Ref CustomerManagedEncryptionKeyArn, !Ref 'AWS::NoValue']
+
+  GetFeatureLaunchUrlFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      IdpImage:
+        source: feature-platform/main-stack-extensions/lambdas/get_feature_launch_url
+        recipe: python
+    Properties:
+      PackageType: Image
+      ImageUri: !Sub "${ImageRepositoryUri}@<IMAGE_DIGEST:get-feature-launch-url>"
+      Architectures: [arm64]
+      VpcConfig: !If
+        - DeployInVPC
+        - SubnetIds: !Ref PrivateSubnetIds
+          SecurityGroupIds:
+            - !Ref LambdaSecurityGroupId
+        - !Ref AWS::NoValue
+      Tags:
+        idp:api-resolver: "true"
+      Role: !GetAtt FeaturePlatformLambdaRole.Arn
+      Tracing: !If [EnableXRayTracingCondition, Active, PassThrough]
+      Environment:
+        Variables:
+          INSTALLED_FEATURES_TABLE: !Ref InstalledFeaturesTable
+          CONFIGURATION_BUCKET: !Ref ConfigurationBucketName
+          CATALOG_KEY: !Ref CatalogKey
+          # Region for the bare OSS template URL (artifacts bucket = same region
+          # as this stack).
+          ARTIFACT_REGION: !Ref ArtifactRegion
+          # Marketplace features: entitlement check before presigning the
+          # private seller-bucket template. Mirrors check_feature_entitlement.
+          DEFAULT_CUSTOMER_IDENTIFIER: !Ref DefaultCustomerIdentifier
+          AWS_ENDPOINT_URL_MARKETPLACE_ENTITLEMENT_SERVICE: !Ref SimulatorEntitlementEndpoint
+          MAIN_STACK_NAME: !Ref MainStackName
+          ADMIN_GROUP: !Ref AdminGroupName
+          LOG_LEVEL: !Ref LogLevel
+          # On a Terraform host the resolver builds no CloudFormation URL and
+          # makes no CloudFormation call (getExtensionTerraformConfiguration).
+          HOST_DEPLOYMENT_TOOL: !Ref HostDeploymentTool
+      LoggingConfig:
+        LogGroup: !Ref GetFeatureLaunchUrlFunctionLogGroup
+
+  GetFeatureLaunchUrlFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${AWS::StackName}/lambda/GetFeatureLaunchUrlFunction'
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !If [HasCustomerManagedEncryptionKey, !Ref CustomerManagedEncryptionKeyArn, !Ref 'AWS::NoValue']
+
+  CheckFeatureEntitlementFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      IdpImage:
+        source: feature-platform/main-stack-extensions/lambdas/check_feature_entitlement
+        recipe: python
+    Properties:
+      PackageType: Image
+      ImageUri: !Sub "${ImageRepositoryUri}@<IMAGE_DIGEST:check-feature-entitlement>"
+      Architectures: [arm64]
+      VpcConfig: !If
+        - DeployInVPC
+        - SubnetIds: !If [UseEgressSubnets, !Ref EgressSubnetIds, !Ref PrivateSubnetIds]
+          SecurityGroupIds:
+            - !If [UseEgressSecurityGroup, !Ref EgressSecurityGroupId, !Ref LambdaSecurityGroupId]
+        - !Ref AWS::NoValue
+      Tags:
+        idp:api-resolver: "true"
+      Role: !GetAtt FeaturePlatformLambdaRole.Arn
+      Tracing: !If [EnableXRayTracingCondition, Active, PassThrough]
+      Environment:
+        Variables:
+          # productCode is read from the feature's InstalledFeatures row (baked
+          # from the manifest at install) - no per-feature host configuration.
+          INSTALLED_FEATURES_TABLE: !Ref InstalledFeaturesTable
+          DEFAULT_CUSTOMER_IDENTIFIER: !Ref DefaultCustomerIdentifier
+          # Buyer AWS account - the deterministic GetEntitlements filter shared
+          # with subscribeFeature when no explicit CustomerIdentifier is present
+          # (the simulator mints a random CustomerIdentifier per subscribe).
+          DEFAULT_BUYER_ACCOUNT_ID: !Ref DefaultBuyerAccountId
+          # Kill switch only ('auto' = check nothing), plus step 3 of the
+          # resolver's migration chain for a catalog with no `licenseMode`.
+          SIMULATOR_SOURCE_TAG: !Ref SubscriptionMode
+          # WHERE the simulator lives. Stack-scoped on purpose: the stack says
+          # where the simulator is, each extension's `licenseMode` says whether
+          # it uses it. Location is a property of the deployment; authority is a
+          # property of the extension.
+          #
+          # Deliberately NOT passed as AWS_ENDPOINT_URL_MARKETPLACE_* any more.
+          # Those variables are per-FUNCTION, so while boto3 read the endpoint
+          # from the environment this one Lambda could only ever be aimed at one
+          # authority - the simulator for every extension, or real AWS for every
+          # extension. That was not a stack-wide policy choice; it was what
+          # forced stack-wide behaviour. The resolver now passes endpoint_url
+          # explicitly per request, selected from the feature's own licenseMode,
+          # and pops the legacy variables at import so "no endpoint" genuinely
+          # means real AWS. Blank = no simulator on this stack.
+          MARKETPLACE_SIMULATOR_ENDPOINT: !Ref SimulatorEntitlementEndpoint
+          # AWS Marketplace lives in us-east-1; the buyer-side Agreement API used
+          # by licenseMode=marketplace-live is not available in every region.
+          MARKETPLACE_AGREEMENT_REGION: !Ref MarketplaceAgreementRegion
+          # Catalog lookup: OSS features short-circuit to ACTIVE (install-direct,
+          # no entitlement), and marketplace features resolve productCode /
+          # productId from here when not yet installed. Mirrors
+          # GetFeatureLaunchUrlFunction.
+          CONFIGURATION_BUCKET: !Ref ConfigurationBucketName
+          CATALOG_KEY: !Ref CatalogKey
+          LOG_LEVEL: !Ref LogLevel
+      LoggingConfig:
+        LogGroup: !Ref CheckFeatureEntitlementFunctionLogGroup
+
+  CheckFeatureEntitlementFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${AWS::StackName}/lambda/CheckFeatureEntitlementFunction'
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !If [HasCustomerManagedEncryptionKey, !Ref CustomerManagedEncryptionKeyArn, !Ref 'AWS::NoValue']
+
+  # Admin-only Mutation resolvers that POST to the simulator's admin API to
+  # flip an entitlement on/off. Real-Marketplace deployments (no simulator
+  # endpoint) will get a SubscribeError at runtime - in that case the UI is
+  # expected to redirect to the Marketplace Subscription Management portal
+  # rather than invoking these mutations. Kept behind the same admin group
+  # check as getFeatureLaunchUrl.
+  SubscribeFeatureFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      IdpImage:
+        source: feature-platform/main-stack-extensions/lambdas/subscribe_feature
+        recipe: python
+    Properties:
+      PackageType: Image
+      ImageUri: !Sub "${ImageRepositoryUri}@<IMAGE_DIGEST:subscribe-feature>"
+      Architectures: [arm64]
+      VpcConfig: !If
+        - DeployInVPC
+        - SubnetIds: !Ref PrivateSubnetIds
+          SecurityGroupIds:
+            - !Ref LambdaSecurityGroupId
+        - !Ref AWS::NoValue
+      Tags:
+        idp:api-resolver: "true"
+      Role: !GetAtt FeaturePlatformLambdaRole.Arn
+      Tracing: !If [EnableXRayTracingCondition, Active, PassThrough]
+      Environment:
+        Variables:
+          SIMULATOR_ADMIN_ENDPOINT: !Ref SimulatorEntitlementEndpoint
+          # productCode + marketplaceListingUrl come from the feature's
+          # InstalledFeatures row (baked from the manifest at install), falling
+          # back to catalog.json - which is the path that actually matters here,
+          # since Subscribe runs BEFORE the install row exists.
+          INSTALLED_FEATURES_TABLE: !Ref InstalledFeaturesTable
+          CONFIGURATION_BUCKET: !Ref ConfigurationBucketName
+          CATALOG_KEY: !Ref CatalogKey
+          FEATURE_OFFER_ID_MAP: !Ref FeatureOfferIdMap
+          DEFAULT_CUSTOMER_IDENTIFIER: !Ref DefaultCustomerIdentifier
+          DEFAULT_BUYER_ACCOUNT_ID: !Ref DefaultBuyerAccountId
+          ADMIN_GROUP: !Ref AdminGroupName
+          SIMULATOR_SOURCE_TAG: !Ref SubscriptionMode
+          LOG_LEVEL: !Ref LogLevel
+      LoggingConfig:
+        LogGroup: !Ref SubscribeFeatureFunctionLogGroup
+
+  SubscribeFeatureFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${AWS::StackName}/lambda/SubscribeFeatureFunction'
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !If [HasCustomerManagedEncryptionKey, !Ref CustomerManagedEncryptionKeyArn, !Ref 'AWS::NoValue']
+
+  UnsubscribeFeatureFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      IdpImage:
+        source: feature-platform/main-stack-extensions/lambdas/unsubscribe_feature
+        recipe: python
+    Properties:
+      PackageType: Image
+      ImageUri: !Sub "${ImageRepositoryUri}@<IMAGE_DIGEST:unsubscribe-feature>"
+      Architectures: [arm64]
+      VpcConfig: !If
+        - DeployInVPC
+        - SubnetIds: !If [UseEgressSubnets, !Ref EgressSubnetIds, !Ref PrivateSubnetIds]
+          SecurityGroupIds:
+            - !If [UseEgressSecurityGroup, !Ref EgressSecurityGroupId, !Ref LambdaSecurityGroupId]
+        - !Ref AWS::NoValue
+      Tags:
+        idp:api-resolver: "true"
+      Role: !GetAtt FeaturePlatformLambdaRole.Arn
+      Tracing: !If [EnableXRayTracingCondition, Active, PassThrough]
+      Environment:
+        Variables:
+          SIMULATOR_ADMIN_ENDPOINT: !Ref SimulatorEntitlementEndpoint
+          # When set, the expire call goes here, SigV4-signed (see the
+          # InvokeSimulatorControlEndpoint policy on FeaturePlatformLambdaRole).
+          SIMULATOR_CONTROL_ENDPOINT: !Ref SimulatorControlEndpoint
+          # productCode comes from the feature's InstalledFeatures row.
+          INSTALLED_FEATURES_TABLE: !Ref InstalledFeaturesTable
+          DEFAULT_CUSTOMER_IDENTIFIER: !Ref DefaultCustomerIdentifier
+          # Buyer AWS account + entitlement endpoint: when no explicit
+          # CustomerIdentifier is present, unsubscribe resolves the random
+          # simulator-minted CustomerIdentifier via GetEntitlements filtered by
+          # this account (the deterministic key subscribe records under) before
+          # POSTing the expire to the simulator admin API. Mirrors
+          # CheckFeatureEntitlementFunction.
+          DEFAULT_BUYER_ACCOUNT_ID: !Ref DefaultBuyerAccountId
+          AWS_ENDPOINT_URL_MARKETPLACE_ENTITLEMENT_SERVICE: !Ref SimulatorEntitlementEndpoint
+          ADMIN_GROUP: !Ref AdminGroupName
+          SIMULATOR_SOURCE_TAG: !Ref SubscriptionMode
+          LOG_LEVEL: !Ref LogLevel
+      LoggingConfig:
+        LogGroup: !Ref UnsubscribeFeatureFunctionLogGroup
+
+  UnsubscribeFeatureFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${AWS::StackName}/lambda/UnsubscribeFeatureFunction'
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !If [HasCustomerManagedEncryptionKey, !Ref CustomerManagedEncryptionKeyArn, !Ref 'AWS::NoValue']
+
+  RegisterFeatureHooksFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      IdpImage:
+        source: feature-platform/main-stack-extensions/lambdas/register_feature_hooks
+        recipe: python
+    Condition: HasConfigurationTable
+    Properties:
+      PackageType: Image
+      # Fixed name: see RegisterFeatureFunction.
+      FunctionName: !Sub "${MainStackName}-fp-register-feature-hooks"
+      ImageUri: !Sub "${ImageRepositoryUri}@<IMAGE_DIGEST:register-feature-hooks>"
+      VpcConfig: !If
+        - DeployInVPC
+        - SubnetIds: !Ref PrivateSubnetIds
+          SecurityGroupIds:
+            - !Ref LambdaSecurityGroupId
+        - !Ref AWS::NoValue
+      Architectures: [arm64]
+      Role: !GetAtt FeaturePlatformLambdaRole.Arn
+      Tracing: !If [EnableXRayTracingCondition, Active, PassThrough]
+      Environment:
+        Variables:
+          CONFIGURATION_TABLE: !Ref ConfigurationTableName
+          # Read by the version guard of the removal operation (GetItem, already
+          # granted to FeaturePlatformLambdaRole).
+          INSTALLED_FEATURES_TABLE: !Ref InstalledFeaturesTable
+          LOG_LEVEL: !Ref LogLevel
+      LoggingConfig:
+        LogGroup: !Ref RegisterFeatureHooksFunctionLogGroup
+
+  RegisterFeatureHooksFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: HasConfigurationTable
+    Properties:
+      LogGroupName: !Sub '/${AWS::StackName}/lambda/RegisterFeatureHooksFunction'
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !If [HasCustomerManagedEncryptionKey, !Ref CustomerManagedEncryptionKeyArn, !Ref 'AWS::NoValue']
+
+  # applyFeatureConfigPreset / removeFeatureConfigPreset resolver. Writes a
+  # feature's bundled config preset (manifest `configPreset.path`, uploaded
+  # by the publisher and downloaded by the feature stack's ui-deployer) into
+  # the ConfigurationTable as a NEW, NON-ACTIVE version named
+  # `Config#<featureId>-v<version>`. An admin then activates it from the
+  # Configuration UI - installation never silently changes the active config.
+  ApplyFeatureConfigPresetFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      IdpImage:
+        source: feature-platform/main-stack-extensions/lambdas/apply_feature_config_preset
+        recipe: python
+    Condition: HasConfigurationTable
+    Properties:
+      PackageType: Image
+      # Fixed name: see RegisterFeatureFunction.
+      FunctionName: !Sub "${MainStackName}-fp-apply-feature-config-preset"
+      ImageUri: !Sub "${ImageRepositoryUri}@<IMAGE_DIGEST:apply-feature-config-preset>"
+      Architectures: [arm64]
+      VpcConfig: !If
+        - DeployInVPC
+        - SubnetIds: !Ref PrivateSubnetIds
+          SecurityGroupIds:
+            - !Ref LambdaSecurityGroupId
+        - !Ref AWS::NoValue
+      Role: !GetAtt FeaturePlatformLambdaRole.Arn
+      Tracing: !If [EnableXRayTracingCondition, Active, PassThrough]
+      # Importing idp_common (pydantic + the config models), reading the host
+      # default, merging the preset over it and writing a revision body to S3 does
+      # not fit the 3s default. Install-time only, so the headroom is free.
+      Timeout: 120
+      MemorySize: 1024
+      Environment:
+        Variables:
+          CONFIGURATION_TABLE: !Ref ConfigurationTableName
+          # Revision bodies live here. Without it, ConfigRevisionStore treats
+          # history as DISABLED and silently records nothing - the same trap the
+          # SDK hit before it exported this variable.
+          CONFIGURATION_BUCKET: !Ref ConfigurationBucketName
+          # Read by the version guard of the removal operation (GetItem, already
+          # granted to FeaturePlatformLambdaRole).
+          INSTALLED_FEATURES_TABLE: !Ref InstalledFeaturesTable
+          LOG_LEVEL: !Ref LogLevel
+      LoggingConfig:
+        LogGroup: !Ref ApplyFeatureConfigPresetFunctionLogGroup
+
+  ApplyFeatureConfigPresetFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: HasConfigurationTable
+    Properties:
+      LogGroupName: !Sub '/${AWS::StackName}/lambda/ApplyFeatureConfigPresetFunction'
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !If [HasCustomerManagedEncryptionKey, !Ref CustomerManagedEncryptionKeyArn, !Ref 'AWS::NoValue']
+
+  ###########################################################################
+  # WebUIBucket prefix-scoped policy
+  # -----------------------------------------------------------------
+  # This is the bucket policy **statement** that the main stack's
+  # WebUIBucketPolicy must include when the feature platform is enabled.
+  # Because CFN doesn't allow a nested stack to modify a bucket policy owned
+  # by the parent, we expose a SSM Parameter here that the main stack's
+  # WebUIBucketPolicy `Fn::Transform` (or apply-to-main-stack.md patch) merges.
+  #
+  # The policy allows any same-account principal tagged with
+  #   aws:PrincipalTag/idp:feature-id=<id>
+  # to write under features/<id>/*. The ui-deployer custom resource in each
+  # feature stack assumes a role that carries that session tag.
+  ###########################################################################
+  ###########################################################################
+  # Extensions on a Terraform host (IsTerraformHost)
+  # -----------------------------------------------------------------
+  # On a Terraform host the extension pages do not open the CloudFormation
+  # console. ExtensionTerraformFunction serves the three admin-only fields:
+  #   getExtensionTerraformConfiguration - the root configuration and commands
+  #     for the customer's own pipeline (always, on a Terraform host);
+  #   startExtensionTerraformRun / getExtensionTerraformRun - refused: the
+  #     extension Terraform runner was removed in 0.7.1. They stay, with their
+  #     authorization, so a caller gets a reason rather than an unknown field.
+  # It reads only modules this host's catalog names, checked against their
+  # sha256 (idp_sdk/_core/extension_terraform_host.py). No CodeBuild.
+  #
+  # What the runner left on a host that had it (IsExtensionTerraformRunner)
+  # stays, unchanged: the state bucket and its policy, ExtensionRoleBoundaryPolicy
+  # (the boundary of every role a run created), the two SSM values
+  # `idp-feature-cli deploy --terraform --terraform-state runner` reads, and the
+  # runs table (unused; deleting it is a stateful deletion idp-cli deploy
+  # --terraform refuses). Keep their properties as they are: a change to a
+  # create-only one replaces the resource. The configuration names the state
+  # bucket whenever it exists (STATE_BUCKET below), so a former runner user is
+  # never sent to a fresh local state beside resources that already exist.
+  # scripts/tests/test_extension_runner_retirement.py holds both.
+  ###########################################################################
+  ExtensionTerraformFunction:
+    Type: AWS::Serverless::Function
+    Condition: IsTerraformHost
+    Metadata:
+      IdpImage:
+        source: feature-platform/main-stack-extensions/lambdas/extension_terraform
+        recipe: python
+    Properties:
+      PackageType: Image
+      ImageUri: !Sub "${ImageRepositoryUri}@<IMAGE_DIGEST:extension-terraform>"
+      Architectures: [arm64]
+      # Reads a module zip and renders the configuration.
+      Timeout: 60
+      MemorySize: 512
+      # The host's private subnets: it reads only S3 (the gateway endpoint). It
+      # was on the egress subnets for the retired runner's task, which called IAM.
+      VpcConfig: !If
+        - DeployInVPC
+        - SubnetIds: !Ref PrivateSubnetIds
+          SecurityGroupIds:
+            - !Ref LambdaSecurityGroupId
+        - !Ref AWS::NoValue
+      Tags:
+        idp:api-resolver: "true"
+      Role: !GetAtt ExtensionTerraformFunctionRole.Arn
+      Tracing: !If [EnableXRayTracingCondition, Active, PassThrough]
+      Environment:
+        Variables:
+          MAIN_STACK_NAME: !Ref MainStackName
+          ADMIN_GROUP: !Ref AdminGroupName
+          HOST_DEPLOYMENT_TOOL: !Ref HostDeploymentTool
+          CONFIGURATION_BUCKET: !Ref ConfigurationBucketName
+          CATALOG_KEY: !Ref CatalogKey
+          ARTIFACT_BUCKET: !Ref ArtifactBucketName
+          ARTIFACT_PREFIX: !Ref ArtifactPrefix
+          # The boundary the generated configuration and its command give every
+          # role. On a host that had the extension Terraform runner it is the one
+          # the runner put on every role it created (the value
+          # /idp/<host>/ExtensionTerraformPermissionsBoundaryArn publishes), so an
+          # apply against the runner's state never plans its removal.
+          PERMISSIONS_BOUNDARY_ARN: !If
+            - IsExtensionTerraformRunner
+            - !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref ExtensionRoleBoundaryPolicy]
+            - !Ref PermissionsBoundaryArn
+          # The runner's state bucket whenever the host keeps it, so the
+          # configuration and idp-feature-cli --terraform-state runner manage an
+          # extension the runner installed in the state it was installed with.
+          STATE_BUCKET: !If [IsExtensionTerraformRunner, !Ref ExtensionTerraformStateBucket, '']
+          # Read only together with STATE_BUCKET.
+          STATE_KMS_KEY_ARN: !Ref CustomerManagedEncryptionKeyArn
+          # The host value LoggingBucketName: where a module's custom-resource
+          # bridge bucket logs its access, as idp-feature-cli sets it.
+          LOGGING_BUCKET_NAME: !Ref LoggingBucketName
+          LOG_LEVEL: !Ref LogLevel
+      LoggingConfig:
+        LogGroup: !Ref ExtensionTerraformFunctionLogGroup
+
+  ExtensionTerraformFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: IsTerraformHost
+    Properties:
+      LogGroupName: !Sub '/${AWS::StackName}/lambda/ExtensionTerraformFunction'
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !If [HasCustomerManagedEncryptionKey, !Ref CustomerManagedEncryptionKeyArn, !Ref 'AWS::NoValue']
+
+  ExtensionTerraformFunctionRole:
+    Type: AWS::IAM::Role
+    Condition: IsTerraformHost
+    Properties:
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref 'AWS::NoValue']
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: !Sub "lambda.${AWS::URLSuffix}" }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AWSXrayWriteOnlyAccess"
+        - !If
+          - DeployInVPC
+          - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+          - !Ref AWS::NoValue
+      Policies:
+        - PolicyName: ExtensionTerraformRead
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Deny
+                Action: logs:CreateLogGroup
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ExtensionTerraformFunctionLogGroup}"
+                  - !GetAtt ExtensionTerraformFunctionLogGroup.Arn
+              # The catalog (which extensions exist and where they are published).
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ConfigurationBucketName}/${CatalogKey}'
+              # The extensions this release published: their pointers, module
+              # zips and .sha256 files. A marketplace extension's are public-read
+              # in its seller bucket and are read unsigned, with no grant.
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ArtifactBucketName}/${ArtifactPrefix}/extensions/*'
+              - !If
+                - HasCustomerManagedEncryptionKey
+                - Effect: Allow
+                  Action:
+                    - kms:Decrypt
+                    - kms:Encrypt
+                    - kms:GenerateDataKey
+                    - kms:DescribeKey
+                  Resource: !Ref CustomerManagedEncryptionKeyArn
+                - !Ref AWS::NoValue
+
+  # The retired runner's run history. Nothing reads or writes it any more; it
+  # stays this release because deleting a table is a stateful deletion that
+  # idp-cli deploy --terraform refuses, which would block the upgrade of every
+  # host that had the runner. A later release removes it.
+  ExtensionTerraformRunsTable:
+    Type: AWS::DynamoDB::Table
+    Condition: IsExtensionTerraformRunner
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: featureId
+          AttributeType: S
+        - AttributeName: runId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: featureId
+          KeyType: HASH
+        - AttributeName: runId
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !If [HasCustomerManagedEncryptionKey, !Ref CustomerManagedEncryptionKeyArn, !Ref 'AWS::NoValue']
+
+  # The Terraform state the retired runner kept, one object per extension
+  # (extensions/<host>-feature-<id>/terraform.tfstate, with the
+  # installed-module.zip record beside it), locked with S3-native locking
+  # (use_lockfile). idp-feature-cli deploy --terraform --terraform-state runner
+  # and the generated configuration use it now. Retained: deleting the host
+  # must not orphan the extensions it installed by losing their state.
+  ExtensionTerraformStateBucket:
+    Type: AWS::S3::Bucket
+    Condition: IsExtensionTerraformRunner
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: !If [HasCustomerManagedEncryptionKey, 'aws:kms', AES256]
+              KMSMasterKeyID: !If [HasCustomerManagedEncryptionKey, !Ref CustomerManagedEncryptionKeyArn, !Ref 'AWS::NoValue']
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      LoggingConfiguration: !If
+        - HasLoggingBucket
+        - DestinationBucketName: !Ref LoggingBucketName
+          LogFilePrefix: extension-terraform-state-logs/
+        - !Ref AWS::NoValue
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldStateVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 90
+          - Id: AbortIncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  ExtensionTerraformStateBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: IsExtensionTerraformRunner
+    Properties:
+      Bucket: !Ref ExtensionTerraformStateBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt ExtensionTerraformStateBucket.Arn
+              - !Sub '${ExtensionTerraformStateBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  # The boundary every role a run of the retired runner created carries when
+  # the host has no PermissionsBoundaryArn of its own (with one, that boundary
+  # is used), and that --terraform-state runner and the generated configuration
+  # keep on them. It allows the services extension functions call and no IAM
+  # write, passes only extension roles, and grants keys only to AWS services. It
+  # still allows data access to the host's buckets, tables, queues and topics,
+  # which extensions read and write, but no change to their policies,
+  # encryption, lifecycle or existence (NoHostResourceControl). Not named
+  # <MainStackName>-feature-*, so an extension cannot change it. Its
+  # Description is create-only: leave it as it is, or the policy is replaced
+  # under the roles that use it.
+  ExtensionRoleBoundaryPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: IsExtensionTerraformRunnerWithoutBoundary
+    Properties:
+      Description: Permissions boundary of the roles the extension Terraform runner creates.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ExtensionWorkloads
+            Effect: Allow
+            Action:
+              - athena:*
+              - aws-marketplace:*
+              - bedrock:*
+              - bedrock-agentcore:*
+              - cloudwatch:*
+              - comprehend:*
+              - dynamodb:*
+              - ec2:CreateNetworkInterface
+              - ec2:DeleteNetworkInterface
+              - ec2:Describe*
+              - ec2:AssignPrivateIpAddresses
+              - ec2:UnassignPrivateIpAddresses
+              - ecr:*
+              - events:PutEvents
+              - events:Describe*
+              - events:List*
+              - execute-api:*
+              - glue:*
+              - kms:Decrypt
+              - kms:Encrypt
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+              - logs:*
+              - s3:*
+              - scheduler:*
+              - secretsmanager:GetSecretValue
+              - sns:*
+              - sqs:*
+              - ssm:GetParameter*
+              - states:Describe*
+              - states:List*
+              - states:Get*
+              - states:StopExecution
+              - states:SendTask*
+              - sts:GetCallerIdentity
+              - tag:GetResources
+              - textract:*
+              - xray:*
+              - cloudformation:Describe*
+              - cloudformation:List*
+              - cloudformation:Get*
+              - iam:GetRole
+              - iam:CreateServiceLinkedRole
+            Resource: '*'
+          # A service the role hands the key to (Lambda, SQS) may hold a grant for
+          # it; no other principal may.
+          - Sid: GrantsForServices
+            Effect: Allow
+            Action: kms:CreateGrant
+            Resource: '*'
+            Condition:
+              Bool:
+                kms:GrantIsForAWSResource: 'true'
+          # Data access to the host's buckets, tables, queues and topics, as an
+          # extension needs, but no change to them: their policies, encryption,
+          # lifecycle, retention or existence stay the host's. An extension's own
+          # resources (<MainStackName>-feature-*, the bridge's bucket) are exempt.
+          - Sid: NoHostResourceControl
+            Effect: Deny
+            Action:
+              - s3:DeleteBucket
+              - s3:DeleteBucketPolicy
+              - s3:PutBucketAcl
+              - s3:PutBucketPolicy
+              - s3:PutBucketPublicAccessBlock
+              - s3:PutBucketVersioning
+              - s3:PutBucketOwnershipControls
+              - s3:PutBucketLogging
+              - s3:PutEncryptionConfiguration
+              - s3:PutLifecycleConfiguration
+              - s3:PutReplicationConfiguration
+              - s3:PutBucketObjectLockConfiguration
+              - s3:PutBucketNotification
+              - dynamodb:DeleteTable
+              - dynamodb:UpdateTable
+              - dynamodb:DeleteBackup
+              - dynamodb:UpdateContinuousBackups
+              - dynamodb:UpdateTimeToLive
+              - dynamodb:PutResourcePolicy
+              - dynamodb:DeleteResourcePolicy
+              - sqs:DeleteQueue
+              - sqs:SetQueueAttributes
+              - sqs:AddPermission
+              - sqs:RemovePermission
+              - sns:DeleteTopic
+              - sns:SetTopicAttributes
+              - sns:AddPermission
+              - sns:RemovePermission
+              - logs:DeleteLogGroup
+              - logs:PutRetentionPolicy
+              - logs:DeleteRetentionPolicy
+              - logs:DisassociateKmsKey
+            NotResource:
+              - !Sub 'arn:${AWS::Partition}:s3:::*-feature-*'
+              - !Sub 'arn:${AWS::Partition}:s3:::*-cfnbridge-*'
+              - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${MainStackName}-feature-*'
+              - !Sub 'arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:${MainStackName}-feature-*'
+              - !Sub 'arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:${MainStackName}-feature-*'
+              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${MainStackName}-feature-*'
+          # A host API resolver takes its caller from the event, so invoking one
+          # directly would skip the API's group check: none may be invoked.
+          # Lambda: the extension's own functions, and the host's three install
+          # hooks (<MainStackName>-fp-*) its registration invokes.
+          - Sid: ExtensionFunctions
+            Effect: Allow
+            Action: lambda:*
+            Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${MainStackName}-feature-*'
+            Condition:
+              StringEquals:
+                "aws:ResourceTag/idp:extension-runner": !Ref MainStackName
+          - Sid: HostInstallHooks
+            Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${MainStackName}-fp-*'
+          - Sid: NoApiResolverInvoke
+            Effect: Deny
+            Action: lambda:InvokeFunction
+            Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:*"
+            Condition:
+              StringEquals:
+                "aws:ResourceTag/idp:api-resolver": "true"
+          # An extension may hand its own roles to a service (the Test Set
+          # Generator passes its AgentCore execution role), and no other role.
+          - Sid: PassOnlyExtensionRoles
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${MainStackName}-feature-*'
+            Condition:
+              StringEquals:
+                "iam:ResourceTag/idp:extension-runner": !Ref MainStackName
+          # Starting an execution runs as the state machine's role: only an
+          # extension state machine a run made may be started.
+          - Sid: ExtensionStateMachines
+            Effect: Allow
+            Action:
+              - states:StartExecution
+              - states:StartSyncExecution
+            Resource: !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${MainStackName}-feature-*'
+            Condition:
+              StringEquals:
+                "aws:ResourceTag/idp:extension-runner": !Ref MainStackName
+
+  ###########################################################################
+  # Host values for extensions (idp_feature_sdk.host_values). One String
+  # parameter per value at /idp/<MainStackName>/<Name>, the same names as the
+  # <MainStackName>-<Name> exports in Outputs, which stay for extensions that
+  # still import them. ApplicationWebUrl, HostVersion and
+  # HttpApiFieldFunctionMapParameterName are written by the root template,
+  # because this stack cannot depend on the web endpoint without a cycle. A Terraform host has no exports, so this set is what every
+  # host has. Each parameter carries its export's Value and Condition
+  # (scripts/tests/test_feature_stack_host_contract.py). No value is a secret,
+  # so none is a SecureString. The names are append-only within contract
+  # version 1: CloudFormation does not refuse removing a parameter an
+  # extension reads, the way it refuses removing an imported export.
+  ###########################################################################
+  HostValuesContractVersionParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/ContractVersion'
+      Type: String
+      Description: Version of the host-value contract this host publishes under /idp/<host>/.
+      Value: '1'
+
+  # What deployed this host (idp_feature_sdk.host_values.DEPLOYMENT_TOOL_NAME):
+  # 'terraform' in the Terraform module, 'cloudformation' everywhere else. The
+  # label stack's ManagedBy tag cannot answer this, because the label may be off.
+  HostDeploymentToolParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/HostDeploymentTool'
+      Type: String
+      Description: What deployed this host, cloudformation or terraform.
+      Value: !Ref HostDeploymentTool
+
+  # Client values: what idp-cli and the SDK read to address this host by name
+  # through Parameter Store rather than CloudFormation (issue 2880). Not host
+  # values: an extension does not read them, and they have no export.
+  # /idp/<host>/ContractRevision says the set is published; a reader treats its
+  # absence as revision 1 (the 0.7.0 set) and resolves the host through
+  # CloudFormation. Revision 3 adds the client values the API resolver stack
+  # publishes (nested/api-resolvers/template.yaml); revision 4 adds the host
+  # value LoggingBucketName (below), revision 5 the simulator control
+  # endpoint below, and revision 6 the host values ReportingBucketKmsKeyArn and
+  # TrackingIndexBackfillStateMachineArn (below), and revision 7 the client
+  # value DataRetentionInDays the API resolver stack publishes. Revisions add names within
+  # contract version 1 and never remove one, so ContractVersion stays '1': an idp-feature-cli of 0.7.0 refuses
+  # any other version.
+  HostContractRevisionParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/ContractRevision'
+      Type: String
+      Description: Revision of host-value contract version 1 this host publishes under /idp/<host>/.
+      Value: '7'
+
+  # The marketplace simulator's IAM-authorized control endpoint
+  # (idp_feature_sdk.host_values.SIMULATOR_CONTROL_ENDPOINT_NAME), which
+  # idp-feature-cli signs its simulator control calls for. A contract value from
+  # revision 5: no export, no extension reads it, and published only when set,
+  # because a Parameter Store value cannot be empty.
+  HostSimulatorControlEndpointParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasSimulatorControlEndpoint
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/FeaturePlatformSimulatorControlEndpoint'
+      Type: String
+      Description: The marketplace simulator's IAM-authorized control endpoint.
+      Value: !Ref SimulatorControlEndpoint
+
+  HostClientStateMachineArnParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/StateMachineArn'
+      Type: String
+      Description: Client value StateMachineArn for idp-cli and the SDK.
+      Value: !Ref StateMachineArn
+
+  HostClientLookupFunctionNameParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/LookupFunctionName'
+      Type: String
+      Description: Client value LookupFunctionName for idp-cli and the SDK.
+      Value: !Ref LookupFunctionName
+
+  HostClientDocumentQueueUrlParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/DocumentQueueUrl'
+      Type: String
+      Description: Client value DocumentQueueUrl for idp-cli and the SDK.
+      Value: !Ref DocumentQueueUrl
+
+  HostClientHITLTableNameParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/HITLTableName'
+      Type: String
+      Description: Client value HITLTableName for idp-cli and the SDK.
+      Value: !Ref HITLTableName
+
+  # A host value (with its export below) from contract revision 2, which idp-cli
+  # and the SDK also read; extensions that write evaluation baselines read it.
+  HostValueEvaluationBaselineBucketNameParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/EvaluationBaselineBucketName'
+      Type: String
+      Description: Host value EvaluationBaselineBucketName for extensions (same value as the export).
+      Value: !Ref EvaluationBaselineBucketName
+
+  # A host value (with its export below) from contract revision 4: the host's
+  # access-log bucket. An extension's custom-resource bridge bucket on a Terraform
+  # install logs its access there; the installer reads it only from a host of
+  # revision 4 or later.
+  HostValueLoggingBucketNameParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasLoggingBucket
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/LoggingBucketName'
+      Type: String
+      Description: Host value LoggingBucketName for extensions (same value as the export).
+      Value: !Ref LoggingBucketName
+
+  # Where the retired extension Terraform runner kept each extension's state
+  # (idp_feature_sdk.host_values.RUNNER_STATE_BUCKET_NAME), so `idp-feature-cli
+  # deploy --terraform --terraform-state runner` manages an extension the runner
+  # installed in the state it was installed with. A contract value, like
+  # HostDeploymentTool: it has no export, and only a Terraform host that had the
+  # runner publishes it.
+  ExtensionTerraformStateBucketNameParameter:
+    Type: AWS::SSM::Parameter
+    Condition: IsExtensionTerraformRunner
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/ExtensionTerraformStateBucketName'
+      Type: String
+      Description: The bucket the extension Terraform runner keeps extension state in.
+      Value: !Ref ExtensionTerraformStateBucket
+
+  # The permissions boundary the retired runner put on every role an extension
+  # created (idp_feature_sdk.host_values.RUNNER_PERMISSIONS_BOUNDARY_NAME).
+  # `--terraform-state runner` applies it too, so a deploy sharing the runner's
+  # state never plans its removal from the roles the runner made. Published only
+  # by a Terraform host that had the runner.
+  ExtensionTerraformPermissionsBoundaryArnParameter:
+    Type: AWS::SSM::Parameter
+    Condition: IsExtensionTerraformRunner
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/ExtensionTerraformPermissionsBoundaryArn'
+      Type: String
+      Description: The permissions boundary the extension Terraform runner puts on every extension role.
+      Value: !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref ExtensionRoleBoundaryPolicy]
+
+  HostValueConfigurationBucketNameParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasConfigurationBucket
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/ConfigurationBucketName'
+      Type: String
+      Description: Host value ConfigurationBucketName for extensions (same value as the export).
+      Value: !Ref ConfigurationBucketName
+
+  HostValueConfigurationTableArnParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasConfigurationTable
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/ConfigurationTableArn'
+      Type: String
+      Description: Host value ConfigurationTableArn for extensions (same value as the export).
+      Value: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ConfigurationTableName}'
+
+  HostValueConfigurationTableNameParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasConfigurationTable
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/ConfigurationTableName'
+      Type: String
+      Description: Host value ConfigurationTableName for extensions (same value as the export).
+      Value: !Ref ConfigurationTableName
+
+  HostValueCustomerManagedEncryptionKeyArnParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/CustomerManagedEncryptionKeyArn'
+      Type: String
+      Description: Host value CustomerManagedEncryptionKeyArn for extensions (same value as the export).
+      Value: !Ref CustomerManagedEncryptionKeyArn
+
+  HostValueDiscoveryBucketNameParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasDiscoveryBucket
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/DiscoveryBucketName'
+      Type: String
+      Description: Host value DiscoveryBucketName for extensions (same value as the export).
+      Value: !Ref DiscoveryBucketName
+
+  HostValueInputBucketNameParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasInputBucket
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/InputBucketName'
+      Type: String
+      Description: Host value InputBucketName for extensions (same value as the export).
+      Value: !Ref InputBucketName
+
+  HostValueOutputBucketNameParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasOutputBucket
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/OutputBucketName'
+      Type: String
+      Description: Host value OutputBucketName for extensions (same value as the export).
+      Value: !Ref OutputBucketName
+
+  HostValueReportingBucketArnParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasReportingBucket
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/ReportingBucketArn'
+      Type: String
+      Description: Host value ReportingBucketArn for extensions (same value as the export).
+      Value: !Sub 'arn:${AWS::Partition}:s3:::${ReportingBucketName}'
+
+  # A host value (with its export below) from contract revision 6: the KMS key
+  # that encrypts the reporting bucket's objects, which an extension that reads
+  # them or writes Athena query results there needs kms:Decrypt and
+  # kms:GenerateDataKey on. An extension that reads it needs a host of revision 6
+  # or later.
+  HostValueReportingBucketKmsKeyArnParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasReportingBucketKmsKey
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/ReportingBucketKmsKeyArn'
+      Type: String
+      Description: Host value ReportingBucketKmsKeyArn for extensions (same value as the export).
+      Value: !Ref ReportingBucketKmsKeyArn
+
+  # A host value (with its export below) from contract revision 6: the state
+  # machine that backfills the tracking table's TypeDateIndex after an upgrade.
+  # An extension that calls caller_context.studio_run_submissions sets
+  # TRACKING_INDEX_BACKFILL_STATE_MACHINE_ARN from it; it needs a host of
+  # revision 6 or later.
+  HostValueTrackingIndexBackfillStateMachineArnParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasTrackingIndexBackfillStateMachine
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/TrackingIndexBackfillStateMachineArn'
+      Type: String
+      Description: Host value TrackingIndexBackfillStateMachineArn for extensions (same value as the export).
+      Value: !Ref TrackingIndexBackfillStateMachineArn
+
+  HostValueReportingBucketNameParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasReportingBucket
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/ReportingBucketName'
+      Type: String
+      Description: Host value ReportingBucketName for extensions (same value as the export).
+      Value: !Ref ReportingBucketName
+
+  HostValueTestSetBucketNameParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasTestSetBucket
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/TestSetBucketName'
+      Type: String
+      Description: Host value TestSetBucketName for extensions (same value as the export).
+      Value: !Ref TestSetBucketName
+
+  HostValueTrackingTableArnParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/TrackingTableArn'
+      Type: String
+      Description: Host value TrackingTableArn for extensions (same value as the export).
+      Value: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TrackingTableName}'
+
+  HostValueTrackingTableNameParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/TrackingTableName'
+      Type: String
+      Description: Host value TrackingTableName for extensions (same value as the export).
+      Value: !Ref TrackingTableName
+
+  HostValueUserPoolClientIdParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/UserPoolClientId'
+      Type: String
+      Description: Host value UserPoolClientId for extensions (same value as the export).
+      Value: !Ref UserPoolClientId
+
+  HostValueUserPoolIdParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/UserPoolId'
+      Type: String
+      Description: Host value UserPoolId for extensions (same value as the export).
+      Value: !Ref UserPoolId
+
+  HostValueUsersTableArnParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasUsersTable
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/UsersTableArn'
+      Type: String
+      Description: Host value UsersTableArn for extensions (same value as the export).
+      Value: !Ref UsersTableArn
+
+  HostValueUsersTableNameParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasUsersTable
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/UsersTableName'
+      Type: String
+      Description: Host value UsersTableName for extensions (same value as the export).
+      Value: !Ref UsersTableName
+
+  HostValueWebUIBucketNameParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/WebUIBucketName'
+      Type: String
+      Description: Host value WebUIBucketName for extensions (same value as the export).
+      Value: !Ref WebUIBucketName
+
+  HostValueWorkingBucketNameParameter:
+    Type: AWS::SSM::Parameter
+    Condition: HasWorkingBucket
+    Properties:
+      Name: !Sub '/idp/${MainStackName}/WorkingBucketName'
+      Type: String
+      Description: Host value WorkingBucketName for extensions (same value as the export).
+      Value: !Ref WorkingBucketName
+
+  # The host's TenantIsolationMode, for feature stacks that resolve a caller's
+  # configuration scope. An SSM parameter rather than a stack export, deliberately:
+  # CloudFormation refuses to change the value of an export another stack imports,
+  # so an exported mode would make TenantIsolationMode impossible to change once a
+  # feature imported it. The parameter's NAME is fixed by convention and its VALUE
+  # follows the main stack's parameter on every update; a feature reads it at run
+  # time (see the PII anonymizer's feature API).
+  TenantIsolationModeParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${MainStackName}/tenant-isolation-mode'
+      Type: String
+      Description: The main stack's TenantIsolationMode (Off or Strict), read at run time by feature stacks.
+      Value: !Ref TenantIsolationMode
+
+  # The host's TenantGrantSource, published for the same reason and in the same way.
+  TenantGrantSourceParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${MainStackName}/tenant-grant-source'
+      Type: String
+      Description: The main stack's TenantGrantSource (Manual, IdpClaim or Api), read at run time by feature stacks.
+      Value: !Ref TenantGrantSource
+
+  InstalledFeaturesTableNameParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${MainStackName}/feature-platform/installed-features-table'
+      Type: String
+      Description: Name of the InstalledFeatures DynamoDB table (runtime-resolved by main-stack Lambdas).
+      Value: !Ref InstalledFeaturesTable
+
+  WebUIBucketFeaturePolicyStatement:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/${MainStackName}/feature-platform/webui-bucket-policy-statement'
+      Type: String
+      Description: Policy statement fragment the main stack's WebUIBucketPolicy merges.
+      Value: !Sub |
+        {
+          "Sid": "AllowFeatureStackUiBundleWrites",
+          "Effect": "Allow",
+          "Principal": { "AWS": "*" },
+          "Action": [
+            "s3:PutObject",
+            "s3:PutObjectAcl",
+            "s3:DeleteObject",
+            "s3:ListBucket"
+          ],
+          "Resource": [
+            "${WebUIBucketArn}",
+            "${WebUIBucketArn}/features/*"
+          ],
+          "Condition": {
+            "StringEquals": {
+              "aws:PrincipalAccount": "${AWS::AccountId}"
+            },
+            "StringLike": {
+              "aws:PrincipalTag/idp:feature-id": "*",
+              "s3:prefix": [ "features/*" ]
+            }
+          }
+        }
+
+Outputs:
+
+  InstalledFeaturesTableName:
+    Description: InstalledFeatures DDB table name
+    Value: !Ref InstalledFeaturesTable
+    Export:
+      Name: !Sub '${MainStackName}-InstalledFeaturesTableName'
+
+  InstalledFeaturesTableArn:
+    Description: InstalledFeatures DDB table ARN
+    Value: !GetAtt InstalledFeaturesTable.Arn
+    Export:
+      Name: !Sub '${MainStackName}-InstalledFeaturesTableArn'
+
+  # ----------------------------------------------------------------------- #
+  # Install-hook resolver function ARNs - re-exported so feature stacks can
+  # invoke these resolvers DIRECTLY (lambda:InvokeFunction) at install time.
+  # These 6 fields (registerFeature/unregisterFeature, registerFeatureHooks/
+  # unregisterFeatureHooks, applyFeatureConfigPreset/removeFeatureConfigPreset)
+  # are NOT served by the host's HTTP API dispatcher - they are called by the
+  # feature stack's own ui-deployer custom resource, which passes the AppSync
+  # resolver event shape {info:{fieldName}, arguments, identity}.
+  #
+  # Each value is the ARN BUILT from the function's fixed name, not
+  # !GetAtt <Function>.Arn: an importing stack pins the value, so it has to
+  # be a constant of the name. See the note on RegisterFeatureFunction.
+  # ----------------------------------------------------------------------- #
+  RegisterFeatureFunctionArn:
+    Description: ARN of the registerFeature/unregisterFeature resolver Lambda.
+      Feature stacks grant lambda:InvokeFunction to their RegisterFeature
+      custom-resource role and invoke it directly with the resolver event shape.
+    Value: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${MainStackName}-fp-register-feature"
+    Export:
+      Name: !Sub '${MainStackName}-RegisterFeatureFunctionArn'
+
+  RegisterFeatureHooksFunctionArn:
+    Condition: HasConfigurationTable
+    Description: ARN of the registerFeatureHooks/unregisterFeatureHooks resolver
+      Lambda. Feature stacks that register pipeline hooks at install invoke this
+      directly with the resolver event shape.
+    Value: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${MainStackName}-fp-register-feature-hooks"
+    Export:
+      Name: !Sub '${MainStackName}-RegisterFeatureHooksFunctionArn'
+
+  ApplyFeatureConfigPresetFunctionArn:
+    Condition: HasConfigurationTable
+    Description: ARN of the applyFeatureConfigPreset/removeFeatureConfigPreset
+      resolver Lambda. Feature stacks that bundle a config preset invoke this
+      directly with the resolver event shape.
+    Value: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${MainStackName}-fp-apply-feature-config-preset"
+    Export:
+      Name: !Sub '${MainStackName}-ApplyFeatureConfigPresetFunctionArn'
+
+  # ----------------------------------------------------------------------- #
+  # UI-facing resolver function ARNs - consumed by the MAIN template (read via
+  # !GetAtt FeaturePlatformStack.Outputs.X) and forwarded to the HTTP API
+  # dispatcher's FIELD_FUNCTION_MAP so the UI-facing feature fields route through the host
+  # HTTP API. Plain stack Outputs (no Export) - the parent reads them directly.
+  # ----------------------------------------------------------------------- #
+  ListCatalogFeaturesFunctionArn:
+    Description: ARN of the listCatalogFeatures resolver Lambda (HTTP API dispatcher).
+    Value: !GetAtt ListCatalogFeaturesFunction.Arn
+
+  ListInstalledFeaturesFunctionArn:
+    Description: ARN of the listInstalledFeatures resolver Lambda (HTTP API dispatcher).
+    Value: !GetAtt ListInstalledFeaturesFunction.Arn
+
+  CheckFeatureEntitlementFunctionArn:
+    Description: ARN of the checkFeatureEntitlement resolver Lambda (HTTP API dispatcher).
+    Value: !GetAtt CheckFeatureEntitlementFunction.Arn
+
+  GetFeatureLaunchUrlFunctionArn:
+    Description: ARN of the getFeatureLaunchUrl resolver Lambda (HTTP API dispatcher).
+    Value: !GetAtt GetFeatureLaunchUrlFunction.Arn
+
+  SubscribeFeatureFunctionArn:
+    Description: ARN of the subscribeFeature resolver Lambda (HTTP API dispatcher).
+    Value: !GetAtt SubscribeFeatureFunction.Arn
+
+  UnsubscribeFeatureFunctionArn:
+    Description: ARN of the unsubscribeFeature resolver Lambda (HTTP API dispatcher).
+    Value: !GetAtt UnsubscribeFeatureFunction.Arn
+
+  # Empty on a CloudFormation stack, which has no such function; the dispatcher's
+  # field map then routes the three fields nowhere (default deny).
+  ExtensionTerraformFunctionArn:
+    Description: >-
+      ARN of the getExtensionTerraformConfiguration, startExtensionTerraformRun
+      and getExtensionTerraformRun resolver Lambda (Terraform host only).
+    Value: !If [IsTerraformHost, !GetAtt ExtensionTerraformFunction.Arn, '']
+
+  WebUIBucketName:
+    Description: Re-export of the main stack's WebUIBucket name (feature stacks
+      read this to know where to upload their UMD bundle).
+    Value: !Ref WebUIBucketName
+    Export:
+      Name: !Sub '${MainStackName}-WebUIBucketName'
+
+  WebUIBucketArn:
+    Description: Re-export of the main stack's WebUIBucket ARN.
+    Value: !Ref WebUIBucketArn
+    Export:
+      Name: !Sub '${MainStackName}-WebUIBucketArn'
+
+  UserPoolId:
+    Description: Re-export of main stack's Cognito User Pool id (feature APIs
+      verify JWTs against this).
+    Value: !Ref UserPoolId
+    Export:
+      Name: !Sub '${MainStackName}-UserPoolId'
+
+  UserPoolClientId:
+    Description: Re-export of main stack's Cognito User Pool Client id
+      (feature HTTP APIs set this as the JWT `audience` when verifying
+      tokens issued by the User Pool).
+    Value: !Ref UserPoolClientId
+    Export:
+      Name: !Sub '${MainStackName}-UserPoolClientId'
+
+  TrackingTableName:
+    Description: >-
+      Re-export of main stack's TrackingTable name. Feature stacks that
+      need document state (e.g. docs-by-status) read this via
+      Fn::ImportValue '<MainStackName>-TrackingTableName' and grant
+      themselves scoped dynamodb:Scan/Query on the resulting ARN.
+      This stack is the sole producer of the export, unconditionally.
+      The main stack's template.yaml keeps a TrackingTableName Output
+      carrying the same value but declares no Export for it, because an
+      export name cannot change producing stack in a single update:
+      CloudFormation writes a stack's exports at the END of its update
+      while a nested stack claims its own during the resource phase, so
+      a second declaration there would collide with this one on the
+      transition to EnableFeaturePlatform=true. Do not add one - and do
+      not move this export to the parent either: feature stacks import
+      it, and CloudFormation will not let this stack withdraw a name
+      that is in use. See scripts/tests/test_cfn_export_ownership.py.
+    Value: !Ref TrackingTableName
+    Export:
+      Name: !Sub '${MainStackName}-TrackingTableName'
+
+  CustomerManagedEncryptionKeyArn:
+    Description: >-
+      Re-export of the main stack's customer-managed KMS key ARN
+      that encrypts the TrackingTable. Feature stacks querying the table
+      grant themselves `kms:Decrypt` on this ARN - without it, DynamoDB
+      responds with `AccessDeniedException: KMS key access denied`.
+    Value: !Ref CustomerManagedEncryptionKeyArn
+    Export:
+      Name: !Sub '${MainStackName}-CustomerManagedEncryptionKeyArn'
+
+  OutputBucketName:
+    Condition: HasOutputBucket
+    Description: >-
+      Re-export of the main stack's Output bucket name. Feature stacks
+      that present processing results (e.g. sample-health-insurance-review reads
+      rule-validation consolidated summaries) import this to grant
+      themselves scoped s3:GetObject on result keys.
+    Value: !Ref OutputBucketName
+    Export:
+      Name: !Sub '${MainStackName}-OutputBucketName'
+
+  WorkingBucketName:
+    Condition: HasWorkingBucket
+    Description: >-
+      Re-export of the main stack's Working bucket name. Pipeline-hook
+      payloads reference compressed document state in this bucket, so
+      feature hook Lambdas import it to grant themselves s3:GetObject
+      for Document decompression.
+    Value: !Ref WorkingBucketName
+    Export:
+      Name: !Sub '${MainStackName}-WorkingBucketName'
+
+  DiscoveryBucketName:
+    Condition: HasDiscoveryBucket
+    Description: >-
+      Re-export of the main stack's Discovery bucket name. Feature UIs that
+      drive the host's Rules Discovery flow (uploadDiscoveryDocument) import
+      this so they can pass the correct bucket; the feature API surfaces it
+      to its UI via a /config route.
+    Value: !Ref DiscoveryBucketName
+    Export:
+      Name: !Sub '${MainStackName}-DiscoveryBucketName'
+
+  InputBucketName:
+    Condition: HasInputBucket
+    Description: >-
+      Re-export of the main stack's Input bucket name. A preprocessing feature
+      (e.g. PII anonymization) imports this to read the source document and to
+      write a redacted copy back under a reserved prefix, which spawns a new
+      de-identified execution. Write access must be scoped to that reserved
+      prefix only.
+    Value: !Ref InputBucketName
+    Export:
+      Name: !Sub '${MainStackName}-InputBucketName'
+
+  UsersTableName:
+    Condition: HasUsersTable
+    Description: >-
+      Re-export of the main stack's UsersTable name. A feature imports this to
+      RBAC-gate a sensitive view by the caller's allowedConfigVersions (query
+      the EmailIndex GSI), matching the host's document-scoping rule.
+    Value: !Ref UsersTableName
+    Export:
+      Name: !Sub '${MainStackName}-UsersTableName'
+
+  UsersTableArn:
+    Condition: HasUsersTable
+    Description: >-
+      Re-export of the main stack's UsersTable ARN (for scoped dynamodb:Query
+      on the table + its EmailIndex GSI).
+    Value: !Ref UsersTableArn
+    Export:
+      Name: !Sub '${MainStackName}-UsersTableArn'
+  EvaluationBaselineBucketName:
+    Description: >-
+      Re-export of the main stack's evaluation baseline bucket name, for
+      extensions that read or write evaluation baselines.
+    Value: !Ref EvaluationBaselineBucketName
+    Export:
+      Name: !Sub '${MainStackName}-EvaluationBaselineBucketName'
+  LoggingBucketName:
+    Condition: HasLoggingBucket
+    Description: >-
+      Re-export of the main stack's access-log bucket name, where an
+      extension's buckets may log their access.
+    Value: !Ref LoggingBucketName
+    Export:
+      Name: !Sub '${MainStackName}-LoggingBucketName'
+  TestSetBucketName:
+    Condition: HasTestSetBucket
+    Description: >-
+      Re-export of the main stack's Test Set bucket name. Feature stacks that
+      generate test sets (e.g. idp-data-generator) import this to write
+      documents into the bucket Test Studio auto-discovers.
+    Value: !Ref TestSetBucketName
+    Export:
+      Name: !Sub '${MainStackName}-TestSetBucketName'
+
+  TrackingTableArn:
+    Description: >-
+      ARN of the main stack's TrackingTable, constructed from the table name
+      (the parent passes only the name). Feature stacks that scan/query
+      document state (e.g. idp-monitor) import this to scope
+      dynamodb:Scan/Query/GetItem on the table and its indexes
+      (`<arn>/index/*`).
+    Value: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TrackingTableName}'
+    Export:
+      Name: !Sub '${MainStackName}-TrackingTableArn'
+
+  ConfigurationTableName:
+    Condition: HasConfigurationTable
+    Description: >-
+      Re-export of the main stack's ConfigurationTable name. Feature stacks
+      that read host configuration (e.g. idp-monitor) import this to scope
+      dynamodb:Query/GetItem/Scan on the table.
+    Value: !Ref ConfigurationTableName
+    Export:
+      Name: !Sub '${MainStackName}-ConfigurationTableName'
+
+  ConfigurationBucketName:
+    Condition: HasConfigurationBucket
+    Description: >-
+      Re-export of the main stack's ConfigurationBucket name. Feature stacks
+      that save configuration profiles (e.g. idp-data-generator) import this
+      so each save can record the profile's revision under config_revisions/;
+      without it the save changes the profile head while new documents keep
+      running the previously published revision.
+    Value: !Ref ConfigurationBucketName
+    Export:
+      Name: !Sub '${MainStackName}-ConfigurationBucketName'
+
+  ConfigurationTableArn:
+    Condition: HasConfigurationTable
+    Description: >-
+      ARN of the main stack's ConfigurationTable, constructed from the table
+      name (the parent passes only the name). Feature stacks import this to
+      scope dynamodb access on the configuration table.
+    Value: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ConfigurationTableName}'
+    Export:
+      Name: !Sub '${MainStackName}-ConfigurationTableArn'
+
+  ReportingBucketName:
+    Condition: HasReportingBucket
+    Description: >-
+      Re-export of the main stack's Reporting bucket name. Feature stacks that
+      read reporting/analytics data or write Athena query results (e.g.
+      idp-monitor) import this to scope s3 access.
+    Value: !Ref ReportingBucketName
+    Export:
+      Name: !Sub '${MainStackName}-ReportingBucketName'
+
+  ReportingBucketArn:
+    Condition: HasReportingBucket
+    Description: >-
+      ARN of the main stack's Reporting bucket, constructed from the bucket
+      name. Feature stacks import this to scope s3:GetObject/ListBucket on
+      reporting data and s3:PutObject on `athena-results/*`.
+    Value: !Sub 'arn:${AWS::Partition}:s3:::${ReportingBucketName}'
+    Export:
+      Name: !Sub '${MainStackName}-ReportingBucketArn'
+
+  ReportingBucketKmsKeyArn:
+    Condition: HasReportingBucketKmsKey
+    Description: >-
+      The KMS key that encrypts the main stack's Reporting bucket objects: the
+      main stack's own key for the bucket it creates, or the
+      ReportingBucketKmsKeyArn it was given with an existing bucket. Feature
+      stacks that read reporting data or write Athena query results there grant
+      themselves kms:Decrypt and kms:GenerateDataKey on it.
+    Value: !Ref ReportingBucketKmsKeyArn
+    Export:
+      Name: !Sub '${MainStackName}-ReportingBucketKmsKeyArn'
+
+  TrackingIndexBackfillStateMachineArn:
+    Condition: HasTrackingIndexBackfillStateMachine
+    Description: >-
+      The main stack's tracking-index backfill state machine. An extension that
+      lists Test Studio runs checks its newest execution (states:ListExecutions)
+      before reading the tracking table's TypeDateIndex.
+    Value: !Ref TrackingIndexBackfillStateMachineArn
+    Export:
+      Name: !Sub '${MainStackName}-TrackingIndexBackfillStateMachineArn'
+

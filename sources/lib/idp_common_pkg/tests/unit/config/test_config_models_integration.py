@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 import yaml
+
+from idp_common.config.merge_utils import merge_config_with_defaults
 from idp_common.config.models import IDPConfig
 
 
@@ -156,7 +158,8 @@ class TestConfigModelsIntegration:
         assert isinstance(config.extraction.temperature, float)
         assert isinstance(config.extraction.top_p, float)
         assert isinstance(config.extraction.top_k, float)
-        assert isinstance(config.extraction.max_tokens, int)
+        # max_tokens is no longer an extraction field (output = model maximum)
+        assert not hasattr(config.extraction, "max_tokens")
 
         # Validate ranges
         assert 0.0 <= config.extraction.temperature <= 1.0
@@ -194,16 +197,14 @@ class TestConfigModelsIntegration:
 
         config = IDPConfig.model_validate(config_dict)
 
-        # Validate that assessment config works
-        assert config.assessment is not None
-        assert isinstance(config.assessment.enabled, bool)
+        # Validate that confidence config works (v0.6: confidence is under extraction)
+        assert config.extraction.confidence is not None
+        assert isinstance(config.extraction.confidence.enabled, bool)
 
-        # Validate granular assessment settings
-        if hasattr(config.assessment, "granular"):
-            assert isinstance(config.assessment.granular.enabled, bool)
-            if config.assessment.granular.enabled:
-                assert config.assessment.granular.list_batch_size > 0
-                assert config.assessment.granular.simple_batch_size > 0
+        # Validate list batching setting (v0.6: extraction.confidence.list_batch_size;
+        # granular assessment has been retired).
+        assert config.extraction.confidence.list_batch_size > 0
+        assert not hasattr(config.extraction.confidence, "granular")
 
     def test_config_with_all_optional_fields(self, config_root):
         """Test that configs work even if optional fields are missing"""
@@ -220,9 +221,10 @@ class TestConfigModelsIntegration:
 
         # Check defaults are applied
         assert config.extraction.temperature == 0.0
-        assert config.extraction.max_tokens == 10000
+        assert not hasattr(config.extraction, "max_tokens")
         assert config.extraction.agentic.enabled is False
-        assert config.assessment.enabled is True
+        # v0.6: assessment.enabled migrated to extraction.confidence.enabled
+        assert config.extraction.confidence.enabled is True
 
     def test_config_type_coercion(self):
         """Test that type coercion works for all numeric fields"""
@@ -244,12 +246,7 @@ class TestConfigModelsIntegration:
             },
             "assessment": {
                 "model": "test",
-                "granular": {
-                    "enabled": True,
-                    "list_batch_size": "5",  # String
-                    "simple_batch_size": 10,  # Int
-                    "max_workers": "20",  # String
-                },
+                "inshard_list_batch_size": "5",  # String (v0.5 key)
             },
             "classes": [],
         }
@@ -257,16 +254,25 @@ class TestConfigModelsIntegration:
         config = IDPConfig.model_validate(config_dict)
 
         # All should be properly typed
-        assert config.classification.temperature == 0.5
-        assert isinstance(config.classification.temperature, float)
-        assert config.classification.max_tokens == 1000
-        assert isinstance(config.classification.max_tokens, int)
+        # The flat classification keys migrate into every call's block, and are
+        # coerced there.
+        for call in (
+            config.classification.combined.llm,
+            config.classification.split_then_classify.splitting.llm,
+            config.classification.split_then_classify.section_classification.llm,
+        ):
+            assert call.temperature == 0.5
+            assert isinstance(call.temperature, float)
+            assert call.max_tokens == 1000
+            assert isinstance(call.max_tokens, int)
 
         assert config.extraction.top_p == 0.2
         assert isinstance(config.extraction.top_p, float)
 
-        assert config.assessment.granular.list_batch_size == 5
-        assert isinstance(config.assessment.granular.list_batch_size, int)
+        # v0.6: assessment.inshard_list_batch_size migrates to
+        # extraction.confidence.list_batch_size
+        assert config.extraction.confidence.list_batch_size == 5
+        assert isinstance(config.extraction.confidence.list_batch_size, int)
 
     def test_boolean_variations(self):
         """Test various boolean representations"""
@@ -299,16 +305,16 @@ class TestConfigModelsIntegration:
 
     def test_config_serialization_roundtrip(self, config_root):
         """Test that configs can be serialized and deserialized"""
-        config_file = (
-            config_root / "pattern-2" / "lending-package-sample" / "config.yaml"
-        )
+        config_file = config_root / "unified" / "lending-package-sample" / "config.yaml"
+        # A shipped preset: a missing file is a broken test, not a reason to skip.
+        assert config_file.exists(), f"Config file not found: {config_file}"
 
-        if not config_file.exists():
-            pytest.skip(f"Config file not found: {config_file}")
-
-        # Load original
+        # Load original. The preset is a sparse overlay, so it is completed with
+        # the system defaults the way the stack completes it on deploy.
         with open(config_file, "r") as f:
-            original_dict = yaml.safe_load(f)
+            original_dict = merge_config_with_defaults(
+                yaml.safe_load(f), validate=False
+            )
 
         # Parse to model
         config = IDPConfig.model_validate(original_dict)
@@ -322,4 +328,8 @@ class TestConfigModelsIntegration:
         # Should be equivalent
         assert config.extraction.model == config2.extraction.model
         assert config.extraction.agentic.enabled == config2.extraction.agentic.enabled
-        assert config.classification.temperature == config2.classification.temperature
+        assert (
+            config.classification.combined.llm.temperature
+            == config2.classification.combined.llm.temperature
+        )
+        assert config.classification.combined.llm.temperature is not None

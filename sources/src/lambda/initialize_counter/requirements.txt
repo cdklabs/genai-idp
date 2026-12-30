@@ -1,1 +1,2 @@
-cfnresponse
+# The custom-resource contract (idp_common.cfn), installed by path from this checkout.
+../../../lib/idp_common_pkg[cfn]

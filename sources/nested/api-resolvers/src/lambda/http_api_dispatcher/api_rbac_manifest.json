@@ -1,0 +1,1053 @@
+{
+  "_comment": "GENERATED FILE - do not edit. Required Cognito groups per API operation, enforced by the dispatcher (authz.py). Source of truth: scripts/api_rbac_expectations.yaml. Regenerate with scripts/sdlc/generate_api_rbac_manifest.py.",
+  "generated_from": "scripts/api_rbac_expectations.yaml",
+  "operations": {
+    "abortTestRuns": [
+      "Admin",
+      "Author"
+    ],
+    "abortWorkflow": [
+      "Admin",
+      "Author"
+    ],
+    "activateRevision": [
+      "Admin"
+    ],
+    "addDocumentsToTestSet": [
+      "Admin"
+    ],
+    "addDocumentsToTestSetByKey": [
+      "Admin",
+      "Author"
+    ],
+    "addDocumentsToTestSetFromUpload": [
+      "Admin",
+      "Author"
+    ],
+    "addTestSet": [
+      "Admin"
+    ],
+    "addTestSetFromUpload": [
+      "Admin",
+      "Author"
+    ],
+    "answerTask": [
+      "Admin",
+      "Reviewer"
+    ],
+    "approveFeatureServiceRoles": [
+      "Admin"
+    ],
+    "approveRevision": [
+      "Admin"
+    ],
+    "assignTestSetDocuments": [
+      "Admin"
+    ],
+    "autoDetectSections": [
+      "Admin",
+      "Author"
+    ],
+    "bulkSkipAllReviews": [
+      "Admin",
+      "Reviewer"
+    ],
+    "calculateCapacity": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "cancelBulkReviewJob": [
+      "Admin",
+      "Reviewer"
+    ],
+    "checkFeatureEntitlement": "ANY",
+    "claimNextReviewItem": [
+      "Admin",
+      "Annotator",
+      "Reviewer"
+    ],
+    "claimReview": [
+      "Admin",
+      "Annotator",
+      "Reviewer"
+    ],
+    "claimReviewItem": [
+      "Admin",
+      "Annotator",
+      "Reviewer"
+    ],
+    "claimTask": [
+      "Admin",
+      "Reviewer"
+    ],
+    "claimTestSetDocument": [
+      "Annotator"
+    ],
+    "clearDraftLabels": [
+      "Admin",
+      "Author"
+    ],
+    "clearReadInboxMessages": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "compareDocumentVersions": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "compareTestRuns": [
+      "Admin",
+      "Author"
+    ],
+    "compileRevision": [
+      "Admin",
+      "Author"
+    ],
+    "completeReviewItem": [
+      "Admin",
+      "Annotator",
+      "Reviewer"
+    ],
+    "completeSectionReview": [
+      "Admin",
+      "Annotator",
+      "Reviewer"
+    ],
+    "confirmCaseVerdict": [
+      "Admin"
+    ],
+    "convertRoutingDmn": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "copyToBaseline": [
+      "Admin",
+      "Author"
+    ],
+    "createEmptyTestSet": [
+      "Admin",
+      "Author"
+    ],
+    "createFinetuningJob": [
+      "Admin",
+      "Author"
+    ],
+    "createMcpCredential": [
+      "Admin"
+    ],
+    "createReviewQueue": [
+      "Admin"
+    ],
+    "createUser": [
+      "Admin"
+    ],
+    "deleteAgentJob": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "deleteBulkReviewJob": [
+      "Admin",
+      "Reviewer"
+    ],
+    "deleteCalibrationCase": [
+      "Admin",
+      "Author"
+    ],
+    "deleteChatSession": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "deleteConfigAttributeMapping": [
+      "Admin"
+    ],
+    "deleteConfigPrefixMapping": [
+      "Admin"
+    ],
+    "deleteConfigProfileRevision": [
+      "Admin"
+    ],
+    "deleteConfigVersion": [
+      "Admin"
+    ],
+    "deleteDiscoveryJob": [
+      "Admin",
+      "Author"
+    ],
+    "deleteDocument": [
+      "Admin",
+      "Author"
+    ],
+    "deleteDocumentVersion": [
+      "Admin"
+    ],
+    "deleteFinetuningJob": [
+      "Admin",
+      "Author"
+    ],
+    "deleteInboxMessages": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "deleteReviewQueue": [
+      "Admin"
+    ],
+    "deleteServicePrincipal": [
+      "Admin"
+    ],
+    "deleteTenant": [
+      "Admin"
+    ],
+    "deleteTestSets": [
+      "Admin",
+      "Author"
+    ],
+    "deleteTests": [
+      "Admin",
+      "Author"
+    ],
+    "deleteUser": [
+      "Admin"
+    ],
+    "diffCalibrationSet": [
+      "Admin",
+      "Author"
+    ],
+    "estimateReviewEffort": [
+      "Admin",
+      "Annotator",
+      "Author"
+    ],
+    "evaluateDecision": [
+      "Admin",
+      "Author"
+    ],
+    "forceReleaseReviewItem": [
+      "Admin"
+    ],
+    "generateDraftLabels": [
+      "Admin",
+      "Author"
+    ],
+    "generateRuleJson": [
+      "Admin",
+      "Author"
+    ],
+    "getAccumulators": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "getAgentJobStatus": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "getAnnotationQueue": [
+      "Admin",
+      "Annotator",
+      "Author"
+    ],
+    "getBulkReviewJob": [
+      "Admin",
+      "Reviewer"
+    ],
+    "getCalibrationRun": [
+      "Admin",
+      "Author"
+    ],
+    "getCase": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "getCaseState": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "getChatMessages": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "getCircuitBreakerStatus": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "getConfigProfileRevision": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "getConfigVersion": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "getConfigVersions": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "getConfigurationLibraryFile": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "getDocument": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "getDocumentCount": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "getDocumentVersion": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "getDraftLabelJob": [
+      "Admin",
+      "Annotator",
+      "Author"
+    ],
+    "getExtensionTerraformConfiguration": [
+      "Admin"
+    ],
+    "getExtensionTerraformRun": [
+      "Admin"
+    ],
+    "getFeatureLaunchUrl": [
+      "Admin"
+    ],
+    "getFileContents": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "getFilePresignedUrl": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "getFilePresignedUrls": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "getFinetuningJob": "ANY",
+    "getInboxPreferences": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "getInboxUnreadCount": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "getLatestPublishedVersion": "ANY",
+    "getModelConfigLimits": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "getMyProfile": "ANY",
+    "getMyReviewQueues": [
+      "Admin",
+      "Annotator",
+      "Reviewer"
+    ],
+    "getPolicy": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "getPricing": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "getProcessChangesPlan": [
+      "Admin",
+      "Reviewer"
+    ],
+    "getReprocessOptions": [
+      "Admin",
+      "Author"
+    ],
+    "getReviewCompletionPlan": [
+      "Admin",
+      "Annotator",
+      "Reviewer"
+    ],
+    "getReviewItem": [
+      "Admin",
+      "Annotator",
+      "Reviewer"
+    ],
+    "getReviewQuestionnaire": [
+      "Admin"
+    ],
+    "getReviewQueueReferences": [
+      "Admin"
+    ],
+    "getReviewQueuesOverview": [
+      "Admin"
+    ],
+    "getReviewResult": [
+      "Admin"
+    ],
+    "getRuleSet": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "getSampleDocumentUrl": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "getStepFunctionExecution": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "getTask": [
+      "Admin",
+      "Author",
+      "Reviewer"
+    ],
+    "getTestRun": [
+      "Admin",
+      "Author"
+    ],
+    "getTestRunStatus": [
+      "Admin",
+      "Author"
+    ],
+    "getTestRuns": [
+      "Admin",
+      "Author"
+    ],
+    "getTestSetDocuments": [
+      "Admin",
+      "Annotator",
+      "Author"
+    ],
+    "getTestSetVersions": [
+      "Admin",
+      "Author"
+    ],
+    "getTestSets": [
+      "Admin",
+      "Author"
+    ],
+    "getWorkflow": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "getWorkflowRevision": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "labelConfigProfileRevision": [
+      "Admin",
+      "Author"
+    ],
+    "listAgentJobs": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "listAnnotators": [
+      "Admin"
+    ],
+    "listAvailableAgents": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "listBucketFiles": [
+      "Admin"
+    ],
+    "listBulkReviewJobs": [
+      "Admin",
+      "Reviewer"
+    ],
+    "listCalibrationCases": [
+      "Admin",
+      "Author"
+    ],
+    "listCalibrationRuns": [
+      "Admin",
+      "Author"
+    ],
+    "listCalibrationSetVersions": [
+      "Admin",
+      "Author"
+    ],
+    "listCases": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "listCatalogFeatures": "ANY",
+    "listChatSessions": "ANY",
+    "listConfigAttributeMappings": [
+      "Admin"
+    ],
+    "listConfigPrefixMappingHistory": [
+      "Admin"
+    ],
+    "listConfigPrefixMappings": [
+      "Admin"
+    ],
+    "listConfigProfileRevisions": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "listConfigurationLibrary": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "listDiscoveryJobs": [
+      "Admin",
+      "Author"
+    ],
+    "listDocumentHistory": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "listDocumentReviewResults": [
+      "Admin"
+    ],
+    "listDocumentVersions": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "listDocuments": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "listDocumentsByDateRange": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "listDocumentsDateHour": [
+      "Admin",
+      "Annotator",
+      "Author"
+    ],
+    "listDocumentsDateShard": [
+      "Admin",
+      "Annotator",
+      "Author"
+    ],
+    "listFinetuningJobs": "ANY",
+    "listInboxMessages": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "listIndexedAttributeKeys": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "listInstalledFeatures": "ANY",
+    "listMcpCredentials": [
+      "Admin"
+    ],
+    "listMyReviewWork": [
+      "Admin",
+      "Annotator",
+      "Reviewer"
+    ],
+    "listMyTestSetTasks": [
+      "Admin",
+      "Annotator",
+      "Author"
+    ],
+    "listPolicies": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "listReviewQueueItems": [
+      "Admin",
+      "Annotator",
+      "Reviewer"
+    ],
+    "listReviewQueues": [
+      "Admin"
+    ],
+    "listRuleSets": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "listSampleDocuments": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "listServicePrincipals": [
+      "Admin"
+    ],
+    "listTasks": [
+      "Admin",
+      "Author",
+      "Reviewer"
+    ],
+    "listTenants": [
+      "Admin"
+    ],
+    "listTestSetQueues": [
+      "Admin",
+      "Annotator"
+    ],
+    "listUsers": [
+      "Admin"
+    ],
+    "listWorkflows": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "lookupDocumentsByAttribute": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "markAllInboxMessagesRead": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "markInboxMessages": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "moveReviewItem": [
+      "Admin"
+    ],
+    "openTestSetAnnotationDraft": [
+      "Admin",
+      "Annotator",
+      "Author"
+    ],
+    "pauseCircuitBreaker": [
+      "Admin"
+    ],
+    "probeCircuitBreaker": [
+      "Admin"
+    ],
+    "processChanges": [
+      "Admin",
+      "Reviewer"
+    ],
+    "protectReviewEdits": [
+      "Admin",
+      "Author",
+      "Reviewer"
+    ],
+    "publishTestSetVersion": [
+      "Admin",
+      "Author"
+    ],
+    "putCalibrationCase": [
+      "Admin",
+      "Author"
+    ],
+    "putConfigAttributeMapping": [
+      "Admin"
+    ],
+    "putConfigPrefixMapping": [
+      "Admin"
+    ],
+    "putPolicy": [
+      "Admin",
+      "Author"
+    ],
+    "putRuleSetDraft": [
+      "Admin",
+      "Author"
+    ],
+    "putServicePrincipal": [
+      "Admin"
+    ],
+    "putTenant": [
+      "Admin"
+    ],
+    "putWorkflowDraft": [
+      "Admin",
+      "Author"
+    ],
+    "queryKnowledgeBase": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "reassignReviewItem": [
+      "Admin"
+    ],
+    "reextractTestSetDocument": [
+      "Admin",
+      "Annotator",
+      "Author"
+    ],
+    "rejectReviewItem": [
+      "Admin",
+      "Annotator",
+      "Reviewer"
+    ],
+    "releaseReview": [
+      "Admin",
+      "Annotator",
+      "Reviewer"
+    ],
+    "releaseReviewItem": [
+      "Admin",
+      "Annotator",
+      "Reviewer"
+    ],
+    "releaseTask": [
+      "Admin",
+      "Reviewer"
+    ],
+    "releaseTestSetDocument": [
+      "Admin",
+      "Annotator",
+      "Author"
+    ],
+    "removeDocumentsFromTestSet": [
+      "Admin",
+      "Author"
+    ],
+    "renewReviewLease": [
+      "Admin"
+    ],
+    "reprocessDocument": [
+      "Admin",
+      "Author"
+    ],
+    "resetTestSetLabels": [
+      "Admin"
+    ],
+    "resolveConfigPrefixMapping": [
+      "Admin",
+      "Author"
+    ],
+    "restoreConfigProfileRevision": [
+      "Admin",
+      "Author"
+    ],
+    "restoreDefaultModelConfigLimits": [
+      "Admin"
+    ],
+    "restoreDefaultPricing": [
+      "Admin"
+    ],
+    "resumeCircuitBreaker": [
+      "Admin"
+    ],
+    "retireRevision": [
+      "Admin"
+    ],
+    "revealProtectedValues": [
+      "Admin",
+      "Author",
+      "Reviewer"
+    ],
+    "reverseCaseVerdict": [
+      "Admin"
+    ],
+    "revokeMcpCredential": [
+      "Admin"
+    ],
+    "rotateMcpCredential": [
+      "Admin"
+    ],
+    "saveDocumentSectionEdits": [
+      "Admin",
+      "Author"
+    ],
+    "saveReviewAnswers": [
+      "Admin",
+      "Annotator",
+      "Reviewer"
+    ],
+    "saveReviewDraft": [
+      "Admin",
+      "Annotator",
+      "Reviewer"
+    ],
+    "saveSectionReviewEdits": [
+      "Admin",
+      "Reviewer"
+    ],
+    "saveTestSetDocumentSection": [
+      "Admin",
+      "Annotator",
+      "Author"
+    ],
+    "saveTestSetDocumentSectionDraft": [
+      "Admin",
+      "Annotator",
+      "Author"
+    ],
+    "searchCases": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "selectActiveTenant": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "sendAgentChatMessage": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "sendBackReviewItem": [
+      "Admin",
+      "Annotator",
+      "Reviewer"
+    ],
+    "sendChatDocumentMessage": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "sendTestRunToReview": [
+      "Admin",
+      "Author"
+    ],
+    "sendToReview": [
+      "Admin",
+      "Reviewer"
+    ],
+    "setActiveVersion": [
+      "Admin",
+      "Author"
+    ],
+    "setMcpCredentialTenant": [
+      "Admin"
+    ],
+    "setUserTenant": [
+      "Admin"
+    ],
+    "skipAllSectionsReview": [
+      "Admin",
+      "Reviewer"
+    ],
+    "skipReviewItem": [
+      "Admin"
+    ],
+    "startCalibrationRun": [
+      "Admin",
+      "Author"
+    ],
+    "startCase": [
+      "Admin",
+      "Author"
+    ],
+    "startExtensionTerraformRun": [
+      "Admin"
+    ],
+    "startMultiDocDiscovery": [
+      "Admin",
+      "Author"
+    ],
+    "startTestRun": [
+      "Admin",
+      "Author"
+    ],
+    "submitAgentQuery": [
+      "Admin",
+      "Author",
+      "Viewer"
+    ],
+    "subscribeFeature": [
+      "Admin"
+    ],
+    "syncBdaIdp": [
+      "Admin",
+      "Author"
+    ],
+    "syncBlueprints": [
+      "Admin",
+      "Author"
+    ],
+    "takeOverReviewItem": [
+      "Admin"
+    ],
+    "testRoutingTable": [
+      "Admin"
+    ],
+    "unassignTestSetDocuments": [
+      "Admin"
+    ],
+    "unsubscribeFeature": [
+      "Admin"
+    ],
+    "updateAgentJobStatus": "IAM_ONLY",
+    "updateCalibrationCase": [
+      "Admin",
+      "Author"
+    ],
+    "updateConfiguration": [
+      "Admin",
+      "Author"
+    ],
+    "updateDiscoveryJobStatus": "IAM_ONLY",
+    "updateDocumentSections": [
+      "Admin",
+      "Annotator",
+      "Reviewer"
+    ],
+    "updateInboxPreferences": [
+      "Admin",
+      "Annotator",
+      "Author",
+      "Reviewer",
+      "Viewer"
+    ],
+    "updateMcpCredential": [
+      "Admin"
+    ],
+    "updateModelConfigLimits": [
+      "Admin"
+    ],
+    "updatePricing": [
+      "Admin"
+    ],
+    "updateReviewQueue": [
+      "Admin"
+    ],
+    "updateTestSet": [
+      "Admin",
+      "Author"
+    ],
+    "updateTestSetDocumentSections": [
+      "Admin",
+      "Annotator",
+      "Author"
+    ],
+    "updateTestSetQueue": [
+      "Admin"
+    ],
+    "updateUser": [
+      "Admin"
+    ],
+    "uploadDiscoveryDocument": [
+      "Admin",
+      "Author"
+    ],
+    "uploadDocument": [
+      "Admin",
+      "Author"
+    ],
+    "uploadMultiDocDiscoveryZip": [
+      "Admin",
+      "Author"
+    ],
+    "uploadSampleDocument": [
+      "Admin",
+      "Author"
+    ],
+    "validateDraft": [
+      "Admin",
+      "Author"
+    ],
+    "validateRoutingCondition": [
+      "Admin"
+    ],
+    "validateTestFileName": [
+      "Admin",
+      "Author"
+    ]
+  },
+  "version": 1
+}

@@ -1,6 +1,10 @@
 ---
 title: "Development Environment Setup Guide on Linux"
+description: "Development environment setup for Linux"
 ---
+
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+SPDX-License-Identifier: MIT-0
 
 # Development Environment Setup Guide on Linux
 
@@ -96,26 +100,25 @@ sudo apt update && sudo apt install git -y
 
 ### Clone Repository
 
+```bash
 git clone https://github.com/aws-solutions-library-samples/accelerated-intelligent-document-processing-on-aws
-
-### Go to directory
-
 cd accelerated-intelligent-document-processing-on-aws/
+```
 
-### Run the setup script for development tools which is scripts directory
+### Run the setup script for development tools
 
-cd scripts  
+The setup scripts are in `scripts/setup/`. Run them from the repository root.
 
 **For Amazon Linux 2023:**
 ```bash
-chmod +x ./dev_setup_al2023.sh
-./dev_setup_al2023.sh
+chmod +x ./scripts/setup/dev_setup_al2023.sh
+./scripts/setup/dev_setup_al2023.sh
 ```
 
 **For Ubuntu 24.04:**
 ```bash
-chmod +x ./dev_setup_ubuntu.sh
-./dev_setup_ubuntu.sh
+chmod +x ./scripts/setup/dev_setup_ubuntu.sh
+./scripts/setup/dev_setup_ubuntu.sh
 ```
 
 ### To upgrade the python version run this command on EC2 instance
@@ -185,41 +188,64 @@ Host genai-idp-dev-ubuntu
 
 https://docs.aws.amazon.com/cli/latest/userguide/getting-started-quickstart.html
 
-# Step 6: Install Python Dependencies for publish.py
+# Step 6: Install the IDP CLI
 
-## Install Required Python Packages
+## Install the CLI and Dependencies
 
-```bash
-pip install boto3 rich PyYAML botocore setuptools docker
-```
-
-> **Note**: The `docker` Python package is required for container-based Lambda deployments.
-
-# Step 7: Run Publish Script 
-
-## Using publish.py (Recommended)
-
-### Test publish script help
+`make setup-venv` needs [`uv`](https://docs.astral.sh/uv/) on `PATH`: it reads the dependency lock, so the installed versions are the ones CI tests.
 
 ```bash
-python3 publish.py --help
+make setup-venv
+source .venv/bin/activate
 ```
 
-### Test build using publish.py
+> **Note**: This installs the `idp-cli` command along with all required Python dependencies. When Node.js 26 or later is on `PATH`, it also installs the web UI and docs-site npm dependencies and the `basedpyright` type checker, which lint, type checking and the UI tests need; without Node it prints a warning and finishes, since deploying does not need Node. `make setup-node` installs the Node side on its own and fails on any error. Run it again after a `git pull` that changes `src/ui/package-lock.json`.
 
-Standard ZIP-based deployment:
+# Step 7: Test the Build
+
+## Using `idp-cli publish`
+
+### Test CLI help
+
 ```bash
-python3 publish.py bucket_name build-test us-east-1
+idp-cli publish --help
 ```
 
-Pattern-2 container images are built automatically when Pattern-2 changes are detected. Ensure Docker is running and you have ECR permissions.
+### Test build
+
+Standard build and publish:
+```bash
+idp-cli publish --source-dir . --region us-east-1
+```
+
+Publishing checks for Docker with a running daemon and the buildx plugin, a
+docker-container builder named `idp-publish` running BuildKit 0.13 or later (it
+creates the builder if there is none), and Node.js 26 or later, and stops naming the
+first one missing. `make setup-venv` installs the buildx plugin for your user when
+it is missing and creates the builder without starting it; to see the whole
+toolchain, run:
+
+```bash
+make check-build-tools
+```
+
+The setup scripts in Step 2 install Docker and add you to the `docker` group, which
+takes effect after you log out and back in. The publish builds every Lambda
+function's container image on this machine, for arm64, and uploads the images to the
+artifacts bucket in S3, so it needs no ECR permissions of your own unless you publish
+with `--ecr-repository`. On an x86_64 host, two optional images run arm64 commands
+while they build: the Strands Decider image is built in an AWS CodeBuild build in your
+account, and the Test Set Generator image too unless QEMU is registered for arm64, in
+which case it builds locally. The CodeBuild build needs the permissions listed in
+[Deployment](./deployment.md#images-whose-build-runs-arm64-code-the-remote-arm64-builder)
+(or leave them out with `IDP_SKIP_DOCKERFILE_IMAGES=1`).
 
 ### Troubleshooting Build Issues
 
 If the build fails, use the `--verbose` flag to see detailed error messages:
 
 ```bash
-python3 publish.py bucket_name build-test us-east-1 --verbose
+idp-cli publish --source-dir . --region us-east-1 --verbose
 ```
 
 The verbose flag will show:
@@ -229,19 +255,7 @@ The verbose flag will show:
 - Python version compatibility issues
 - Missing dependencies or configuration problems
 
-## Using publish.sh (Legacy)
-
-### Test publish script help
-
-```bash
-./publish.sh --help
-```
-
-### Test build using publish.sh
-
-```bash
-./publish.sh bucket_name build-test us-east-1
-```
+> **Note**: The legacy `publish.py` script is deprecated. Use `idp-cli publish` for all new builds.
 
 # Step 7: Cline & Q Developer installation
 

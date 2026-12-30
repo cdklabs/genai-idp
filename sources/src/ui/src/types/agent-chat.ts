@@ -37,7 +37,15 @@ export interface ChatMessage {
   resultLoading?: boolean;
   resultDetails?: string | null;
   awaitingStructuredData?: boolean;
+  /**
+   * On an assistant reply from the server: whether an agent told to reply in the result
+   * format returned a result object in that turn. Only then is the reply searched for a
+   * table or chart. Absent on a reply stored before the server recorded it.
+   */
+  resultFormat?: boolean | null;
 }
+
+export type ChatMode = 'chat' | 'quick_start';
 
 export interface AgentChatState {
   messages: ChatMessage[];
@@ -48,13 +56,22 @@ export interface AgentChatState {
   expandedSections: Set<string>;
   lastMessageCount: number;
   enableCodeIntelligence: boolean;
+  /** Off by default: External MCP agents send their query outside the deployment. */
+  enableExternalMcpAgents: boolean;
+  /** The server reported that this session holds Analytics or Error Analyzer results. */
+  sessionHoldsDataResults: boolean;
+  /** Short notice shown above the chat input, e.g. why a new session started. */
+  sessionNotice: string | null;
   inputValue: string;
+  mode: ChatMode;
 }
 
 export interface AgentChatContextValue {
   agentChatState: AgentChatState;
   updateAgentChatState: (updates: Partial<AgentChatState>) => void;
   resetAgentChatState: () => void;
+  /** Start a new, empty session, applying ``overrides`` to the fresh state. */
+  startNewAgentChatSession: (overrides?: Partial<AgentChatState>) => void;
   loadAgentChatSession: (sessionId: string, messages: ChatMessage[]) => void;
   addMessageToSession: (message: ChatMessage) => void;
   updateMessages: (updaterFunction: (messages: ChatMessage[]) => ChatMessage[]) => void;

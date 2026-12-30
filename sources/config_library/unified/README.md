@@ -7,19 +7,19 @@ This directory contains configuration presets for the GenAI IDP Accelerator. Eac
 
 ## Processing Modes
 
-The unified architecture supports two processing modes, controlled by the `use_bda` flag in each configuration:
+The unified architecture supports two processing modes, controlled by the `use_aws_blueprints` flag in each configuration:
 
-- **`use_bda: false`** (default) — **Pipeline mode**: Uses Amazon Textract for OCR, then Bedrock LLM for classification, extraction, assessment, and summarization step by step.
-- **`use_bda: true`** — **BDA mode**: Uses Bedrock Data Automation for end-to-end processing.
+- **`use_aws_blueprints: false`** (default) — **Pipeline mode**: Uses Amazon Textract for OCR, then Bedrock LLM for classification, extraction, assessment, and summarization step by step.
+- **`use_aws_blueprints: true`** — **Blueprint mode**: Uses an AWS managed blueprint service for end-to-end processing: Amazon Bedrock Data Automation (the default) or Amazon Textract Insights, chosen with `blueprint_service` (see [Textract Insights](../../docs/textract-insights.md)).
 
-All presets default to pipeline mode (`use_bda: false`). To switch to BDA mode, simply set `use_bda: true` in your configuration — no other schema changes are needed.
+All presets default to pipeline mode (`use_aws_blueprints: false`). To switch to Blueprint mode, simply set `use_aws_blueprints: true` in your configuration — no other schema changes are needed.
 
 ## Configuration Structure
 
 Configurations leverage **system defaults** for standard settings. A minimal config only needs:
 
 ```yaml
-use_bda: false
+use_aws_blueprints: false
 notes: "Description of the configuration"
 
 classes:
@@ -34,10 +34,12 @@ classes:
         description: "Field description"
 ```
 
-**Override only what differs from defaults.** For example, to change the classification method:
+**Override only what differs from defaults.** For example, to classify a whole
+packet in one call instead of one call per page:
 ```yaml
 classification:
-  classificationMethod: textbasedHolisticClassification
+  combined:
+    granularity: packet
 ```
 
 ## OCR Backend Selection
@@ -79,14 +81,14 @@ See the main [README.md](../README.md) for more detailed instructions on creatin
 
 | Configuration | Description | Special Features |
 |---------------|-------------|------------------|
-| [bank-statement-sample](./bank-statement-sample/) | Bank statement processing with transaction extraction | Text-based holistic classification, granular assessment |
-| [docsplit](./docsplit/) | DocSplit document classification benchmark (16 classes) | Based on RVL-CDIP |
+| [bank-statement-sample](./bank-statement-sample/) | Bank statement processing with transaction extraction | Large-list confidence batching (classification uses the system defaults: combined strategy, page granularity) |
+| [docsplit](./docsplit/) | DocSplit document classification benchmark (15 classes) | Based on RVL-CDIP |
 | [healthcare-multisection-package](./healthcare-multisection-package/) | Healthcare multi-section document processing | Multi-section document support |
 | [lending-package-sample](./lending-package-sample/) | Lending package processing (payslips, IDs, bank checks, W2s) | 6 document classes |
 | [lending-package-sample-govcloud](./lending-package-sample-govcloud/) | GovCloud-compatible lending package processing | |
 | [ocr-benchmark](./ocr-benchmark/) | OCR benchmarking configuration | |
-| [realkie-fcc-verified](./realkie-fcc-verified/) | Real estate FCC verification documents | |
-| [rule-extraction](./rule-extraction/) | Rule-based extraction configuration | Custom extraction rules |
+| [realkie-fcc-verified](./realkie-fcc-verified/) | FCC invoices (the RealKIE-FCC-Verified test set) | 1S-TopK reference configuration with one section per file (`config-1s-topk-with-ocr-image.yaml`) |
+| [review-routing-showcase](./review-routing-showcase/) | Review routing: sample documents that each go to a different review queue, and scenario invoices that return to review once for each problem that remains | Routing rules on a section's class, a policy rule verdict, an extracted value and a class the document lacks, each with a reason for the reviewer; needs the queues `specialist`, `compliance` and `approvals` |
 | [rule-validation](./rule-validation/) | Rule validation configuration | Custom validation rules |
-| [rvl-cdip](./rvl-cdip/) | RVL-CDIP document classification benchmark | 16 document classes |
+| [rvl-cdip](./rvl-cdip/) | RVL-CDIP document classification benchmark | 15 document classes |
 | [rvl-cdip-with-few-shot-examples](./rvl-cdip-with-few-shot-examples/) | RVL-CDIP with few-shot learning examples | Custom prompts with `{FEW_SHOT_EXAMPLES}` |

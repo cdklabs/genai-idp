@@ -1,0 +1,160 @@
+query GetReviewItem($objectKey: String!) {
+  getReviewItem(objectKey: $objectKey) {
+    item {
+      objectKey
+      subject
+      case {
+        caseId
+        workflowId
+        workflowName
+        workflowRevision
+        stepId
+        stepTitle
+        seq
+        correlationId
+        title
+        reason
+        dueAt
+        timeoutAt
+        test
+        documents {
+          objectKey
+          label
+        }
+      }
+      caseTitle
+      cycleId
+      profile
+      queue
+      priority
+      state
+      reviewStatus
+      enqueuedAt
+      reasons {
+        kind
+        sectionId
+        field
+        label
+        score
+        threshold
+      }
+      reasonCount
+      sections
+      ownerEmail
+      claimedAt
+      leaseExpiresAt
+      isMine
+      hasDraft
+      draftUpdatedAt
+      draftUpdatedBy
+      escalated
+      reviewResult
+      reviewReason
+      reviewReasonLabel
+      reviewTarget
+      version
+      sentToReview {
+        reason
+        note
+        requestedBy
+        requestedAt
+      }
+      queueName
+      routedBy {
+        tableId
+        ruleId
+        ruleLabel
+        placedQueue
+        fallbackReason
+        inputs
+        reason
+        reasonSource
+        policyFailures {
+          ruleId
+          policy
+          name
+          reason
+          pages
+        }
+        policyFailureCount
+      }
+      processingMode
+    }
+    queueName
+    sections {
+      sectionId
+      documentClass
+      resultUri
+      draftUri
+      draftRevision
+      draftUpdatedBy
+      draftUpdatedAt
+      pageIds
+      reasons {
+        kind
+        sectionId
+        field
+        label
+        score
+        threshold
+      }
+    }
+    checklist
+    rejectReasons
+    releaseReasons
+    acceptedReasons {
+      key
+      label
+      target
+    }
+    reroutedReasons {
+      key
+      label
+      target
+    }
+    reviewResult {
+      reviewResult
+      reviewReason
+      reviewReasonLabel
+      reviewTarget
+      reviewNote
+      reviewedBy
+      reviewedAt
+      reviewQueue
+      reviewQueueName
+    }
+    reviewResults {
+      reviewResult
+      reviewReason
+      reviewReasonLabel
+      reviewTarget
+      reviewNote
+      reviewedBy
+      reviewedAt
+      reviewQueue
+      reviewQueueName
+    }
+    claimCap
+    myClaimCount
+    history {
+      at
+      event
+      actor
+      details
+    }
+    machineOutputManifestUri
+    canClaim
+    claimBlockedReason
+    questionnaire
+    extractedData
+    documentPages
+    answers
+    answersRevision
+    answersUpdatedAt
+    answersUpdatedBy
+    result
+    earlierResults
+    content
+    drafts
+  }
+}

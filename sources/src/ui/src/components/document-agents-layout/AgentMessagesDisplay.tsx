@@ -2,7 +2,192 @@
 // SPDX-License-Identifier: MIT-0
 
 import React, { useEffect, useRef, useState, useMemo, useCallback } from 'react';
+import {
+  colorBackgroundButtonPrimaryDefault,
+  colorBackgroundButtonPrimaryHover,
+  colorBackgroundCellShaded,
+  colorBackgroundStatusWarning,
+  colorBorderDividerDefault,
+  colorBorderStatusWarning,
+  colorTextBodySecondary,
+  colorTextButtonPrimaryDefault,
+  colorTextStatusError,
+  colorTextStatusInactive,
+  colorTextStatusInfo,
+  colorTextStatusSuccess,
+  colorTextStatusWarning,
+} from '@cloudscape-design/design-tokens';
 import { Container, Header, Box, Spinner, SpaceBetween, Button, Modal } from '@cloudscape-design/components';
+import { defineMessages, FormattedMessage, useIntl, type NoMessageValues } from 'react-intl';
+import { useFormatters } from '../../i18n/format';
+
+// Named `uiMessages` because `messages` below is the agent's own message list.
+const uiMessages = defineMessages<{
+  databaseInfoRetrieved: NoMessageValues;
+  toolRequest: { readonly toolName: string };
+  unknownTool: NoMessageValues;
+  noContent: NoMessageValues;
+  noTextContent: NoMessageValues;
+  viewSql: NoMessageValues;
+  viewCode: NoMessageValues;
+  viewInfo: NoMessageValues;
+  title: NoMessageValues;
+  description: NoMessageValues;
+  waiting: NoMessageValues;
+  thinking: NoMessageValues;
+  sqlTitle: NoMessageValues;
+  codeTitle: NoMessageValues;
+  schemaTitle: NoMessageValues;
+  copy: NoMessageValues;
+  close: NoMessageValues;
+  noSql: NoMessageValues;
+  noCode: NoMessageValues;
+  noSchema: NoMessageValues;
+}>({
+  databaseInfoRetrieved: {
+    id: 'agents.thoughtProcess.databaseInfoRetrieved',
+    defaultMessage: 'Database schema information was retrieved by the agent',
+    description: 'Note that the agent read the database schema, kept with that step of the agent thought process.',
+  },
+  toolRequest: {
+    id: 'agents.thoughtProcess.toolRequest',
+    defaultMessage: 'Tool request initiated for tool: {toolName}',
+    description: "Text of a tool step in the agent thought process. {toolName} is the tool's technical name, as is.",
+  },
+  unknownTool: {
+    id: 'agents.thoughtProcess.unknownTool',
+    defaultMessage: 'unknown',
+    description: 'Tool name shown on a tool step of the agent thought process when the agent named no tool.',
+  },
+  noContent: {
+    id: 'agents.thoughtProcess.noContent',
+    defaultMessage: "'<No content>'",
+    description:
+      'Shown in the agent thought process for a message with no content. The apostrophes keep the angle brackets as text; keep them.',
+  },
+  noTextContent: {
+    id: 'agents.thoughtProcess.noTextContent',
+    defaultMessage: "'<No text content>'",
+    description:
+      'Shown in the agent thought process for a message with no text. The apostrophes keep the angle brackets as text; keep them.',
+  },
+  viewSql: {
+    id: 'agents.thoughtProcess.viewSql',
+    defaultMessage: 'View SQL',
+    description: 'Button on a query step of the agent thought process that shows the SQL query the agent ran.',
+  },
+  viewCode: {
+    id: 'agents.thoughtProcess.viewCode',
+    defaultMessage: 'View Code',
+    description: 'Button on a code step of the agent thought process that shows the Python code the agent ran.',
+  },
+  viewInfo: {
+    id: 'agents.thoughtProcess.viewInfo',
+    defaultMessage: 'View Info',
+    description: 'Button on the schema step of the agent thought process that shows the database schema reference.',
+  },
+  title: {
+    id: 'agents.thoughtProcess.title',
+    defaultMessage: 'Agent Thought Process',
+    description: "Heading of the panel that lists the agent's messages and steps while it works.",
+  },
+  description: {
+    id: 'agents.thoughtProcess.description',
+    defaultMessage: 'Real-time agent conversation',
+    description: 'Description under the agent thought process heading.',
+  },
+  waiting: {
+    id: 'agents.thoughtProcess.waiting',
+    defaultMessage: 'Waiting for agent to start...',
+    description: "Shown in the agent thought process before the agent's first message.",
+  },
+  thinking: {
+    id: 'agents.thoughtProcess.thinking',
+    defaultMessage: 'Agent is thinking...',
+    description: 'Shown at the end of the agent thought process while the agent works.',
+  },
+  sqlTitle: {
+    id: 'agents.thoughtProcess.sqlTitle',
+    defaultMessage: 'SQL Query',
+    description: 'Title of the dialog that shows the SQL query the agent ran.',
+  },
+  codeTitle: {
+    id: 'agents.thoughtProcess.codeTitle',
+    defaultMessage: 'Python Code',
+    description: 'Title of the dialog that shows the Python code the agent ran.',
+  },
+  schemaTitle: {
+    id: 'agents.thoughtProcess.schemaTitle',
+    defaultMessage: 'Database Schema Information',
+    description: 'Title of the dialog that shows the database schema reference.',
+  },
+  copy: {
+    id: 'agents.thoughtProcess.copy',
+    defaultMessage: 'Copy to Clipboard',
+    description: 'Button in the SQL, code and schema dialogs that copies the text shown.',
+  },
+  close: {
+    id: 'agents.thoughtProcess.close',
+    defaultMessage: 'Close',
+    description: 'Button that closes the SQL, code or schema dialog.',
+  },
+  noSql: {
+    id: 'agents.thoughtProcess.noSql',
+    defaultMessage: 'No SQL query available',
+    description: 'Shown in the SQL dialog when there is no query to show.',
+  },
+  noCode: {
+    id: 'agents.thoughtProcess.noCode',
+    defaultMessage: 'No Python code available',
+    description: 'Shown in the code dialog when there is no code to show.',
+  },
+  noSchema: {
+    id: 'agents.thoughtProcess.noSchema',
+    defaultMessage: 'No database information available',
+    description: 'Shown in the schema dialog when there is no schema reference to show.',
+  },
+});
+
+/** The role names above each message, one per role the agent log records. */
+const roleMessages = defineMessages<{
+  user: NoMessageValues;
+  assistant: NoMessageValues;
+  tool: NoMessageValues;
+  throttling: NoMessageValues;
+  exception: NoMessageValues;
+  unknown: NoMessageValues;
+}>({
+  user: {
+    id: 'agents.thoughtProcess.role.user',
+    defaultMessage: 'User',
+    description: 'Role name above a message the user sent, in the agent thought process.',
+  },
+  assistant: {
+    id: 'agents.thoughtProcess.role.assistant',
+    defaultMessage: 'Assistant',
+    description: 'Role name above a message the agent wrote, in the agent thought process.',
+  },
+  tool: {
+    id: 'agents.thoughtProcess.role.tool',
+    defaultMessage: 'Tool',
+    description: 'Role name above a tool step, in the agent thought process.',
+  },
+  throttling: {
+    id: 'agents.thoughtProcess.role.throttling',
+    defaultMessage: 'Throttling',
+    description: 'Role name above a notice that the model service throttled the agent, in the agent thought process.',
+  },
+  exception: {
+    id: 'agents.thoughtProcess.role.exception',
+    defaultMessage: 'Exception',
+    description: 'Role name above an error the agent ran into, in the agent thought process.',
+  },
+  unknown: {
+    id: 'agents.thoughtProcess.role.unknown',
+    defaultMessage: 'Unknown',
+    description: 'Role name above a message that has no role, in the agent thought process.',
+  },
+});
 
 interface AgentMessage {
   role: string;
@@ -24,6 +209,8 @@ interface AgentMessagesDisplayProps {
 }
 
 const AgentMessagesDisplay = ({ agentMessages = null, isProcessing = false }: AgentMessagesDisplayProps): React.JSX.Element | null => {
+  const intl = useIntl();
+  const { formatTime } = useFormatters();
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const [sqlModalVisible, setSqlModalVisible] = useState(false);
@@ -97,7 +284,7 @@ const AgentMessagesDisplay = ({ agentMessages = null, isProcessing = false }: Ag
           item && (item.toolUse as Record<string, unknown>) && (item.toolUse as Record<string, unknown>).name === 'get_database_info',
       );
       // For get_database_info, there typically isn't input data, but we can check for tool result
-      return dbInfoItem ? 'Database schema information was retrieved by the agent' : null;
+      return dbInfoItem ? intl.formatMessage(uiMessages.databaseInfoRetrieved) : null;
     }
 
     return null;
@@ -138,6 +325,7 @@ const AgentMessagesDisplay = ({ agentMessages = null, isProcessing = false }: Ag
   // Show database info modal with error handling
   const showDatabaseInfo = useCallback(async () => {
     try {
+      // Stays English: it mirrors the analytics agent's schema prompt (idp_common/agents/analytics/schema_provider.py) and is copied as is.
       const databaseSchemaInfo = `# Comprehensive Athena Database Schema
 
 ## Overview
@@ -222,6 +410,36 @@ FROM metering
 WHERE "unit" IN ('inputTokens', 'outputTokens')
 GROUP BY "service_api"
 \`\`\`
+
+### Prefer Rollup Tables for Wide Time Ranges
+
+For questions spanning **more than 2 hours** of history, use the reporting
+rollup tables — they aggregate raw \`metering\` hourly/daily so a "cost
+this month" question scans a few hundred rows instead of millions.
+
+- **\`metering_hourly\`** / **\`metering_daily\`** — pre-summed cost per
+  \`(hour|day, config_version, service_api, unit)\`. Columns:
+  \`sum_value\` (a **quantity** — tokens/pages/seconds; check \`unit\`)
+  and \`sum_cost\` (USD). \`metering_daily\` uses \`day\` (not
+  \`hour_ts\`).
+- **\`metering_docs_hourly\`** / **\`metering_docs_daily\`** — doc-grain
+  volume per \`(hour|day, config_version)\`. Columns: \`n_docs\`,
+  \`sum_pages\`, \`n_runs\`. Do NOT query these for cost or by
+  \`service_api\` — those columns aren't on these tables. ⚠️
+  **\`n_docs\` on \`metering_docs_daily\` is a doc-HOURS count**
+  (\`SUM\` of hourly \`n_docs\`), so a doc appearing in 3 hours of a
+  day is counted 3 times. For strict cross-day unique-doc counts, query
+  raw \`metering\` with \`COUNT(DISTINCT document_id)\`. \`n_runs\`
+  counts document RUNS — one run is one
+  \`(document_id, timestamp)\` pair, so reprocessing raises \`n_runs\`
+  and not \`n_docs\` — and it has no such caveat: \`SUM(n_runs)\` is
+  exact at either grain.
+- **\`control_plane_hourly\`** / **\`data_plane_lambda_hourly\`** —
+  Lambda compute cost per hour, split by control plane (dashboards,
+  agents, resolvers) vs data plane (OCR/Extraction/etc. pipeline).
+
+Fall back to raw \`metering\` for **per-document drilldown** or the
+**current partial hour** (before the hourly rollup fires).
 
 ---
 
@@ -591,11 +809,12 @@ JOIN metering m ON ds."document_id" = m."document_id"
               // Parse and add tool use message
               try {
                 const toolUse = JSON.parse(match);
-                const toolName = ((toolUse.toolUse as Record<string, unknown>)?.name as string) || 'unknown';
+                const toolName =
+                  ((toolUse.toolUse as Record<string, unknown>)?.name as string) || intl.formatMessage(uiMessages.unknownTool);
                 splitMessages.push({
                   ...message,
                   role: 'tool',
-                  content: `Tool request initiated for tool: ${toolName}`,
+                  content: intl.formatMessage(uiMessages.toolRequest, { toolName }),
                   tool_name: toolName,
                   timestamp: message.timestamp,
                   originalMessage: message, // Store original message for SQL extraction
@@ -647,7 +866,9 @@ JOIN metering m ON ds."document_id" = m."document_id"
               }
 
               // Add tool use message
-              const toolName = (((item as Record<string, unknown>).toolUse as Record<string, unknown>)?.name as string) || 'unknown';
+              const toolName =
+                (((item as Record<string, unknown>).toolUse as Record<string, unknown>)?.name as string) ||
+                intl.formatMessage(uiMessages.unknownTool);
               splitMessages.push({
                 ...message,
                 role: 'tool',
@@ -702,7 +923,7 @@ JOIN metering m ON ds."document_id" = m."document_id"
     } catch (error) {
       return [];
     }
-  }, [agentMessages]);
+  }, [agentMessages, intl]);
 
   // Auto-scroll to bottom within the messages container (not the whole page)
   useEffect(() => {
@@ -716,7 +937,7 @@ JOIN metering m ON ds."document_id" = m."document_id"
     if (!timestamp) return '';
     try {
       const date = new Date(timestamp);
-      return date.toLocaleTimeString();
+      return formatTime(date);
     } catch (error) {
       return timestamp;
     }
@@ -726,24 +947,27 @@ JOIN metering m ON ds."document_id" = m."document_id"
   const getRoleInfo = (role: string, messageType?: string) => {
     switch (role) {
       case 'user':
-        return { display: 'User', color: '#0073bb', icon: '👤' };
+        return { display: intl.formatMessage(roleMessages.user), color: colorTextStatusInfo, icon: '👤' };
       case 'assistant':
-        return { display: 'Assistant', color: '#037f0c', icon: '🤖' };
+        return { display: intl.formatMessage(roleMessages.assistant), color: colorTextStatusSuccess, icon: '🤖' };
       case 'tool':
-        return { display: 'Tool', color: '#8b5a00', icon: '🔧' };
+        // Hardcoded on purpose: a category colour with no token role; the warning token would make
+        // tool messages the same colour as throttling warnings.
+        return { display: intl.formatMessage(roleMessages.tool), color: '#8b5a00', icon: '🔧' };
       case 'exception':
         if (messageType === 'throttling_exception') {
-          return { display: 'Throttling', color: '#ff9900', icon: '⚠️' };
+          return { display: intl.formatMessage(roleMessages.throttling), color: colorTextStatusWarning, icon: '⚠️' };
         }
-        return { display: 'Exception', color: '#d13212', icon: '❌' };
+        return { display: intl.formatMessage(roleMessages.exception), color: colorTextStatusError, icon: '❌' };
       default:
-        return { display: role || 'Unknown', color: '#666', icon: '❓' };
+        // Any other role shows as it arrives.
+        return { display: role || intl.formatMessage(roleMessages.unknown), color: colorTextStatusInactive, icon: '❓' };
     }
   };
 
   // Extract text content from message content (handles both string and object formats)
   const extractTextContent = (content: string | Array<Record<string, unknown>> | Record<string, unknown> | null | undefined): string => {
-    if (!content) return '<No content>';
+    if (!content) return intl.formatMessage(uiMessages.noContent);
 
     // If content is a string, return it directly
     if (typeof content === 'string') {
@@ -767,7 +991,7 @@ JOIN metering m ON ds."document_id" = m."document_id"
       });
 
       const result = textParts.join('\n').trim();
-      return result || '<No text content>';
+      return result || intl.formatMessage(uiMessages.noTextContent);
     }
 
     // If content is an object with a text property, extract it
@@ -796,7 +1020,7 @@ JOIN metering m ON ds."document_id" = m."document_id"
     if (message.role === 'tool' && message.tool_name) {
       // If the content is just a generic success message, show the tool name instead
       if (textContent === "Tool completed with status 'success'." || textContent.includes('Tool completed with status')) {
-        textContent = `Tool request initiated for tool: ${message.tool_name}`;
+        textContent = intl.formatMessage(uiMessages.toolRequest, { toolName: message.tool_name });
       }
     }
 
@@ -819,7 +1043,7 @@ JOIN metering m ON ds."document_id" = m."document_id"
     const messageStyle: React.CSSProperties = isThrottlingMessage
       ? {
           opacity: 0.7,
-          backgroundColor: '#fff8f0',
+          backgroundColor: colorBackgroundStatusWarning,
           borderRadius: '4px',
           padding: '4px',
           margin: '2px 0',
@@ -853,7 +1077,7 @@ JOIN metering m ON ds."document_id" = m."document_id"
                 style={{
                   marginLeft: '8px',
                   fontSize: '11px',
-                  color: '#666',
+                  color: colorTextBodySecondary,
                   fontWeight: 'normal',
                 }}
               >
@@ -865,7 +1089,7 @@ JOIN metering m ON ds."document_id" = m."document_id"
                 style={{
                   marginLeft: '6px',
                   fontSize: '11px',
-                  backgroundColor: '#f0f0f0',
+                  backgroundColor: colorBackgroundCellShaded,
                   padding: '1px 4px',
                   borderRadius: '2px',
                   fontWeight: 'normal',
@@ -879,12 +1103,12 @@ JOIN metering m ON ds."document_id" = m."document_id"
                 style={{
                   marginLeft: '6px',
                   fontSize: '11px',
-                  backgroundColor: '#fff3cd',
-                  color: '#856404',
+                  backgroundColor: colorBackgroundStatusWarning,
+                  color: colorTextStatusWarning,
                   padding: '1px 4px',
                   borderRadius: '2px',
                   fontWeight: 'normal',
-                  border: '1px solid #ffeaa7',
+                  border: `1px solid ${colorBorderStatusWarning}`,
                 }}
               >
                 {message.throttling_details.error_code}
@@ -898,9 +1122,9 @@ JOIN metering m ON ds."document_id" = m."document_id"
                   marginLeft: '8px',
                   fontSize: '11px',
                   padding: '3px 8px',
-                  backgroundColor: '#0073bb',
-                  color: 'white',
-                  border: '1px solid #0073bb',
+                  backgroundColor: colorBackgroundButtonPrimaryDefault,
+                  color: colorTextButtonPrimaryDefault,
+                  border: `1px solid ${colorBackgroundButtonPrimaryDefault}`,
                   borderRadius: '4px',
                   textDecoration: 'none',
                   fontWeight: '500',
@@ -908,15 +1132,15 @@ JOIN metering m ON ds."document_id" = m."document_id"
                   fontFamily: 'inherit',
                 }}
                 onMouseEnter={(e) => {
-                  (e.target as HTMLButtonElement).style.backgroundColor = '#005a9e';
-                  (e.target as HTMLButtonElement).style.borderColor = '#005a9e';
+                  (e.target as HTMLButtonElement).style.backgroundColor = colorBackgroundButtonPrimaryHover;
+                  (e.target as HTMLButtonElement).style.borderColor = colorBackgroundButtonPrimaryHover;
                 }}
                 onMouseLeave={(e) => {
-                  (e.target as HTMLButtonElement).style.backgroundColor = '#0073bb';
-                  (e.target as HTMLButtonElement).style.borderColor = '#0073bb';
+                  (e.target as HTMLButtonElement).style.backgroundColor = colorBackgroundButtonPrimaryDefault;
+                  (e.target as HTMLButtonElement).style.borderColor = colorBackgroundButtonPrimaryDefault;
                 }}
               >
-                View SQL
+                <FormattedMessage {...uiMessages.viewSql} />
               </button>
             )}
             {hasPythonCode && (
@@ -927,9 +1151,9 @@ JOIN metering m ON ds."document_id" = m."document_id"
                   marginLeft: '8px',
                   fontSize: '11px',
                   padding: '3px 8px',
-                  backgroundColor: '#0073bb',
-                  color: 'white',
-                  border: '1px solid #0073bb',
+                  backgroundColor: colorBackgroundButtonPrimaryDefault,
+                  color: colorTextButtonPrimaryDefault,
+                  border: `1px solid ${colorBackgroundButtonPrimaryDefault}`,
                   borderRadius: '4px',
                   textDecoration: 'none',
                   fontWeight: '500',
@@ -937,15 +1161,15 @@ JOIN metering m ON ds."document_id" = m."document_id"
                   fontFamily: 'inherit',
                 }}
                 onMouseEnter={(e) => {
-                  (e.target as HTMLButtonElement).style.backgroundColor = '#005a9e';
-                  (e.target as HTMLButtonElement).style.borderColor = '#005a9e';
+                  (e.target as HTMLButtonElement).style.backgroundColor = colorBackgroundButtonPrimaryHover;
+                  (e.target as HTMLButtonElement).style.borderColor = colorBackgroundButtonPrimaryHover;
                 }}
                 onMouseLeave={(e) => {
-                  (e.target as HTMLButtonElement).style.backgroundColor = '#0073bb';
-                  (e.target as HTMLButtonElement).style.borderColor = '#0073bb';
+                  (e.target as HTMLButtonElement).style.backgroundColor = colorBackgroundButtonPrimaryDefault;
+                  (e.target as HTMLButtonElement).style.borderColor = colorBackgroundButtonPrimaryDefault;
                 }}
               >
-                View Code
+                <FormattedMessage {...uiMessages.viewCode} />
               </button>
             )}
             {hasDatabaseInfo && (
@@ -956,9 +1180,9 @@ JOIN metering m ON ds."document_id" = m."document_id"
                   marginLeft: '8px',
                   fontSize: '11px',
                   padding: '3px 8px',
-                  backgroundColor: '#0073bb',
-                  color: 'white',
-                  border: '1px solid #0073bb',
+                  backgroundColor: colorBackgroundButtonPrimaryDefault,
+                  color: colorTextButtonPrimaryDefault,
+                  border: `1px solid ${colorBackgroundButtonPrimaryDefault}`,
                   borderRadius: '4px',
                   textDecoration: 'none',
                   fontWeight: '500',
@@ -966,15 +1190,15 @@ JOIN metering m ON ds."document_id" = m."document_id"
                   fontFamily: 'inherit',
                 }}
                 onMouseEnter={(e) => {
-                  (e.target as HTMLButtonElement).style.backgroundColor = '#005a9e';
-                  (e.target as HTMLButtonElement).style.borderColor = '#005a9e';
+                  (e.target as HTMLButtonElement).style.backgroundColor = colorBackgroundButtonPrimaryHover;
+                  (e.target as HTMLButtonElement).style.borderColor = colorBackgroundButtonPrimaryHover;
                 }}
                 onMouseLeave={(e) => {
-                  (e.target as HTMLButtonElement).style.backgroundColor = '#0073bb';
-                  (e.target as HTMLButtonElement).style.borderColor = '#0073bb';
+                  (e.target as HTMLButtonElement).style.backgroundColor = colorBackgroundButtonPrimaryDefault;
+                  (e.target as HTMLButtonElement).style.borderColor = colorBackgroundButtonPrimaryDefault;
                 }}
               >
-                View Info
+                <FormattedMessage {...uiMessages.viewInfo} />
               </button>
             )}
           </div>
@@ -1005,16 +1229,16 @@ JOIN metering m ON ds."document_id" = m."document_id"
     <>
       <Container
         header={
-          <Header variant="h3" description="Real-time agent conversation">
-            Agent Thought Process
+          <Header variant="h3" description={intl.formatMessage(uiMessages.description)}>
+            <FormattedMessage {...uiMessages.title} />
           </Header>
         }
       >
         <div
           ref={messagesContainerRef}
           style={{
-            backgroundColor: '#fafafa',
-            border: '1px solid #e0e0e0',
+            backgroundColor: colorBackgroundCellShaded,
+            border: `1px solid ${colorBorderDividerDefault}`,
             borderRadius: '4px',
             height: '300px',
             overflowY: 'auto',
@@ -1027,7 +1251,9 @@ JOIN metering m ON ds."document_id" = m."document_id"
               messages.map((message, index) => renderMessage(message, index))
             ) : (
               <Box textAlign="center" padding="s" color="text-body-secondary">
-                <em>Waiting for agent to start...</em>
+                <em>
+                  <FormattedMessage {...uiMessages.waiting} />
+                </em>
               </Box>
             )}
 
@@ -1038,12 +1264,14 @@ JOIN metering m ON ds."document_id" = m."document_id"
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
-                    color: '#666',
+                    color: colorTextBodySecondary,
                     fontSize: '12px',
                   }}
                 >
                   <Spinner size="normal" />
-                  <span style={{ marginLeft: '6px' }}>Agent is thinking...</span>
+                  <span style={{ marginLeft: '6px' }}>
+                    <FormattedMessage {...uiMessages.thinking} />
+                  </span>
                 </div>
               </Box>
             )}
@@ -1059,16 +1287,16 @@ JOIN metering m ON ds."document_id" = m."document_id"
         <Modal
           onDismiss={handleModalDismiss}
           visible={sqlModalVisible}
-          header="SQL Query"
+          header={intl.formatMessage(uiMessages.sqlTitle)}
           size="large"
           footer={
             <Box float="right">
               <SpaceBetween direction="horizontal" size="xs">
                 <Button variant="normal" onClick={handleCopyToClipboard}>
-                  Copy to Clipboard
+                  <FormattedMessage {...uiMessages.copy} />
                 </Button>
                 <Button variant="primary" onClick={handleModalDismiss}>
-                  Close
+                  <FormattedMessage {...uiMessages.close} />
                 </Button>
               </SpaceBetween>
             </Box>
@@ -1077,8 +1305,8 @@ JOIN metering m ON ds."document_id" = m."document_id"
           <Box padding="s">
             <div
               style={{
-                backgroundColor: '#f8f9fa',
-                border: '1px solid #e1e4e8',
+                backgroundColor: colorBackgroundCellShaded,
+                border: `1px solid ${colorBorderDividerDefault}`,
                 borderRadius: '6px',
                 padding: '16px',
                 fontFamily: 'Monaco, Menlo, "Ubuntu Mono", Consolas, "Courier New", monospace',
@@ -1090,7 +1318,7 @@ JOIN metering m ON ds."document_id" = m."document_id"
                 wordBreak: 'break-word',
               }}
             >
-              {currentSqlQuery || 'No SQL query available'}
+              {currentSqlQuery || <FormattedMessage {...uiMessages.noSql} />}
             </div>
           </Box>
         </Modal>
@@ -1101,16 +1329,16 @@ JOIN metering m ON ds."document_id" = m."document_id"
         <Modal
           onDismiss={handleCodeModalDismiss}
           visible={codeModalVisible}
-          header="Python Code"
+          header={intl.formatMessage(uiMessages.codeTitle)}
           size="large"
           footer={
             <Box float="right">
               <SpaceBetween direction="horizontal" size="xs">
                 <Button variant="normal" onClick={handleCopyCodeToClipboard}>
-                  Copy to Clipboard
+                  <FormattedMessage {...uiMessages.copy} />
                 </Button>
                 <Button variant="primary" onClick={handleCodeModalDismiss}>
-                  Close
+                  <FormattedMessage {...uiMessages.close} />
                 </Button>
               </SpaceBetween>
             </Box>
@@ -1119,8 +1347,8 @@ JOIN metering m ON ds."document_id" = m."document_id"
           <Box padding="s">
             <div
               style={{
-                backgroundColor: '#f8f9fa',
-                border: '1px solid #e1e4e8',
+                backgroundColor: colorBackgroundCellShaded,
+                border: `1px solid ${colorBorderDividerDefault}`,
                 borderRadius: '6px',
                 padding: '16px',
                 fontFamily: 'Monaco, Menlo, "Ubuntu Mono", Consolas, "Courier New", monospace',
@@ -1132,7 +1360,7 @@ JOIN metering m ON ds."document_id" = m."document_id"
                 wordBreak: 'break-word',
               }}
             >
-              {currentPythonCode || 'No Python code available'}
+              {currentPythonCode || <FormattedMessage {...uiMessages.noCode} />}
             </div>
           </Box>
         </Modal>
@@ -1143,16 +1371,16 @@ JOIN metering m ON ds."document_id" = m."document_id"
         <Modal
           onDismiss={handleDatabaseInfoModalDismiss}
           visible={databaseInfoModalVisible}
-          header="Database Schema Information"
+          header={intl.formatMessage(uiMessages.schemaTitle)}
           size="large"
           footer={
             <Box float="right">
               <SpaceBetween direction="horizontal" size="xs">
                 <Button variant="normal" onClick={handleCopyDatabaseInfoToClipboard}>
-                  Copy to Clipboard
+                  <FormattedMessage {...uiMessages.copy} />
                 </Button>
                 <Button variant="primary" onClick={handleDatabaseInfoModalDismiss}>
-                  Close
+                  <FormattedMessage {...uiMessages.close} />
                 </Button>
               </SpaceBetween>
             </Box>
@@ -1161,8 +1389,8 @@ JOIN metering m ON ds."document_id" = m."document_id"
           <Box padding="s">
             <div
               style={{
-                backgroundColor: '#f8f9fa',
-                border: '1px solid #e1e4e8',
+                backgroundColor: colorBackgroundCellShaded,
+                border: `1px solid ${colorBorderDividerDefault}`,
                 borderRadius: '6px',
                 padding: '16px',
                 fontFamily: 'Monaco, Menlo, "Ubuntu Mono", Consolas, "Courier New", monospace',
@@ -1174,7 +1402,7 @@ JOIN metering m ON ds."document_id" = m."document_id"
                 wordBreak: 'break-word',
               }}
             >
-              {currentDatabaseInfo || 'No database information available'}
+              {currentDatabaseInfo || <FormattedMessage {...uiMessages.noSchema} />}
             </div>
           </Box>
         </Modal>

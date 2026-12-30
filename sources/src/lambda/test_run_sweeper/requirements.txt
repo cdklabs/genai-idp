@@ -1,0 +1,2 @@
+../../../lib/idp_common_pkg[dmn,docs_service,image]
+# Uses only idp_common.testrun_status (pure) and idp_common.dynamodb.

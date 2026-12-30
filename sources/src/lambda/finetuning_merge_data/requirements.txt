@@ -1,0 +1,2 @@
+../../../lib/idp_common_pkg[dmn,docs_service,image]
+# model_finetuning module is part of idp_common

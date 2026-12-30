@@ -18,6 +18,7 @@ import pytest
 # Add the project root to the path so we can import publish
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../../../.."))
 
+import publish as publish_script
 from publish import IDPPublisher
 
 
@@ -112,48 +113,19 @@ class TestIDPPublisherEnvironmentSetup:
     """Test environment setup functionality"""
 
     @patch("boto3.client")
-    @patch("platform.machine")
-    def test_setup_environment_x86_64(self, mock_machine, mock_boto_client):
-        """Test setup_environment for x86_64 platform"""
-        mock_machine.return_value = "x86_64"
+    def test_setup_environment_reads_version_and_derived_values(self, mock_boto_client):
+        """setup_environment reads VERSION and derives bucket / prefix values."""
         mock_boto_client.return_value = Mock()
 
         publisher = IDPPublisher()
         publisher.region = "us-east-1"
 
-        with (
-            patch("builtins.open", mock_open_version_file("1.0.0")),
-            patch.object(
-                publisher, "_generate_lambda_image_version", return_value="test-version"
-            ),
-        ):
+        with patch("builtins.open", mock_open_version_file("1.0.0")):
             publisher.setup_environment()
 
-            # Verify setup completed successfully
             assert publisher.version == "1.0.0"
-            assert publisher.lambda_image_version == "test-version"
-
-    @patch("boto3.client")
-    @patch("platform.machine")
-    def test_setup_environment_arm64(self, mock_machine, mock_boto_client):
-        """Test setup_environment for ARM64 platform (Mac)"""
-        mock_machine.return_value = "arm64"
-        mock_boto_client.return_value = Mock()
-
-        publisher = IDPPublisher()
-        publisher.region = "us-west-2"
-
-        with (
-            patch("builtins.open", mock_open_version_file("1.0.0")),
-            patch.object(
-                publisher, "_generate_lambda_image_version", return_value="test-version"
-            ),
-        ):
-            publisher.setup_environment()
-
-            # Verify setup completed successfully
-            assert publisher.version == "1.0.0"
-            assert publisher.lambda_image_version == "test-version"
+            assert publisher.prefix_and_version.endswith("/1.0.0")
+            assert publisher.bucket.endswith("-us-east-1")
 
     @patch("boto3.client")
     def test_setup_environment_us_east_1_udop_model(self, mock_boto_client):
@@ -163,12 +135,7 @@ class TestIDPPublisherEnvironmentSetup:
         publisher = IDPPublisher()
         publisher.region = "us-east-1"
 
-        with (
-            patch("builtins.open", mock_open_version_file("1.0.0")),
-            patch.object(
-                publisher, "_generate_lambda_image_version", return_value="test-version"
-            ),
-        ):
+        with patch("builtins.open", mock_open_version_file("1.0.0")):
             publisher.setup_environment()
 
             expected_model = "s3://aws-ml-blog-us-east-1/artifacts/genai-idp/udop-finetuning/rvl-cdip/model.tar.gz"
@@ -182,12 +149,7 @@ class TestIDPPublisherEnvironmentSetup:
         publisher = IDPPublisher()
         publisher.region = "eu-west-1"
 
-        with (
-            patch("builtins.open", mock_open_version_file("1.0.0")),
-            patch.object(
-                publisher, "_generate_lambda_image_version", return_value="test-version"
-            ),
-        ):
+        with patch("builtins.open", mock_open_version_file("1.0.0")):
             publisher.setup_environment()
 
             # Uses the actual region (no longer falls back to us-east-1)
@@ -277,6 +239,92 @@ def mock_open_version_file(version_content):
     from unittest.mock import mock_open
 
     return mock_open(read_data=version_content)
+
+
+class _FakePublisher:
+    """Stands in for IDPPublisher: records the arguments ``run`` received."""
+
+    region = "us-east-1"
+    bucket = "artifacts-us-east-1"
+    prefix = "idp"
+    version = "0.0.0"
+    public = False
+
+    def __init__(self):
+        self.args = None
+
+    def run(self, args):
+        self.args = args
+        _FakePublisher.last = self
+
+
+class _FakeClient:
+    def __init__(self, error=None):
+        self.error = error
+        self.calls = []
+
+    def __call__(self, region=None):
+        client = Mock()
+
+        def publish_terraform(**kwargs):
+            self.calls.append(kwargs)
+            if self.error:
+                raise self.error
+            return {"moduleUrl": "s3://m", "sha256": "0" * 64, "pointerUrl": "s3://p"}
+
+        client.publish.publish_terraform = publish_terraform
+        return client
+
+
+@pytest.mark.unit
+class TestPublishScriptTerraformStep:
+    """A direct ``publish.py`` run publishes the Terraform module after the
+    CloudFormation artifacts, unless given ``--no-terraform``."""
+
+    def _run(self, monkeypatch, argv, client):
+        from rich.console import Console
+
+        import idp_sdk
+
+        monkeypatch.setattr(idp_sdk, "IDPClient", client)
+        console = Console(record=True, width=400)
+        rc = publish_script.run_publish(argv, _FakePublisher, console)
+        return rc, console.export_text()
+
+    def test_no_terraform_skips_the_module_and_is_not_passed_on(self, monkeypatch):
+        client = _FakeClient()
+        rc, _ = self._run(
+            monkeypatch, ["b", "idp", "us-east-1", "--no-terraform"], client
+        )
+        assert rc == 0
+        assert client.calls == []
+        assert _FakePublisher.last.args == ["b", "idp", "us-east-1"]
+
+    def test_the_module_is_published_by_default(self, monkeypatch):
+        client = _FakeClient()
+        rc, out = self._run(monkeypatch, ["b", "idp", "us-east-1"], client)
+        assert rc == 0
+        assert len(client.calls) == 1
+        assert client.calls[0]["bucket"] == "artifacts-us-east-1"
+        assert "Terraform module: s3://m" in out
+
+    def test_a_terraform_failure_says_the_cloudformation_artifacts_are_published(
+        self, monkeypatch
+    ):
+        client = _FakeClient(error=RuntimeError("translator exploded"))
+        rc, out = self._run(monkeypatch, ["b", "idp", "us-east-1"], client)
+        assert rc == 1
+        assert "translator exploded" in out
+        assert "CloudFormation artifacts were published" in out
+        assert "s3://artifacts-us-east-1/idp" in out
+        assert "--no-terraform" in out
+
+    def test_no_environment_variable_turns_the_module_off(self, monkeypatch):
+        """Only the flag does: the variable that once did was set by nothing."""
+        monkeypatch.setenv("IDP_SDK_PUBLISH_SUBPROCESS", "1")
+        client = _FakeClient()
+        rc, _ = self._run(monkeypatch, ["b", "idp", "us-east-1"], client)
+        assert rc == 0 and len(client.calls) == 1
 
 
 if __name__ == "__main__":

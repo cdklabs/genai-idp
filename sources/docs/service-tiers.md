@@ -1,6 +1,10 @@
 ---
 title: "Amazon Bedrock Service Tiers"
+description: "Configurable service tier options"
 ---
+
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+SPDX-License-Identifier: MIT-0
 
 # Amazon Bedrock Service Tiers
 
@@ -42,6 +46,25 @@ The following Nova 2 Lite models are available with service tier suffixes:
 - `global.amazon.nova-2-lite-v1:0:flex` (Flex tier)
 - `global.amazon.nova-2-lite-v1:0:priority` (Priority tier)
 
+> **Note:** OpenAI GPT-5.x models (`openai.gpt-5.4`, `openai.gpt-5.5`, and
+> GPT-5.6 Sol/Terra/Luna) support the **Standard** tier only — the `:flex` and
+> `:priority` suffixes do not apply.
+> See [OpenAI GPT-5.x Models](openai-models.md).
+
+> **Note:** xAI Grok 4.6 (`us.xai.grok-4.6`, `global.xai.grok-4.6`) also supports
+> the **Standard** tier only, so no `:flex` / `:priority` Grok IDs are offered.
+> This contradicts the AWS model card, which advertises Priority (1.75x) and Flex
+> (0.5x): Converse in fact returns *"The provided service tier is not supported
+> for this model"* for both, on both model IDs, in `us-west-2` and `us-east-1`
+> (verified live 2026-09-02). See [xAI Grok Models](grok-models.md).
+
+> **Note:** OpenAI GPT-6 Astra (`us.openai.gpt-6-astra`,
+> `global.openai.gpt-6-astra`) also supports the **Standard** tier only. Here the
+> model card agrees — it lists Standard alone — and Converse confirms it, returning
+> *"The provided service tier is not supported for this model"* for both `flex` and
+> `priority` (verified live 2026-09-10). No `:flex` / `:priority` Astra IDs are
+> offered. See [OpenAI Models](openai-models.md#gpt-6-astra-converse).
+
 ## Configuration
 
 ### Using Model IDs with Service Tier Suffixes
@@ -50,17 +73,47 @@ Simply specify the model ID with the desired tier suffix in your configuration:
 
 ```yaml
 classification:
-  model: "us.amazon.nova-2-lite-v1:0:priority"  # Fast classification
   # ... other settings
+  combined:
+    llm:
+      model: "us.amazon.nova-2-lite-v1:0:priority"  # Fast classification
 
 extraction:
   model: "us.amazon.nova-2-lite-v1:0:flex"  # Cost-effective extraction
-  # ... other settings
-
-assessment:
-  model: "us.amazon.nova-2-lite-v1:0"  # Standard tier (no suffix)
+  confidence:
+    model: "us.amazon.nova-2-lite-v1:0"     # Standard tier (no suffix)
   # ... other settings
 ```
+
+⚠️ **The confidence model lives under `extraction.confidence`, not in a top-level
+`assessment:` block.** A top-level `assessment:` key has no effect in any current
+config: a v0.5-shaped config has it rewritten into `extraction.confidence` /
+`extraction.geometry` / `hitl` and the block itself removed, and a config that is
+already v0.6-shaped has it ignored as an unknown key on load. Either way nothing warns
+you — a tier suffix written there is silently not applied, and the confidence calls run
+on whatever `extraction.confidence.model` resolves to.
+
+⚠️ **Classification has one model field per call, so a tier suffix has to be
+applied to the call that runs.** The `combined.llm.model` above is read only
+under `classification.strategy: combined` — the default, labelled *Split and
+classify together (one call)* in the configuration editor. Under `strategy: split_then_classify` it is not read at all,
+and there are **two** fields to set:
+
+```yaml
+classification:
+  strategy: split_then_classify
+  split_then_classify:
+    splitting:
+      llm:
+        model: "us.amazon.nova-2-lite-v1:0:flex"      # boundaries can wait
+    section_classification:
+      llm:
+        model: "us.amazon.nova-2-lite-v1:0:priority"  # the class gates extraction
+```
+
+The two may legitimately differ, and that pairing is the obvious mixed-tier case:
+a `:priority` section classification call over a `:flex` splitting call puts the latency where it affects
+the rest of the pipeline and takes the discount on the pass that does not.
 
 ### How It Works
 
@@ -79,7 +132,12 @@ When you specify a model ID with a service tier suffix:
 
 1. Navigate to the Configuration page
 2. In each operation section (Classification, Extraction, Assessment, Summarization):
-   - Find the "Model" dropdown
+   - Find the "Model" dropdown. Classification shows **one dropdown per model
+     call**: one under *Split and classify together*, or — when **Strategy** is
+     *Split first, then classify each section* (`strategy: split_then_classify` in
+     the JSON and YAML views) — one under *Splitting* and one under *Section
+     classification*. Set the tier on each
+     call you want it on
    - Select a model with the desired tier suffix:
      - Models ending in `:flex` use Flex tier
      - Models ending in `:priority` use Priority tier
@@ -100,8 +158,10 @@ The model dropdown will show all available models including those with tier suff
 **Example configuration:**
 ```yaml
 classification:
-  model: "us.amazon.nova-2-lite-v1:0:priority"
   # Fast classification for real-time user uploads
+  combined:
+    llm:
+      model: "us.amazon.nova-2-lite-v1:0:priority"
 ```
 
 ### Standard Tier (Default)
@@ -138,17 +198,22 @@ You can use different tiers for different operations:
 
 ```yaml
 classification:
-  model: "us.amazon.nova-2-lite-v1:0:priority"
   # Fast classification for user experience
+  combined:
+    llm:
+      model: "us.amazon.nova-2-lite-v1:0:priority"
 
 extraction:
   model: "us.amazon.nova-2-lite-v1:0:flex"
   # Cost-effective extraction (can tolerate latency)
-
-assessment:
-  model: "us.amazon.nova-2-lite-v1:0"
-  # Standard tier for assessment
+  confidence:
+    model: "us.amazon.nova-2-lite-v1:0"
+    # Standard tier for the confidence pass
 ```
+
+Under `strategy: split_then_classify` the classification half becomes two decisions rather
+than one — see the note in [Using Model IDs with Service Tier
+Suffixes](#using-model-ids-with-service-tier-suffixes) above.
 
 ## Performance Expectations
 
@@ -185,10 +250,28 @@ Extracted service tier 'flex' from model ID. Using base model ID: us.amazon.nova
 
 ### Metrics
 
-CloudWatch metrics include service tier as a dimension, allowing you to:
-- Track usage by tier
-- Compare performance across tiers
-- Analyze cost by tier
+⚠️ **CloudWatch metrics do not carry the service tier.** The Bedrock client publishes
+its metrics (`BedrockRequestsTotal`, `InputTokens`, `BedrockRequestLatency` and the
+rest) with a name, a value and a unit only, so every one of them lands with an **empty
+dimension list**. There is no tier dimension to group or filter a CloudWatch graph by,
+and adding one would be a code change in `idp_common.bedrock.client`.
+
+**Use the reporting database instead — it does separate the tiers.** The tier suffix is
+deliberately kept in the metering key (`metering_model_id` collapses `:1m`, which names
+no separate price, but retains `:flex` and `:priority`, which do). That key becomes the
+`service_api` column of the metering table, so a tiered call is recorded against
+`bedrock/us.amazon.nova-2-lite-v1:0:flex` while a standard one is recorded against
+`bedrock/us.amazon.nova-2-lite-v1:0` — distinct rows, each priced from its own
+`config_library/pricing.yaml` entry. From there you can:
+
+- Track token usage by tier, by grouping on `service_api`
+- Attribute cost by tier, since each tier resolves its own rate card
+- Compare tiers over the same workload, by querying two `service_api` values
+
+Latency per tier is not in that table. The per-request figure is in the logs (and in
+`BedrockRequestLatency`, which is published without a tier dimension), so comparing tier
+latency means either reading the logs or running the two tiers as separate measured
+batches.
 
 ## Troubleshooting
 

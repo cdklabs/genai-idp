@@ -1,0 +1,13 @@
+# Left over from the in-account image build, which staged a copy of
+# lib/idp_common_pkg into the build context and the bootstrap-processor
+# directory and zipped agent-source.zip. Nothing writes these any more; they stay
+# ignored so a stale copy on a developer's machine never reaches an image (the
+# publish build sends only files git tracks or would track).
+agent-source.zip
+idp_common_pkg/
+bootstrap-processor/idp_common_pkg/
+feature-ui/dist/
+feature-ui/node_modules/
+.aws-sam/
+__pycache__/
+*.pyc

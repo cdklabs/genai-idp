@@ -1,0 +1,123 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+# The SRT security gate, on every pull request.
+#
+# Why this exists: `.gitlab-ci.yml` gates every push and MR on `srt_security_review`,
+# but PRs merged on GitHub only ever ran "Lint, Type Check, and Test". So a change
+# merged through GitHub skipped the gate entirely — which is how twelve HIGH SRT
+# findings reached `develop` with every visible check green.
+#
+# The job mirrors its GitLab counterpart deliberately: same commands, so a finding
+# surfaces the same way on either platform and there is one behaviour to reason
+# about rather than two. The dependency audit used to be the second job here; it
+# is its own path-filtered and scheduled workflow now, dep-audit.yml, because a
+# job-level path filter does not exist on GitHub.
+#
+# ⚠️  A workflow makes this check VISIBLE, not BLOCKING. To actually gate a merge,
+#     the check name must be added to the branch-protection rule for `develop` as
+#     a required status check. Without that, a PR can still be merged while it is
+#     red or pending.
+name: Security Checks
+
+on:
+  pull_request:
+    branches:
+      - "**" # Any PR, matching developer-tests.yml
+  # A manual re-run path, for the dropped-`pull_request`-event case written up in
+  # developer-tests.yml. Every gate workflow needs it or a re-run covers part of
+  # the gate set, which is worse than knowing you have none.
+  workflow_dispatch:
+
+# Least-privilege default for the GITHUB_TOKEN — see the note in
+# developer-tests.yml. Every job here also declares its own block.
+permissions:
+  contents: read
+
+# Superseded runs are cancelled, as in developer-tests.yml — see the note there.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  srt_security_review:
+    name: SRT Security Review
+    runs-on: ubuntu-latest
+    # GitLab budgets 50m for the same work: a cold install of the five scanners
+    # (checkov, semgrep, bandit, syft, jupyter) into SRT's own venv takes 10-15
+    # min without a pip cache, and the scan itself 5-15 min. The cache step below
+    # usually removes the install cost, but the timeout has to cover a cache miss.
+    timeout-minutes: 50
+
+    permissions:
+      contents: read
+
+    # Same image as developer-tests.yml and the GitLab job, so the scanners run on
+    # the Python they are tested against.
+    container:
+      image: python:3.13-bookworm
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Set up Git safe directory
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Set up environment
+        run: |
+          python --version
+          apt-get update -y
+          apt-get install make curl -y
+          pip install --upgrade pip PyYAML
+
+      # The expensive part is SRT's managed venv, not the scan. Keyed on
+      # setup.py because REQUIRED_SCANNERS lives there, so adding or changing a
+      # scanner invalidates the cache. Safe to restore a partial cache: setup.py
+      # verifies all five scanners landed and retries `srt config
+      # --reinstall-prerequisites` once, so a corrupt cache self-heals instead of
+      # silently degrading the scan.
+      #
+      # `.srt/issues.json` is also under this path, but caching it is harmless —
+      # `make srt-setup` overwrites it from the committed baseline
+      # (scripts/srt/issues.json), which is how suppressions are restored.
+      - name: Cache SRT toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .srt
+          key: srt-${{ runner.os }}-${{ hashFiles('scripts/srt/setup.py') }}
+          restore-keys: |
+            srt-${{ runner.os }}-
+
+      # No AWS *credentials* are needed — the scan is static analysis — but a
+      # profile must EXIST in ~/.aws, because `srt config` (which installs the
+      # scanners) enumerates profiles and aborts with "No AWS profiles found!" if
+      # there are none. setup.py writes one itself when the AWS CLI is absent, as
+      # it is in this image. Before that it silently skipped the step, so this job
+      # failed at setup with all five scanners missing and an error message about
+      # AWS that had nothing to do with the real cause.
+      #
+      # GITHUB_TOKEN is passed so the one-per-run GitHub release lookup is
+      # authenticated — unauthenticated API is 60 requests/hour per IP, and hosted
+      # runners share IPs.
+      - name: Set up SRT
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: make srt-setup
+
+      - name: Run SRT security assessment
+        run: make srt-scan
+
+      - name: Upload SRT reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: srt-reports
+          path: |
+            .srt/issues.json
+            .srt/dashboard.html
+            .srt/bandit-summary.json
+            .srt/syft-summary.json
+          if-no-files-found: ignore
+          retention-days: 7

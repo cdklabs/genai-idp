@@ -1,8 +1,7 @@
+# The custom-resource contract (idp_common.cfn), installed by path from this checkout.
+../../../lib/idp_common_pkg[cfn]
 # Lightweight HuggingFace file download (no heavy datasets library)
 huggingface-hub==0.20.0
 
 # For reading parquet metadata files efficiently
-pyarrow==20.0.0
-
-# For CloudFormation custom resource responses
-cfnresponse
+pyarrow==26.0.1

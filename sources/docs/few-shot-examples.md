@@ -1,15 +1,24 @@
 ---
-title: "Few-Shot Examples in Pattern-2: Classification and Extraction"
+title: "Few-Shot Examples in Pipeline Mode: Classification and Extraction"
+description: "Implementing few-shot examples for improved accuracy"
 ---
 
 Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 SPDX-License-Identifier: MIT-0
 
-# Few-Shot Examples in Pattern-2: Classification and Extraction
+# Few-Shot Examples in Pipeline Mode: Classification and Extraction
 
 ## Overview
 
-Pattern-2 supports few-shot example prompting, a powerful feature that allows you to provide concrete document examples with expected outputs to significantly improve model accuracy, consistency, and reduce hallucination for both document classification and attribute extraction tasks.
+Pipeline mode supports few-shot example prompting, a feature that lets you provide concrete document examples with expected outputs, for both document classification and attribute extraction tasks. Examples are meant to make the model's output more accurate and consistent; the size of that effect has not been measured in this repository's benchmarks, so A/B test it on your own documents (see [Performance Considerations](#performance-considerations)).
+
+Few-shot examples apply to **pipeline mode only** — the processing mode that runs
+Amazon Textract or LLM-based OCR, then classification and extraction as separate
+Bedrock inferences. They reach the model through the `{FEW_SHOT_EXAMPLES}`
+placeholder in the classification and extraction prompts, and Blueprint mode runs
+neither of those steps: Amazon Bedrock Data Automation performs classification
+and extraction itself. Examples declared on a class are therefore ignored when
+`use_aws_blueprints` selects Blueprint mode, with no error.
 
 ## What is Few-Shot Learning?
 
@@ -17,12 +26,12 @@ Few-shot learning enhances AI model performance by providing concrete examples a
 
 ## Key Benefits
 
-- **🎯 Improved Accuracy**: Models understand document patterns and expected formats better through concrete examples
+- **🎯 Accuracy**: Concrete examples can help a model recognise document patterns and expected formats
 - **📏 Consistent Output**: Examples establish exact JSON structure and formatting standards
-- **🚫 Reduced Hallucination**: Examples reduce likelihood of made-up classification or attribute values
+- **🚫 Fewer made-up values**: Examples showing the expected output can discourage invented classification or attribute values
 - **🔧 Domain Adaptation**: Examples help models understand domain-specific terminology and conventions
 - **💡 Better Edge Case Handling**: Visual examples clarify ambiguous cases that text descriptions might miss
-- **💰 Cost Effectiveness with Caching**: Using prompt caching with few-shot examples can significantly reduce costs for repeated processing
+- **💰 Cost with Caching**: Prompt caching can lower the cost of the examples when its prefix is read again within five minutes, as it can be when documents with the same configuration are processed close together, and on Claude models raises it when the prefix is written and not read again ([Prompt Caching with Few-Shot Examples](#prompt-caching-with-few-shot-examples))
 
 ## When to Use Few-Shot Examples
 
@@ -36,7 +45,7 @@ Consider using few-shot examples when:
 
 ## Configuration Structure
 
-Few-shot examples are configured within document class definitions using JSON Schema format in your Pattern-2 configuration:
+Few-shot examples are configured within document class definitions using JSON Schema format in your configuration:
 
 ```yaml
 classes:
@@ -62,7 +71,7 @@ classes:
               "RecipientName": "The Honorable Wendell H. Ford",
               "Date": "10/31/1995",
               "Subject": null
-        x-aws-idp-image-path: "config_library/unified/few_shot_example/example-images/letter1.jpg"
+        x-aws-idp-image-path: "config_library/unified/rvl-cdip-with-few-shot-examples/example-images/letter1.jpg"
       - x-aws-idp-class-prompt: "This is an example of the class 'Letter'"
         name: "Letter2"
         x-aws-idp-attributes-prompt: |
@@ -72,7 +81,7 @@ classes:
               "RecipientName": "Mr. Addison Y. Yeaman",
               "Date": "10/14/1970",
               "Subject": "Invitation to the Twelfth Annual Meeting of the TGIC"
-        x-aws-idp-image-path: "config_library/unified/few_shot_example/example-images/letter2.png"
+        x-aws-idp-image-path: "config_library/unified/rvl-cdip-with-few-shot-examples/example-images/letter2.png"
 ```
 
 ### Example Fields Explained
@@ -83,6 +92,23 @@ Each example includes four key components:
 - **`name`**: A unique identifier for the example (for reference and debugging)
 - **`x-aws-idp-attributes-prompt`**: The expected attribute extraction results in exact JSON format (used for extraction). Can include sample OCR text output to demonstrate the text from which attributes should be extracted.
 - **`x-aws-idp-image-path`**: Path to example document image(s) - supports single files, local directories, or S3 prefixes (optional but recommended for better visual understanding)
+
+> **The `x-aws-idp-*` names above are canonical; legacy camelCase is still read.**
+> Earlier versions stored these three fields as `classPrompt`, `attributesPrompt`
+> and `imagePath` — the container has always been `x-aws-idp-examples`, but the
+> entry fields lagged behind. Both spellings behave identically wherever examples
+> are consumed, so **no config needs changing**. What produces the canonical form:
+> the UI's schema editor writes it (and drops the legacy alias from any example you
+> edit), config migration converts it, and the shipped `config_library` presets use
+> it. If an example somehow carries both, the `x-aws-idp-*` value wins.
+
+> **Unreadable example images degrade to text-only.** If `x-aws-idp-image-path`
+> cannot be read (bucket in another account/partition, object deleted, missing
+> `s3:GetObject`), or names a location examples are not read from (see
+> [Where example images may be read from](#where-example-images-may-be-read-from)), a warning is logged and the example is used **without** its
+> image rather than failing the document. Check the Extraction/Classification
+> function logs for `using example '<name>' without images` if examples look like
+> they are having less effect than expected.
 
 ### Example Processing Rules
 
@@ -132,12 +158,12 @@ The `x-aws-idp-image-path` field supports multiple formats for maximum flexibili
 
 **Single Image File (Original functionality)**:
 ```yaml
-x-aws-idp-image-path: "config_library/unified/few_shot_example/example-images/letter1.jpg"
+x-aws-idp-image-path: "config_library/unified/rvl-cdip-with-few-shot-examples/example-images/letter1.jpg"
 ```
 
 **Local Directory with Multiple Images (New)**:
 ```yaml
-x-aws-idp-image-path: "config_library/unified/few_shot_example/example-images/"
+x-aws-idp-image-path: "config_library/unified/rvl-cdip-with-few-shot-examples/example-images/"
 ```
 
 **S3 Prefix with Multiple Images (New)**:
@@ -161,33 +187,54 @@ When pointing to a directory or S3 prefix, the system automatically:
 The system uses these environment variables for resolving relative paths:
 
 - **`CONFIGURATION_BUCKET`**: S3 bucket name for configuration files
-  - Used when `imagePath` doesn't start with `s3://`
+  - Used when `x-aws-idp-image-path` doesn't start with `s3://`
   - The path is treated as a key within this bucket
 
 - **`ROOT_DIR`**: Root directory for local file resolution
   - Used when `CONFIGURATION_BUCKET` is not set
   - The path is treated as relative to this directory
 
+#### Where example images may be read from
+
+Example images are configuration, so they are read only from where configuration
+lives. Every path is checked before anything is listed or read:
+
+- In a deployed stack, an `s3://` path must name the stack's **Configuration
+  bucket**. A path in any other bucket, such as the Input or Output bucket, is
+  refused. Inside a Lambda function with no `CONFIGURATION_BUCKET` set, every
+  `s3://` path is refused.
+- A key or folder must be a plain relative path: not empty, with no `..` or empty
+  segment and no leading `/`. So `s3://<configuration bucket>/` (the whole bucket)
+  is refused, and so is a relative path such as `../examples/a.jpg`.
+- With `ROOT_DIR` (a local run), the resolved path must stay inside `ROOT_DIR`; an
+  absolute path or one that climbs out of it is refused.
+- In a local run with no `CONFIGURATION_BUCKET`, outside Lambda, an `s3://` path in
+  any bucket is read with your own credentials, as before.
+
+A refused path is handled like an unreadable one: a warning is logged and the
+example is used without its image. To use images kept elsewhere, copy them into
+the Configuration bucket and point the example there.
+
 ### Multimodal vs Text-Only Examples
 
-Few-shot examples in Pattern-2 support both multimodal and text-only approaches:
+Few-shot examples support both multimodal and text-only approaches:
 
 **Multimodal Examples (Recommended)**:
-- Include both `imagePath` and text descriptions in prompts
+- Include both `x-aws-idp-image-path` and text descriptions in prompts
 - Provide visual context alongside text explanations
 - Help models understand document layout and formatting
 - Most effective for complex document types
 
 **Text-Only Examples**:
-- Include sample document text (OCR output) within `classPrompt` or `attributesPrompt`
+- Include sample document text (OCR output) within `x-aws-idp-class-prompt` or `x-aws-idp-attributes-prompt`
 - Useful when images are not available or for privacy-sensitive scenarios
 - Can demonstrate text patterns and content structure
-- Still provide significant accuracy improvements over no examples
+- Can still help where no images are available
 
 **Example with OCR Text Content**:
 ```yaml
 examples:
-  - classPrompt: |
+  - x-aws-idp-class-prompt: |
       This is an example of the class 'invoice'. 
       
       Example document text:
@@ -198,7 +245,7 @@ examples:
       Total Amount: $1,250.00
       Due Date: February 15, 2024
     name: "Invoice1"
-    attributesPrompt: |
+    x-aws-idp-attributes-prompt: |
       For the above invoice text, expected attributes are:
           "invoice_number": "INV-2024-001",
           "invoice_date": "January 15, 2024",
@@ -206,40 +253,71 @@ examples:
           "customer_name": "ACME Corp", 
           "total_amount": "$1,250.00",
           "due_date": "February 15, 2024"
-    # imagePath is optional - can be omitted for text-only examples
-    imagePath: "config_library/unified/your_config/example-images/invoice1.pdf"
+    # x-aws-idp-image-path is optional - can be omitted for text-only examples
+    x-aws-idp-image-path: "config_library/unified/your_config/example-images/invoice1.pdf"
 ```
 
-## How Few-Shot Examples Work in Pattern-2
+## How Few-Shot Examples Work
 
-Pattern-2 uses few-shot examples differently for classification and extraction tasks:
+Pipeline mode uses few-shot examples differently for classification and extraction tasks:
 
 ### Classification Process
 
 When classifying documents:
 - **Example Scope**: Uses examples from ALL document classes
 - **Purpose**: Help the model distinguish between different document types
-- **Content**: Uses `classPrompt` field from examples (with optional images)
+- **Content**: Uses `x-aws-idp-class-prompt` field from examples (with optional images)
 - **Benefit**: Model sees visual and/or textual examples of each class to make better classification decisions
-- **Filtering**: Only examples with non-empty `classPrompt` fields are included
+- **Filtering**: Only examples with non-empty `x-aws-idp-class-prompt` fields are included
+
+⚠️ **Which classification prompt carries the examples depends on
+`classification.strategy`.** Every prompt example on this page edits
+`classification.combined.page.task_prompt`, which is the right place under
+`strategy: combined` (*Split and classify together (one call)* in the configuration
+editor) — the default — with `combined.granularity: page`. With
+`combined.granularity: packet` the call reads `classification.combined.packet.task_prompt`
+instead; the shipped one carries the placeholder too.
+Under `strategy: split_then_classify`:
+
+- `{FEW_SHOT_EXAMPLES}` belongs in
+  `classification.split_then_classify.section_classification.llm.task_prompt`, the call
+  that assigns the class. The shipped prompt there carries the placeholder, so
+  defining examples is enough.
+- The **splitting** prompts
+  (`classification.split_then_classify.splitting.llm.page.task_prompt` and
+  `…llm.packet.task_prompt`) deliberately carry no class vocabulary and no
+  examples — they carry `{BOUNDARY_HINTS}` instead. Withholding the class list
+  and the examples from the splitting call is where split-then-classify's prefix
+  saving comes from, so adding `{FEW_SHOT_EXAMPLES}` to a splitting prompt spends
+  exactly the tokens the strategy exists to avoid, on a call that is only being
+  asked where sections start.
+- Editing `combined.page.task_prompt` under `split_then_classify` changes nothing and
+  raises no error, because that block is not read.
+- With `section_classification.method: embeddings` and `references: examples`, the
+  examples' **images** (`x-aws-idp-examples` entries with an `x-aws-idp-image-path`)
+  are the class references the embeddings compare against, not prompt text. A class
+  with no loadable example image has no reference and is never chosen by the
+  embeddings; its sections are labelled correctly only when they fall below a
+  threshold and reach the LLM. See
+  [Classification](classification.md#section-classification-by-embeddings).
 
 ### Extraction Process
 
 When extracting attributes from documents:
-- **Example Scope**: Uses examples ONLY from the specific document class being processed
+- **Example Scope**: Uses examples ONLY from the class of the section being processed
 - **Purpose**: Show the expected attribute extraction format and values
-- **Content**: Uses `attributesPrompt` field from examples (with optional images)
+- **Content**: Uses `x-aws-idp-attributes-prompt` field from examples (with optional images)
 - **Benefit**: Model sees concrete examples of what the extraction output should look like
-- **Filtering**: Only examples with non-empty `attributesPrompt` fields are included
+- **Filtering**: Only examples with non-empty `x-aws-idp-attributes-prompt` fields are included
 
 | Aspect | Classification | Extraction |
 |--------|---------------|------------|
 | **Example Scope** | ALL classes | Specific class only |
-| **Prompt Field** | `classPrompt` | `attributesPrompt` |
+| **Prompt Field** | `x-aws-idp-class-prompt` | `x-aws-idp-attributes-prompt` |
 | **Purpose** | Distinguish document types | Show extraction format |
 | **Content** | Document type descriptions + optional OCR text | Expected JSON attribute values + optional OCR text |
 | **Images** | Optional but recommended | Optional but recommended |
-| **Filtering** | Requires non-empty `classPrompt` | Requires non-empty `attributesPrompt` |
+| **Filtering** | Requires non-empty `x-aws-idp-class-prompt` | Requires non-empty `x-aws-idp-attributes-prompt` |
 
 ## Setting Up Few-Shot Examples
 
@@ -351,25 +429,38 @@ classes:
 
 ### Step 4: Update Task Prompts with Cache Points
 
+> **The shipped prompts already include `{FEW_SHOT_EXAMPLES}`.** The default
+> classification `task_prompt` and all three default extraction prompt variants
+> (`task_prompt`, `task_prompt_extraction_with_confidence`,
+> `task_prompt_extraction_with_confidence_topk`) carry the placeholder ahead of
+> `<<CACHEPOINT>>`, so defining examples on a class is enough for both services to
+> use them — no prompt edit required. It is a no-op for classes with no examples
+> (and for a service whose prompt field on those examples is empty). What *does*
+> still need the placeholder added by hand: any config that replaces a shipped
+> `task_prompt` with its own copy. A custom prompt without the placeholder silently
+> ignores every example.
+
 Ensure your classification and extraction task prompts include the `{FEW_SHOT_EXAMPLES}` placeholder and use `<<CACHEPOINT>>` for optimal performance. You can also use the `{DOCUMENT_IMAGE}` placeholder for precise image positioning:
 
 **Standard Few-Shot Configuration:**
 ```yaml
 classification:
-  task_prompt: |
-    Classify this document into exactly one of these categories:
+  combined:
+    page:
+      task_prompt: |
+        Classify this document into exactly one of these categories:
     
-    {CLASS_NAMES_AND_DESCRIPTIONS}
+        {CLASS_NAMES_AND_DESCRIPTIONS}
     
-    <few_shot_examples>
-    {FEW_SHOT_EXAMPLES}
-    </few_shot_examples>
+        <few_shot_examples>
+        {FEW_SHOT_EXAMPLES}
+        </few_shot_examples>
     
-    <<CACHEPOINT>>
+        <<CACHEPOINT>>
     
-    <document_content>
-    {DOCUMENT_TEXT}
-    </document_content>
+        <document_content>
+        {DOCUMENT_TEXT}
+        </document_content>
 
 extraction:
   task_prompt: |
@@ -390,24 +481,26 @@ extraction:
 **Enhanced Configuration with Image Placement:**
 ```yaml
 classification:
-  task_prompt: |
-    Classify this document into exactly one of these categories:
+  combined:
+    page:
+      task_prompt: |
+        Classify this document into exactly one of these categories:
     
-    {CLASS_NAMES_AND_DESCRIPTIONS}
+        {CLASS_NAMES_AND_DESCRIPTIONS}
     
-    <few_shot_examples>
-    {FEW_SHOT_EXAMPLES}
-    </few_shot_examples>
+        <few_shot_examples>
+        {FEW_SHOT_EXAMPLES}
+        </few_shot_examples>
     
-    <<CACHEPOINT>>
+        <<CACHEPOINT>>
     
-    Now examine this new document:
-    {DOCUMENT_IMAGE}
+        Now examine this new document:
+        {DOCUMENT_IMAGE}
     
-    Document text:
-    {DOCUMENT_TEXT}
+        Document text:
+        {DOCUMENT_TEXT}
     
-    Classification:
+        Classification:
 
 extraction:
   task_prompt: |
@@ -430,7 +523,7 @@ extraction:
     Extract as JSON:
 ```
 
-**Important**: The `<<CACHEPOINT>>` delimiter separates the static portion of your prompt (classes, few-shot examples) from the dynamic portion (document content). This enables Bedrock prompt caching, significantly reducing costs when processing multiple documents with the same configuration.
+**Important**: The `<<CACHEPOINT>>` delimiter separates the static portion of your prompt (classes, few-shot examples) from the dynamic portion (document content). This lets Bedrock cache the static portion. On Claude models a cached prefix that is read again within five minutes is billed at a tenth of the input price (a twentieth on Claude Sonnet 5.5, Opus 5.5, Sonnet 5.6 and Opus 5.6), but a prefix below the model's minimum is never cached, and a prefix that is written and not read again costs about 25% more than an uncached one ([prompt caching study](./benchmarking/studies/prompt-caching.md)).
 
 ### Step 5: Configure Path Resolution (If Using Images)
 
@@ -448,7 +541,7 @@ export CONFIGURATION_BUCKET=your-config-bucket-name
 
 ## Prompt Caching with Few-Shot Examples
 
-Using prompt caching with few-shot examples provides significant cost and performance benefits:
+Prompt caching can lower the cost of the static part of a prompt that carries few-shot examples. Whether it does depends on the conditions below.
 
 ### How Prompt Caching Works
 
@@ -460,7 +553,7 @@ The static portion is cached by Bedrock and reused across multiple document proc
 
 ### Cost Benefits
 
-With few-shot examples adding significant token count to prompts, caching becomes essential:
+Few-shot examples make the static portion of the prompt larger, and the static portion is the only part caching can discount. How much of the bill that is depends on its size relative to the document text and images after the cache point: on the `ocr-benchmark` corpus the prefix was about 1,000–2,900 of roughly 7,800 input tokens per document ([prompt caching study §6](./benchmarking/studies/prompt-caching.md#6-end-to-end-effect-on-cost)).
 
 ```yaml
 # Example prompt structure for cost optimization
@@ -479,20 +572,20 @@ task_prompt: |
 ```
 
 **Without caching**: Pay full token cost (static + dynamic) for every document
-**With caching**: Pay full cost once, then only dynamic portion for subsequent documents
+**With caching**: Pay the static portion once at a write premium (1.25× its input price on Claude models), then the cache-read price for it on documents that follow within five minutes, plus full cost for the dynamic portion. On Claude models a prefix that is written and not read again inside those five minutes is billed at about 25% more than it would be without caching; how much that adds to a document depends on the prefix's share of its input tokens ([prompt caching study §3](./benchmarking/studies/prompt-caching.md#3-the-cache-write-premium-on-a-document-processed-once))
 
-### Performance Benefits
+**Below the minimum, nothing is cached**: Anthropic publishes a per-model minimum cacheable prefix (1,024 tokens for Claude Sonnet 5 and Sonnet 4.6, 4,096 for Claude Haiku 4.5). A shorter prefix is billed entirely at the full input price, and no error or warning is raised ([prompt caching study §1](./benchmarking/studies/prompt-caching.md#1-the-minimum-cacheable-prefix))
 
-- **Faster Processing**: Cached static content doesn't need to be reprocessed
-- **Reduced Latency**: Less time spent on prompt parsing and understanding
-- **Better Consistency**: Same cached context ensures consistent interpretation
+### Latency and output
+
+Caching changes how the static portion is billed; it does not change the prompt the model receives. No benchmark in this repository has measured its effect on latency, so measure that on your own workload if it matters.
 
 ### Cache Optimization Tips
 
 1. **Group similar documents**: Process documents of the same class together to maximize cache hits
 2. **Stable configurations**: Avoid changing class definitions or examples frequently during processing batches
 3. **Strategic placement**: Put all static content (examples, instructions) before the CACHEPOINT
-4. **Monitor cache effectiveness**: Track cost reductions to verify caching is working
+4. **Monitor cache effectiveness**: Check `cacheReadInputTokens` in the run's token usage. A class whose prefix is below the model's minimum shows 0 on every request
 
 ## Best Practices
 
@@ -506,24 +599,24 @@ task_prompt: |
 
 2. **Include Required Prompt Fields**
    ```yaml
-   # Good - includes both classPrompt and attributesPrompt for full functionality
-   - classPrompt: "This is an example of the class 'invoice'"
-     attributesPrompt: |
+   # Good - includes both x-aws-idp-class-prompt and x-aws-idp-attributes-prompt for full functionality
+   - x-aws-idp-class-prompt: "This is an example of the class 'invoice'"
+     x-aws-idp-attributes-prompt: |
        expected attributes are:
            "invoice_number": "INV-001",
            "total_amount": "$1,250.00"
-     imagePath: "invoice1.jpg"
+     x-aws-idp-image-path: "invoice1.jpg"
    
    # Limited - only works for classification (extraction will skip this example)
-   - classPrompt: "This is an example of the class 'invoice'"
-     # Missing attributesPrompt - skipped during extraction
-     imagePath: "invoice2.jpg"
+   - x-aws-idp-class-prompt: "This is an example of the class 'invoice'"
+     # Missing x-aws-idp-attributes-prompt - skipped during extraction
+     x-aws-idp-image-path: "invoice2.jpg"
    ```
 
 3. **Provide Complete Attribute Sets**
    ```yaml
    # Good - shows all attributes with realistic values
-   attributesPrompt: |
+   x-aws-idp-attributes-prompt: |
      For the sample invoice text above, expected attributes are:
          "sender_name": "John Smith",
          "sender_address": "123 Main St, City, State 12345",
@@ -534,7 +627,7 @@ task_prompt: |
          "attachments": null
    
    # Avoid - incomplete attribute sets
-   attributesPrompt: |
+   x-aws-idp-attributes-prompt: |
      expected attributes are:
          "sender_name": "John Smith"
          # Missing other important attributes
@@ -542,7 +635,7 @@ task_prompt: |
 
 4. **Handle Null Values Explicitly**
    ```yaml
-   attributesPrompt: |
+   x-aws-idp-attributes-prompt: |
      expected attributes are:
          "invoice_number": "INV-2024-001",
          "po_number": null,  # Explicitly show when fields are not present
@@ -560,11 +653,11 @@ task_prompt: |
 
    ```yaml
    # Good: Use descriptive, ordered filenames
-   imagePath: "examples/letters/"
+   x-aws-idp-image-path: "examples/letters/"
    # Contents: 001_formal_letter.jpg, 002_informal_letter.png, 003_business_letter.jpg
 
    # Good: Group related examples together
-   imagePath: "s3://config-bucket/examples/invoices/"
+   x-aws-idp-image-path: "s3://config-bucket/examples/invoices/"
    # Contents: invoice_simple.jpg, invoice_complex.png, invoice_international.jpg
    ```
 
@@ -606,46 +699,52 @@ task_prompt: |
 
 ## Testing Your Configuration
 
-Use the provided test notebooks to validate your few-shot configuration:
+To check that a configuration's examples load, including their images, build the
+example content the classification and extraction prompts receive. This makes no
+model call. The builders are the functions both services use, and the snippet runs
+as written from the repository root against the `rvl-cdip-with-few-shot-examples`
+preset; substitute your own configuration file and class:
 
-### Classification Testing
 ```python
-# Test classification few-shot examples
-from idp_common.classification.service import ClassificationService
+# Run from the repository root.
+import os
+
 import yaml
 
-# Load your configuration
-with open('path/to/your/config.yaml', 'r') as f:
-    config = yaml.safe_load(f)
+from idp_common.config.models import IDPConfig
+from idp_common.utils.few_shot_example_builder import (
+    build_few_shot_examples_content,
+    build_few_shot_extraction_examples_content,
+)
 
-# Initialize service
-service = ClassificationService(config=config, backend="bedrock")
+# A local x-aws-idp-image-path is resolved against ROOT_DIR (in a deployed stack,
+# against the configuration bucket instead).
+os.environ["ROOT_DIR"] = os.getcwd()
 
-# Test building examples for all classes
-examples = service._build_few_shot_examples_content()
+with open("config_library/unified/rvl-cdip-with-few-shot-examples/config.yaml") as f:
+    config = IDPConfig.model_validate(yaml.safe_load(f))
+
+# Classification: the examples of every class
+examples = build_few_shot_examples_content(config)
 print(f"Loaded {len(examples)} example items for classification")
-```
 
-### Extraction Testing
-```python
-# Test extraction few-shot examples for specific class
-from idp_common.extraction.service import ExtractionService
-
-service = ExtractionService(config=config)
-
-# Test building examples for specific class (e.g., "letter")
-examples = service._build_few_shot_examples_content('letter')
+# Extraction: the examples of one class (here "letter")
+letter = next(c for c in config.classes if c.get("$id") == "letter")
+examples = build_few_shot_extraction_examples_content(letter)
 print(f"Loaded {len(examples)} example items for 'letter' class extraction")
 ```
+
+An example whose image cannot be found is logged as a warning and contributes its
+text only, so compare the number of image items with the images you expect.
 
 ## Performance Considerations
 
 ### Benefits
-- **Higher Accuracy**: Well-crafted examples typically improve accuracy by 10-30%
+- **Accuracy**: Well-crafted examples can improve accuracy. No benchmark in this repository has measured by how much, so compare with and without examples on your own documents
 - **Reduced Prompt Engineering**: Less time spent fine-tuning text descriptions
 - **Consistent Outputs**: Examples establish clear formatting standards
 - **Better Edge Case Handling**: Visual and textual examples help with ambiguous documents
-- **Cost Efficiency with Caching**: Prompt caching can reduce costs by 50-90% for repeated processing
+- **Cost Efficiency with Caching**: Prompt caching bills a cached prefix (examples included) at a tenth of the input price on most Claude models (a twentieth on Claude Sonnet 5.5, Opus 5.5, Sonnet 5.6 and Opus 5.6) when it is read again within five minutes. A prefix below the model's minimum is never cached, and a cached prefix that is not read again is billed at about 25% more than uncached ([prompt caching study](./benchmarking/studies/prompt-caching.md))
 
 ### Trade-offs
 - **Increased Initial Token Usage**: Examples add to prompt length, increasing initial processing costs
@@ -655,7 +754,7 @@ print(f"Loaded {len(examples)} example items for 'letter' class extraction")
 
 ### Cost Optimization Strategies
 
-1. **Use prompt caching**: Always include `<<CACHEPOINT>>` in prompts when using few-shot examples
+1. **Use prompt caching when documents arrive together**: Include `<<CACHEPOINT>>` in prompts that carry few-shot examples when documents with the same configuration are processed within five minutes of each other. On Claude models a prefix that is written and not read again within five minutes pays the write premium for nothing
 2. **Strategic example selection**: Focus on document classes where accuracy improvements justify the cost
 3. **Consider text-only examples**: When images aren't essential, text-only examples reduce processing time
 4. **Optimize image sizes**: If using images, use the smallest size that maintains clarity
@@ -668,7 +767,7 @@ print(f"Loaded {len(examples)} example items for 'letter' class extraction")
 Monitor these metrics to ensure optimal cache usage:
 - **Cache hit rate**: Percentage of requests using cached content
 - **Cost reduction**: Compare costs with and without caching
-- **Processing latency**: Time savings from cached static content
+- **Processing latency**: not measured with and without caching in this repository; compare on your own workload
 - **Token usage patterns**: Distribution of static vs. dynamic tokens
 
 ## Troubleshooting
@@ -676,14 +775,21 @@ Monitor these metrics to ensure optimal cache usage:
 ### Common Issues
 
 **Examples Not Loading**
-- Verify `{FEW_SHOT_EXAMPLES}` placeholder exists in task prompts
+- Verify `{FEW_SHOT_EXAMPLES}` placeholder exists in task prompts. The shipped
+  extraction and classification prompts include it; a **custom** `task_prompt`
+  must add it explicitly, and exactly once (the placeholder
+  is ignored if it appears more than once).
 - Check that examples are defined for the document classes being processed
-- Ensure examples have the required prompt fields (`classPrompt` for classification, `attributesPrompt` for extraction)
-- For image examples: Ensure image paths are correct and files exist
+- Ensure examples have the required prompt fields (`x-aws-idp-class-prompt` /
+  `classPrompt` for classification, `x-aws-idp-attributes-prompt` /
+  `attributesPrompt` for extraction)
+- For image examples: Ensure image paths are correct and files exist. An
+  unreadable path logs `using example '<name>' without images` and the example is
+  still sent as text.
 
 **Examples Being Skipped**
-- Verify that examples have non-empty `classPrompt` field for classification tasks
-- Verify that examples have non-empty `attributesPrompt` field for extraction tasks
+- Verify that examples have non-empty `x-aws-idp-class-prompt` field for classification tasks
+- Verify that examples have non-empty `x-aws-idp-attributes-prompt` field for extraction tasks
 - Check that the prompt field contains actual content, not just whitespace
 - Review the example processing rules described in this documentation
 
@@ -699,15 +805,16 @@ Monitor these metrics to ensure optimal cache usage:
 - Ensure `<<CACHEPOINT>>` is properly placed in task prompts
 - Verify static content is before CACHEPOINT and dynamic content is after
 - Check that you're using supported Bedrock models with caching enabled
+- Check that the prefix before CACHEPOINT is longer than the model's minimum cacheable prefix; a shorter one is never cached and raises no error
 
 **High Costs Despite Caching**
-- Verify cache hit rates are high (>80% for batch processing)
+- Compare `cacheReadInputTokens` with `cacheWriteInputTokens`: on Claude models a write that is not read again within five minutes costs more than no caching
 - Ensure you're not changing static content frequently
 - Check that CACHEPOINT placement is optimal
 
 **Inconsistent Results**
 - Review example quality and ensure they're representative
-- Check that `attributesPrompt` format matches expected output exactly
+- Check that `x-aws-idp-attributes-prompt` format matches expected output exactly
 - Ensure examples cover the range of variations in your documents
 - For text examples: Verify OCR text samples are realistic and accurate
 
@@ -721,9 +828,10 @@ Monitor these metrics to ensure optimal cache usage:
 
 ### Complete Working Example with Caching
 
-See `config_library/unified/few_shot_example/` for a complete working configuration that demonstrates:
+See `config_library/unified/rvl-cdip-with-few-shot-examples/` for a complete working configuration that demonstrates:
 - Letter classification and extraction with 2 examples
 - Email classification and extraction with 1 example
+- Bank statement classification and extraction with 1 example whose images are a directory of pages
 - Proper image path configuration
 - Task prompts with few-shot placeholder integration and optimal CACHEPOINT placement
 
@@ -812,11 +920,13 @@ classes:
         # No x-aws-idp-image-path - text-only example
 
 classification:
-  task_prompt: |
-    Classify this document: {CLASS_NAMES_AND_DESCRIPTIONS}
-    Examples: {FEW_SHOT_EXAMPLES}
-    <<CACHEPOINT>>
-    Document: {DOCUMENT_TEXT}
+  combined:
+    page:
+      task_prompt: |
+        Classify this document: {CLASS_NAMES_AND_DESCRIPTIONS}
+        Examples: {FEW_SHOT_EXAMPLES}
+        <<CACHEPOINT>>
+        Document: {DOCUMENT_TEXT}
 
 extraction:
   task_prompt: |
@@ -832,24 +942,26 @@ For production use with optimal caching:
 
 ```yaml
 classification:
-  task_prompt: |
-    You are a document classification expert. Classify the document into exactly one category.
+  combined:
+    page:
+      task_prompt: |
+        You are a document classification expert. Classify the document into exactly one category.
     
-    Available Categories:
-    {CLASS_NAMES_AND_DESCRIPTIONS}
+        Available Categories:
+        {CLASS_NAMES_AND_DESCRIPTIONS}
     
-    Study these examples of each category:
-    {FEW_SHOT_EXAMPLES}
+        Study these examples of each category:
+        {FEW_SHOT_EXAMPLES}
     
-    Instructions:
-    - Analyze the document layout, content, and formatting
-    - Return only the category name, no explanation
-    - Consider both visual structure and text content shown in examples
+        Instructions:
+        - Analyze the document layout, content, and formatting
+        - Return only the category name, no explanation
+        - Consider both visual structure and text content shown in examples
     
-    <<CACHEPOINT>>
+        <<CACHEPOINT>>
     
-    Document to classify:
-    {DOCUMENT_TEXT}
+        Document to classify:
+        {DOCUMENT_TEXT}
 
 extraction:
   task_prompt: |
@@ -885,4 +997,4 @@ The few-shot examples feature continues to evolve with planned enhancements:
 - **Hybrid Examples**: Better integration of text and image content within examples
 - **Enhanced Multi-Image Support**: Advanced algorithms for optimal image selection from directories
 
-Few-shot examples with prompt caching represent a significant step forward in making Pattern-2 more accurate, cost-effective, and easier to configure for diverse document processing scenarios. The flexibility to use images, text, or both, combined with support for multiple images per example, provides comprehensive options for different security, privacy, and performance requirements.
+Few-shot examples give pipeline mode concrete examples of each class, and prompt caching can lower the cost of carrying them when documents with the same configuration are processed close together. The flexibility to use images, text, or both, combined with support for multiple images per example, provides comprehensive options for different security, privacy, and performance requirements.

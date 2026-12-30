@@ -2,20 +2,34 @@
 # SPDX-License-Identifier: MIT-0
 
 # All settings not explicitly defined here are inherited from system defaults.
-notes: Pattern-2 default configuration - Bedrock LLM-based processing
+notes: Pipeline mode default configuration - Bedrock LLM-based processing
+chat:
+  # ocr-benchmark is an accuracy benchmark; document chat not needed.
+  enabled: false
 classes:
 - $schema: https://json-schema.org/draft/2020-12/schema
   $id: BANK_CHECK
   x-aws-idp-document-type: BANK_CHECK
+  # Each element of `checks` is a separate CHECK DOCUMENT, not a line item, so
+  # this names the class's existing instance axis. Designate mode: no schema
+  # transform, no output change, no baseline migration -- it only lets the
+  # pipeline report how many documents a sheet held instead of always 1.
+  # Found by running extraction.multi_instance_detection once over this corpus:
+  # it counted 2-8 checks on 18 of the first 40 sheets while the section
+  # reported instance_count 1. No data was being lost (the checks were all in
+  # the array); the count was simply never declared.
+  x-aws-idp-instance-array: checks
   description: A bank check or cheque document with payee, amount, date, bank info, and account details.
   type: object
   properties:
     checks:
+      description: 'One entry per check on the page. A page can show several checks; extract each one separately, in the order they appear.'
       type: array
       items:
         type: object
         properties:
           bankInfo:
+            description: 'The bank whose name or logo is printed on the check.'
             type: object
             properties:
               bank:
@@ -25,11 +39,13 @@ classes:
                 x-aws-idp-evaluation-method: EXACT
                 x-aws-idp-confidence-threshold: '0.8'
           checkInfo:
+            description: 'The payment details on the check, including the date, payee, amounts, memo and the MICR line.'
             type: object
             properties:
               date:
+                description: 'The date written on the check, in YYYY-MM-DD format.'
                 type: string
-                x-aws-idp-evaluation-method: LEVENSHTEIN
+                x-aws-idp-evaluation-method: DATE
                 x-aws-idp-evaluation-threshold: '0.7'
                 x-aws-idp-confidence-threshold: '0.8'
                 data_type: string
@@ -41,35 +57,42 @@ classes:
                 data_type: string
                 description: The memo line text on the check. Return null if the memo line is blank or absent.
               micr:
+                description: 'The magnetic-ink (MICR) line along the bottom of the check. It prints the routing number, the account number and the check number, in that order.'
                 type: object
                 properties:
                   checkNumber:
+                    description: 'The check number, which is the last group of digits in the MICR line, as an integer.'
                     type: integer
                     x-aws-idp-evaluation-method: NUMERIC_EXACT
                     x-aws-idp-confidence-threshold: '0.8'
                     data_type: number
                   accountNumber:
+                    description: 'The payer''s account number, which is the middle group of digits in the MICR line, as an integer.'
                     type: integer
                     x-aws-idp-evaluation-method: NUMERIC_EXACT
                     x-aws-idp-confidence-threshold: '0.8'
                     data_type: number
                   routingNumber:
+                    description: 'The bank routing number, which is the first group of digits in the MICR line, as an integer.'
                     type: integer
                     x-aws-idp-evaluation-method: NUMERIC_EXACT
                     x-aws-idp-confidence-threshold: '0.8'
                     data_type: number
               payee:
+                description: 'The name written on the PAY TO THE ORDER OF line.'
                 type: string
                 x-aws-idp-evaluation-method: LEVENSHTEIN
                 x-aws-idp-evaluation-threshold: '0.7'
                 x-aws-idp-confidence-threshold: '0.8'
                 data_type: string
               amount:
+                description: 'The amount written in the amount box, as a number without the $ sign or thousands separators. For example, $18,539.51 is 18539.51.'
                 type: number
                 x-aws-idp-evaluation-method: NUMERIC_EXACT
                 x-aws-idp-confidence-threshold: '0.8'
                 data_type: number
               amountInWords:
+                description: 'The amount written out in words on the line ending in DOLLARS, including the cents fraction such as 51/100. Keep the wording and capitalization as written.'
                 type: string
                 x-aws-idp-evaluation-method: LEVENSHTEIN
                 x-aws-idp-evaluation-threshold: '0.7'
@@ -79,34 +102,40 @@ classes:
             type: object
             properties:
               zip:
+                description: 'The ZIP code in the check writer''s address block, as printed, including the four-digit extension when there is one (for example 01204-1201).'
                 type: string
                 data_type: string
                 x-aws-idp-evaluation-method: EXACT
                 x-aws-idp-confidence-threshold: '0.8'
               city:
+                description: 'The city in the check writer''s address block.'
                 type: string
                 x-aws-idp-evaluation-method: LEVENSHTEIN
                 x-aws-idp-evaluation-threshold: '0.7'
                 x-aws-idp-confidence-threshold: '0.8'
                 data_type: string
               state:
+                description: 'The state in the check writer''s address block, as printed (a full state name such as Kansas).'
                 type: string
                 data_type: string
                 x-aws-idp-evaluation-method: EXACT
                 x-aws-idp-confidence-threshold: '0.8'
               address:
+                description: 'The street line of the check writer''s address block (house number and street), without the city, state or ZIP code.'
                 type: string
                 x-aws-idp-evaluation-method: LEVENSHTEIN
                 x-aws-idp-evaluation-threshold: '0.7'
                 x-aws-idp-confidence-threshold: '0.8'
                 data_type: string
               lastName:
+                description: 'The check writer''s last name, from the name printed above the address block.'
                 type: string
                 x-aws-idp-evaluation-method: LEVENSHTEIN
                 x-aws-idp-evaluation-threshold: '0.7'
                 x-aws-idp-confidence-threshold: '0.8'
                 data_type: string
               firstName:
+                description: 'The check writer''s first name, from the name printed above the address block.'
                 type: string
                 x-aws-idp-evaluation-method: LEVENSHTEIN
                 x-aws-idp-evaluation-threshold: '0.7'
@@ -121,106 +150,124 @@ classes:
   properties:
     date:
       type: string
-      x-aws-idp-evaluation-method: LEVENSHTEIN
+      x-aws-idp-evaluation-method: DATE
       x-aws-idp-evaluation-threshold: '0.7'
       x-aws-idp-confidence-threshold: '0.8'
       description: The agreement date in YYYY-MM-DD format.
       data_type: string
     rent:
+      description: 'The payment terms in the BASE RENT section.'
       type: object
       properties:
         monthlyAmount:
+          description: 'The net monthly payment in dollars, as an integer without the $ sign or commas.'
           type: integer
           x-aws-idp-evaluation-method: NUMERIC_EXACT
           x-aws-idp-confidence-threshold: '0.8'
           data_type: number
         securityDeposit:
+          description: 'The security deposit in dollars, as an integer without the $ sign or commas.'
           type: integer
           x-aws-idp-evaluation-method: NUMERIC_EXACT
           x-aws-idp-confidence-threshold: '0.8'
           data_type: number
     lease:
+      description: 'The term of the lease from the TERM OF LEASE section.'
       type: object
       properties:
         years:
+          description: 'The number written in the year(s) blank of the lease term, as an integer.'
           type: integer
           x-aws-idp-evaluation-method: NUMERIC_EXACT
           x-aws-idp-confidence-threshold: '0.8'
           data_type: number
         months:
+          description: 'The number written in the month(s) blank of the lease term, as an integer.'
           type: integer
           x-aws-idp-evaluation-method: NUMERIC_EXACT
           x-aws-idp-confidence-threshold: '0.8'
           data_type: number
         endDate:
           type: string
-          x-aws-idp-evaluation-method: LEVENSHTEIN
+          x-aws-idp-evaluation-method: DATE
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           description: Lease end date in YYYY-MM-DD format.
           data_type: string
         startDate:
           type: string
-          x-aws-idp-evaluation-method: LEVENSHTEIN
+          x-aws-idp-evaluation-method: DATE
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           description: Lease start date in YYYY-MM-DD format.
           data_type: string
     lessee:
+      description: 'The lessee (tenant) named in the opening paragraph of the agreement.'
       type: object
       properties:
         name:
+          description: 'The name written in the [name of lessee] blank.'
           type: string
           x-aws-idp-evaluation-method: LEVENSHTEIN
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           data_type: string
         state:
+          description: 'The state written in the State of blank after the lessee''s street address.'
           type: string
           data_type: string
           x-aws-idp-evaluation-method: EXACT
           x-aws-idp-confidence-threshold: '0.8'
         streetAddress:
+          description: 'The street address written in the [street address] blank after the lessee''s name.'
           type: string
           x-aws-idp-evaluation-method: LEVENSHTEIN
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           data_type: string
     lessor:
+      description: 'The lessor (landlord) named in the opening paragraph of the agreement.'
       type: object
       properties:
         name:
+          description: 'The name written in the [name of lessor] blank.'
           type: string
           x-aws-idp-evaluation-method: LEVENSHTEIN
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           data_type: string
         state:
+          description: 'The state written in the State of blank after the lessor''s street address.'
           type: string
           data_type: string
           x-aws-idp-evaluation-method: EXACT
           x-aws-idp-confidence-threshold: '0.8'
         streetAddress:
+          description: 'The street address written in the [street address] blank after the lessor''s name.'
           type: string
           x-aws-idp-evaluation-method: LEVENSHTEIN
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           data_type: string
     premises:
+      description: 'The leased premises described in the DESCRIPTION OF LEASED PREMISES section.'
       type: object
       properties:
         spaceType:
+          description: 'The kind of space written in the blank after square feet (SF) of, for example Warehouse or Office Space.'
           type: string
           data_type: string
           x-aws-idp-evaluation-method: EXACT
           x-aws-idp-confidence-threshold: '0.8'
         squareFeet:
+          description: 'The number written in the blank before square feet (SF), digits only.'
           type: string
           x-aws-idp-evaluation-method: LEVENSHTEIN
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           data_type: string
         streetAddress:
+          description: 'The street address of the premises, written in the blank after located at.'
           type: string
           x-aws-idp-evaluation-method: LEVENSHTEIN
           x-aws-idp-evaluation-threshold: '0.7'
@@ -233,6 +280,7 @@ classes:
   type: object
   properties:
     period:
+      description: 'The statement period printed at the top of the page, such as August 1, 2019 through October 31, 2019.'
       type: object
       properties:
         end:
@@ -250,13 +298,14 @@ classes:
           description: Statement period start date in "Month Day, Year" format, e.g. "September 1, 2016".
           data_type: string
     transactions:
+      description: 'One entry per row of the activity table, in the order printed.'
       type: array
       items:
         type: object
         properties:
           date:
             type: string
-            x-aws-idp-evaluation-method: LEVENSHTEIN
+            x-aws-idp-evaluation-method: DATE
             x-aws-idp-evaluation-threshold: '0.7'
             x-aws-idp-confidence-threshold: '0.8'
             description: Transaction date in MM/DD format as shown on the statement (not YYYY-MM-DD for this field).
@@ -265,17 +314,17 @@ classes:
             type: integer
             x-aws-idp-evaluation-method: NUMERIC_EXACT
             x-aws-idp-confidence-threshold: '0.8'
-            description: Running total/balance after this transaction. Negative values indicate debits.
+            description: The transaction's signed amount as an integer, not the running balance. Positive for a deposit, negative for a withdrawal.
             data_type: number
           deposit:
             type: integer
             x-aws-idp-evaluation-method: NUMERIC_EXACT
             x-aws-idp-confidence-threshold: '0.8'
-            description: Deposit amount as an integer. Use 0 (not null) when there is no deposit for this transaction.
+            description: Deposit amount as an integer. Leave it null when the transaction has no deposit.
             data_type: number
           withdrawal:
             type: integer
-            description: Withdrawal amount as an integer. Use 0 (not null) when there is no withdrawal for this transaction.
+            description: Withdrawal amount as an integer. Leave it null when the transaction has no withdrawal.
             data_type: number
             x-aws-idp-evaluation-method: NUMERIC_EXACT
             x-aws-idp-confidence-threshold: '0.8'
@@ -287,6 +336,7 @@ classes:
             description: Full transaction description text exactly as it appears in the document.
             data_type: string
     accountNumber:
+      description: 'The account number printed at the top of the page, digits only.'
       type: string
       data_type: string
       x-aws-idp-evaluation-method: EXACT
@@ -298,173 +348,209 @@ classes:
   type: object
   properties:
     items:
+      description: 'One entry per row of the item table, in the order printed.'
       type: array
       items:
         type: object
         properties:
           sn:
+            description: 'The row number from the SN column.'
             type: integer
             x-aws-idp-evaluation-method: NUMERIC_EXACT
             x-aws-idp-confidence-threshold: '0.8'
             data_type: number
           type:
+            description: 'The product type from the TYPE column, for example Junction Box.'
             type: string
             data_type: string
             x-aws-idp-evaluation-method: EXACT
             x-aws-idp-confidence-threshold: '0.8'
           unit:
+            description: 'The unit of measure from the UNIT column, as printed, for example unit, pcs or set.'
             type: string
             data_type: string
             x-aws-idp-evaluation-method: EXACT
             x-aws-idp-confidence-threshold: '0.8'
           brand:
+            description: 'The brand from the BRAND column.'
             type: string
             data_type: string
             x-aws-idp-evaluation-method: EXACT
             x-aws-idp-confidence-threshold: '0.8'
           quantity:
+            description: 'The quantity from the QTY column.'
             type: integer
             x-aws-idp-evaluation-method: NUMERIC_EXACT
             x-aws-idp-confidence-threshold: '0.8'
             data_type: number
           reference:
+            description: 'The product reference code from the REFERENCE column.'
             type: string
             data_type: string
             x-aws-idp-evaluation-method: EXACT
             x-aws-idp-confidence-threshold: '0.8'
           productSpecsJson:
+            description: 'Specifications read from the row''s DESCRIPTION text.'
             type: object
             properties:
               power:
+                description: 'Power specifications from the row''s DESCRIPTION text.'
                 type: object
                 properties:
                   watts:
+                    description: 'The power rating in watts, as an integer without the W, for example 75 for "power rating 75W" or 368 for "rated for 368W".'
                     type: integer
                     x-aws-idp-evaluation-method: NUMERIC_EXACT
                     x-aws-idp-confidence-threshold: '0.8'
                     data_type: number
                   efficiency:
+                    description: 'The efficiency rating as an integer percentage without the % sign, for example 94 for "efficiency rating 94%". Null when the description gives no efficiency rating.'
                     type: integer
                     x-aws-idp-evaluation-method: NUMERIC_EXACT
                     x-aws-idp-confidence-threshold: '0.8'
                     data_type: number
                   inputVoltage:
+                    description: 'The voltage range as printed in the description, for example 100-277v.'
                     type: string
                     data_type: string
                     x-aws-idp-evaluation-method: EXACT
                     x-aws-idp-confidence-threshold: '0.8'
               ratings:
+                description: 'Ratings from the row''s DESCRIPTION text.'
                 type: object
                 properties:
                   protection:
+                    description: 'The IP protection class from the description, in lowercase, for example ip65 for IP65.'
                     type: string
                     data_type: string
                     x-aws-idp-evaluation-method: EXACT
                     x-aws-idp-confidence-threshold: '0.8'
               physical:
+                description: 'Physical specifications from the row''s DESCRIPTION text.'
                 type: object
                 properties:
                   weight:
+                    description: 'The weight in kilograms, as a number without the unit, for example 1.6 for 1.6kg.'
                     type: number
                     x-aws-idp-evaluation-method: NUMERIC_EXACT
                     x-aws-idp-confidence-threshold: '0.8'
                     data_type: number
                   material:
+                    description: 'The construction material named in the description, in lowercase, for example steel, plastic or aluminum.'
                     type: string
                     data_type: string
                     x-aws-idp-evaluation-method: EXACT
                     x-aws-idp-confidence-threshold: '0.8'
                   mountingType:
+                    description: 'The mounting or installation type named in the description, in lowercase, for example recessed, track or surface.'
                     type: string
                     data_type: string
                     x-aws-idp-evaluation-method: EXACT
                     x-aws-idp-confidence-threshold: '0.8'
     header:
+      description: 'The sender, recipient, date and project details above the item table.'
       type: object
       properties:
         to:
+          description: 'The recipient details in the To block.'
           type: object
           properties:
             tel:
+              description: 'The recipient''s telephone number from the Tel line, exactly as printed, including any extension.'
               type: string
               data_type: string
               x-aws-idp-evaluation-method: EXACT
               x-aws-idp-confidence-threshold: '0.8'
             email:
+              description: 'The recipient''s email address from the Email line.'
               type: string
               data_type: string
               x-aws-idp-evaluation-method: EXACT
               x-aws-idp-confidence-threshold: '0.8'
             location:
+              description: 'The recipient''s address from the Address line.'
               type: string
               x-aws-idp-evaluation-method: LEVENSHTEIN
               x-aws-idp-evaluation-threshold: '0.7'
               x-aws-idp-confidence-threshold: '0.8'
               data_type: string
             attention:
+              description: 'The person named on the recipient''s Attention line.'
               type: string
               x-aws-idp-evaluation-method: LEVENSHTEIN
               x-aws-idp-evaluation-threshold: '0.7'
               x-aws-idp-confidence-threshold: '0.8'
               data_type: string
             reference:
+              description: 'The recipient''s reference from the Ref line, as printed, for example PO-ATK7JH1B.'
               type: string
               data_type: string
               x-aws-idp-evaluation-method: EXACT
               x-aws-idp-confidence-threshold: '0.8'
             vatNumber:
+              description: 'The recipient''s VAT number from the VAT line, as printed, including the VAT- prefix.'
               type: string
               data_type: string
               x-aws-idp-evaluation-method: EXACT
               x-aws-idp-confidence-threshold: '0.8'
             companyName:
+              description: 'The recipient''s company name from the Company line.'
               type: string
               x-aws-idp-evaluation-method: LEVENSHTEIN
               x-aws-idp-evaluation-threshold: '0.7'
               x-aws-idp-confidence-threshold: '0.8'
               data_type: string
         date:
+          description: 'The delivery note date printed next to Date, in YYYY-MM-DD format.'
           type: string
-          x-aws-idp-evaluation-method: LEVENSHTEIN
+          x-aws-idp-evaluation-method: DATE
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           data_type: string
         from:
+          description: 'The sender details in the From block.'
           type: object
           properties:
             tel:
+              description: 'The sender''s telephone number from the Tel line, exactly as printed, including any extension.'
               type: string
               data_type: string
               x-aws-idp-evaluation-method: EXACT
               x-aws-idp-confidence-threshold: '0.8'
             email:
+              description: 'The sender''s email address from the Email line.'
               type: string
               data_type: string
               x-aws-idp-evaluation-method: EXACT
               x-aws-idp-confidence-threshold: '0.8'
             location:
+              description: 'The sender''s address from the Address line.'
               type: string
               x-aws-idp-evaluation-method: LEVENSHTEIN
               x-aws-idp-evaluation-threshold: '0.7'
               x-aws-idp-confidence-threshold: '0.8'
               data_type: string
             reference:
+              description: 'The sender''s reference from the Ref line, as printed, for example DN-AAA58LLE.'
               type: string
               data_type: string
               x-aws-idp-evaluation-method: EXACT
               x-aws-idp-confidence-threshold: '0.8'
             vatNumber:
+              description: 'The sender''s VAT number from the VAT line, as printed, including the VAT- prefix.'
               type: string
               data_type: string
               x-aws-idp-evaluation-method: EXACT
               x-aws-idp-confidence-threshold: '0.8'
             companyName:
+              description: 'The sender''s company name from the Company line.'
               type: string
               x-aws-idp-evaluation-method: LEVENSHTEIN
               x-aws-idp-evaluation-threshold: '0.7'
               x-aws-idp-confidence-threshold: '0.8'
               data_type: string
         projectName:
+          description: 'The project name printed next to Project.'
           type: string
           x-aws-idp-evaluation-method: LEVENSHTEIN
           x-aws-idp-evaluation-threshold: '0.7'
@@ -477,16 +563,19 @@ classes:
   type: object
   properties:
     checkpoints:
+      description: 'One entry per checkpoint table, in the order printed. Each table sits under a section heading.'
       type: array
       items:
         type: object
         properties:
           items:
+            description: 'One entry per row of this section''s checkpoint table, in the order printed.'
             type: array
             items:
               type: object
               properties:
                 notes:
+                  description: 'The text in the row''s Notes column, exactly as written. Null when the Notes cell is empty.'
                   type: string
                   x-aws-idp-evaluation-method: LEVENSHTEIN
                   x-aws-idp-evaluation-threshold: '0.7'
@@ -499,50 +588,59 @@ classes:
                   - functional
                   - needsService
                   - defective
+                  - pass
+                  - fail
                   - na
-                  description: 'Inspection status. Must be exactly one of: "functional", "needsService", "defective", "na". Use lowercase. Map "Not Applicable" to "na", "Needs Service" to "needsService".'
+                  description: 'Inspection status, using the vocabulary the form prints. On a pass/fail form use "pass" or "fail"; on a condition form use "functional", "needsService" or "defective". Use "na" for Not Applicable on either. Lowercase, except "needsService".'
                   x-aws-idp-evaluation-method: EXACT
                   x-aws-idp-confidence-threshold: '0.8'
                 checkpoint:
+                  description: 'The checkpoint name from the row''s Checkpoint column.'
                   type: string
                   x-aws-idp-evaluation-method: LEVENSHTEIN
                   x-aws-idp-evaluation-threshold: '0.7'
                   x-aws-idp-confidence-threshold: '0.8'
                   data_type: string
           category:
+            description: 'The section heading above the checkpoint table, for example Physical Condition.'
             type: string
             x-aws-idp-evaluation-method: LEVENSHTEIN
             x-aws-idp-evaluation-threshold: '0.7'
             x-aws-idp-confidence-threshold: '0.8'
             data_type: string
     equipmentInfo:
+      description: 'The equipment details listed at the top of the checklist.'
       type: object
       properties:
         model:
+          description: 'The value printed after Model.'
           type: string
           x-aws-idp-evaluation-method: LEVENSHTEIN
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           data_type: string
         department:
+          description: 'The value printed after Department.'
           type: string
           x-aws-idp-evaluation-method: LEVENSHTEIN
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           data_type: string
         equipmentId:
+          description: 'The value printed after Equipment ID, exactly as printed.'
           type: string
           data_type: string
           x-aws-idp-evaluation-method: EXACT
           x-aws-idp-confidence-threshold: '0.8'
         inspectionDate:
           type: string
-          x-aws-idp-evaluation-method: LEVENSHTEIN
+          x-aws-idp-evaluation-method: DATE
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           description: inspectionDate in YYYY-MM-DD format.
           data_type: string
     overallStatus:
+      description: 'The result in the Overall Status section at the bottom of the checklist.'
       type: object
       properties:
         passedInspection:
@@ -553,7 +651,7 @@ classes:
           description: Whether the equipment passed overall inspection. Extract the explicit pass/fail determination stated in the document. Do NOT infer this from individual checkpoint statuses — use only the explicitly stated overall result.
         nextInspectionDue:
           type: string
-          x-aws-idp-evaluation-method: LEVENSHTEIN
+          x-aws-idp-evaluation-method: DATE
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           description: nextInspectionDue in YYYY-MM-DD format.
@@ -565,27 +663,32 @@ classes:
   type: object
   properties:
     title:
+      description: 'The glossary title at the top of the page, for example Financial Glossary.'
       type: string
       x-aws-idp-evaluation-method: LEVENSHTEIN
       x-aws-idp-evaluation-threshold: '0.7'
       x-aws-idp-confidence-threshold: '0.8'
       data_type: string
     pageNumber:
+      description: 'The current page number from the page footer, as an integer, for example 4 for "Page 4 of 5".'
       type: integer
       x-aws-idp-evaluation-method: NUMERIC_EXACT
       x-aws-idp-confidence-threshold: '0.8'
       data_type: number
     glossarySections:
+      description: 'One entry per section heading on the page, in reading order. Each heading starts a group of terms.'
       type: array
       items:
         type: object
         properties:
           terms:
+            description: 'The terms listed under this section''s heading, in the order printed.'
             type: array
             items:
               type: object
               properties:
                 term:
+                  description: 'The term being defined, exactly as printed, without its definition.'
                   type: string
                   x-aws-idp-evaluation-method: LEVENSHTEIN
                   x-aws-idp-evaluation-threshold: '0.7'
@@ -604,97 +707,115 @@ classes:
   type: object
   properties:
     header:
+      description: 'The petition title and the county, state and election date in the opening lines.'
       type: object
       properties:
         state:
+          description: 'The state named after STATE OF at the top of the petition.'
           type: string
           data_type: string
           x-aws-idp-evaluation-method: EXACT
           x-aws-idp-confidence-threshold: '0.8'
         title:
+          description: 'The petition title at the top of the page.'
           type: string
           x-aws-idp-evaluation-method: LEVENSHTEIN
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           data_type: string
         county:
+          description: 'The county named after COUNTY OF at the top of the petition, as printed.'
           type: string
           x-aws-idp-evaluation-method: LEVENSHTEIN
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           data_type: string
         electionDate:
+          description: 'The date of the primary election in the opening paragraph (the date after "to be held on"), in YYYY-MM-DD format.'
           type: string
-          x-aws-idp-evaluation-method: LEVENSHTEIN
+          x-aws-idp-evaluation-method: DATE
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           data_type: string
     witness:
+      description: 'The details in the STATEMENT OF WITNESS at the bottom of the sheet.'
       type: object
       properties:
         date:
+          description: 'The date written next to Date in the statement of witness, in YYYY-MM-DD format.'
           type: string
-          x-aws-idp-evaluation-method: LEVENSHTEIN
+          x-aws-idp-evaluation-method: DATE
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           data_type: string
         name:
+          description: 'The witness''s name written after "(print name)" in the statement of witness, including any title such as Dr.'
           type: string
           x-aws-idp-evaluation-method: LEVENSHTEIN
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           data_type: string
         residence:
+          description: 'The address written after "now reside at" in the statement of witness.'
           type: string
           x-aws-idp-evaluation-method: LEVENSHTEIN
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           data_type: string
     candidate:
+      description: 'The candidate row of the table below the opening paragraph.'
       type: object
       properties:
         name:
+          description: 'The name in the NAME OF CANDIDATE column.'
           type: string
           x-aws-idp-evaluation-method: LEVENSHTEIN
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           data_type: string
         position:
+          description: 'The office in the PUBLIC OFFICE OR PARTY POSITION column.'
           type: string
           x-aws-idp-evaluation-method: LEVENSHTEIN
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           data_type: string
         residence:
+          description: 'The full address in the PLACE OF RESIDENCE column, including the town, state and ZIP code.'
           type: string
           x-aws-idp-evaluation-method: LEVENSHTEIN
           x-aws-idp-evaluation-threshold: '0.7'
           x-aws-idp-confidence-threshold: '0.8'
           data_type: string
     signatures:
+      description: 'One entry per filled-in row of the signature table, in the order printed. Skip blank rows.'
       type: array
       items:
         type: object
         properties:
           date:
+            description: 'The row''s DATE column, in YYYY-MM-DD format.'
             type: string
-            x-aws-idp-evaluation-method: LEVENSHTEIN
+            x-aws-idp-evaluation-method: DATE
             x-aws-idp-evaluation-threshold: '0.7'
             x-aws-idp-confidence-threshold: '0.8'
             data_type: string
           town:
+            description: 'The row''s TOWN OR CITY column.'
             type: string
             x-aws-idp-evaluation-method: LEVENSHTEIN
             x-aws-idp-evaluation-threshold: '0.7'
             x-aws-idp-confidence-threshold: '0.8'
             data_type: string
           printName:
+            description: 'The row''s PRINTED NAME OF ELECTOR column, not the signature.'
             type: string
             x-aws-idp-evaluation-method: LEVENSHTEIN
             x-aws-idp-evaluation-threshold: '0.7'
             x-aws-idp-confidence-threshold: '0.8'
             data_type: string
           residence:
+            description: 'The row''s RESIDENCE column, which holds the street address only.'
             type: string
             x-aws-idp-evaluation-method: LEVENSHTEIN
             x-aws-idp-evaluation-threshold: '0.7'
@@ -813,7 +934,7 @@ classes:
             data_type: string
     weekStartDate:
       type: string
-      x-aws-idp-evaluation-method: LEVENSHTEIN
+      x-aws-idp-evaluation-method: DATE
       x-aws-idp-evaluation-threshold: '0.7'
       x-aws-idp-confidence-threshold: '0.8'
       data_type: string
@@ -831,20 +952,56 @@ ocr:
     dpi:
     preprocessing:
 classification:
-  classificationMethod: multimodalPageLevelClassification
-  maxPagesForClassification: ALL
-  contextPagesCount: '0'
-  sectionSplitting: llm_determined
-  image:
-    target_height: ''
-    target_width: ''
-  model: us.amazon.nova-2-lite-v1:0
-  temperature: '0.0'
-  top_p: '0.0'
-  max_tokens: '4096'
-  top_k: '5'
-  system_prompt: 'You are a multimodal document classification expert that analyzes business documents using both visual layout and textual content. Your task is to classify single-page documents into predefined categories based on their structural patterns, visual features, and text content. Your output must be valid JSON according to the requested format. <variables> <document-ocr-data>: OCR-extracted text content from the document page that provides textual information for classification <document-image>: Visual representation of the document page that provides layout, formatting, and visual structure information <document-types>: List of valid document types with their descriptions that the document must be classified into </variables>'
-  task_prompt: "<task-description> Analyze the provided document using both its visual layout and textual content to determine its document type and whether this page begins a new document or continues the previous one. </task-description>\n<document-types> {CLASS_NAMES_AND_DESCRIPTIONS} </document-types>\n<classification-instructions> Follow these steps to classify the document: 1. Examine the visual layout: headers, logos, formatting, structure, and visual organization 2. Analyze the textual content: key phrases, terminology, purpose, and information type 3. Identify distinctive features that match the document type descriptions 4. Decide if this page starts a new document (output \"start\") or continues the previous document (output \"continue\") 5. Consider both visual and textual evidence together to determine the best match 6. CRITICAL: Only use document types explicitly listed in the <document-types> section </classification-instructions>\n<output-format> {\n  \"classification_reason\": \"Detailed reasoning including specific visual and textual evidence that led to this classification\",\n  \"class\": \"exact_document_type_from_list\",\n  \"document_boundary\": \"start or continue\"\n} </output-format>\n<<CACHEPOINT>>\n<document-ocr-data> {DOCUMENT_TEXT} </document-ocr-data>\n<document-image> {DOCUMENT_IMAGE} </document-image>\n<final-instructions> Analyze the document above by: 1. Applying the <classification-instructions> to examine both visual and textual features 2. Selecting ONLY from document types in <document-types> 3. Providing clear reasoning with specific evidence 4. Outputting in the exact JSON format specified in <output-format> </final-instructions>"
+  combined:
+    llm:
+      model: us.amazon.nova-2-lite-v1:0
+      temperature: '0.0'
+      top_p: '0.0'
+      top_k: '5'
+      max_tokens: '4096'
+      image:
+        target_height: ''
+        target_width: ''
+    page:
+      contextPagesCount: '0'
+      system_prompt: >-
+        You are a multimodal document classification expert that analyzes business documents
+        using both visual layout and textual content. Your task is to classify single-page
+        documents into predefined categories based on their structural patterns, visual features,
+        and text content. Your output must be valid JSON according to the requested format.
+        <variables> <document-ocr-data>: OCR-extracted text content from the document page
+        that provides textual information for classification <document-image>: Visual representation
+        of the document page that provides layout, formatting, and visual structure information
+        <document-types>: List of valid document types with their descriptions that the document
+        must be classified into </variables>
+      task_prompt: |-
+        <task-description> Analyze the provided document using both its visual layout and textual content to determine its document type and whether this page begins a new document or continues the previous one. </task-description>
+        <document-types> {CLASS_NAMES_AND_DESCRIPTIONS} </document-types>
+        <classification-instructions> Follow these steps to classify the document: 1. Examine the visual layout: headers, logos, formatting, structure, and visual organization 2. Analyze the textual content: key phrases, terminology, purpose, and information type 3. Identify distinctive features that match the document type descriptions 4. Decide the document_boundary by applying the <boundary-detection-rules> below 5. Consider both visual and textual evidence together to determine the best match 6. CRITICAL: Only use document types explicitly listed in the <document-types> section </classification-instructions>
+        <boundary-detection-rules> You are classifying ONE page at a time. Any pages shown to you as context are there only to help you judge this page; classify only the page identified as the page to classify. "document_boundary" answers one question: is this page the FIRST page of a document instance ("start"), or a later page of a document instance that already began on an earlier page ("continue")? Decide from this page's own evidence, in priority order: 1. PAGINATION: If the page shows pagination such as "Page 2 of 2", "Page 3 of 5", "2/2", or "continued" with a number greater than 1, this page is NOT a first page - output "continue". 2. If pagination indicates the first page (for example "Page 1 of 2"), output "start". 3. OPENING HEADER BLOCK: A first page carries the document's opening identity block - the document title or form name, the issuer or institution name, the addressee or account holder name AND address, the statement or document date or period, and account or reference numbers. Output "start" ONLY when this page carries that opening block. 4. TABLE CONTINUATION: A page whose content is a table or list of rows - even when the table's COLUMN HEADINGS (for example "Date | Description | Amount") are repeated at the top of the page - and that does NOT carry the opening block is a continuation page. Repeated column headings are printed on every page of a long table; they are NOT a document title and do NOT make a page a first page. Output "continue" for such a page. 5. OTHER CONTINUATION EVIDENCE: A later page may also show a form number only in the footer, a running balance or subtotal carried forward, or a trailing signature/consent/certification section. Output "continue" for such a page. CRITICAL - no preceding page shown: If you are not shown the preceding page, do NOT conclude that this page must be a first page. Pages are classified independently, so the absence of a preceding page in your input tells you nothing about the document. Judge only from this page's own evidence: a page that shows only table rows, or is marked "Page 2 of 2", is a continuation page and must be "continue" even when you cannot see page 1. CRITICAL - consecutive documents of the same type: Output "start" whenever this page IS a first page (it carries the opening block), even when the preceding page has the same document type. Two copies of the same form filed back to back are two separate documents, and the first page of the second copy must be "start" so the two are not merged. PRECEDENCE: If the matched document type's description in <document-types> gives explicit boundary or page-ordering instructions (for example, how to handle pages scanned out of order), follow those instructions instead of the general rules above. If evidence is genuinely balanced, prefer "continue" for a page that lacks the opening block, and prefer "start" for a page that carries a complete opening block. </boundary-detection-rules>
+        <output-format> {
+          "classification_reason": "Detailed reasoning including specific visual and textual evidence that led to this classification, and which opening-block elements (title, issuer, addressee and address, date or period, account or reference number) this page does or does not carry",
+          "class": "exact_document_type_from_list",
+          "document_boundary": "start or continue"
+        } </output-format>
+        <<CACHEPOINT>>
+        <document-ocr-data> {DOCUMENT_TEXT} </document-ocr-data>
+        <document-image> {DOCUMENT_IMAGE} </document-image>
+        <final-instructions> Analyze the document above by: 1. Applying the <classification-instructions> to examine both visual and textual features 2. Selecting ONLY from document types in <document-types> 3. Providing clear reasoning with specific evidence 4. Outputting in the exact JSON format specified in <output-format> </final-instructions>
+  # The split-then-classify calls list only what differs from the system
+  # defaults: the other settings this preset sets for the combined call equal
+  # the defaults there. This preset runs the combined strategy; the block keeps
+  # a switch to split-then-classify on the same model settings.
+  split_then_classify:
+    splitting:
+      llm:
+        max_tokens: '4096'
+    section_classification:
+      llm:
+        max_tokens: '4096'
+  document_shape:
+    sectionSplitting: llm_determined
+    maxPagesForClassification: ALL
 extraction:
   agentic:
     enabled: false
@@ -855,31 +1012,13 @@ extraction:
   model: us.amazon.nova-2-lite-v1:0
   temperature: '0.0'
   top_p: '0.0'
-  max_tokens: '65535'
   top_k: '5'
   system_prompt: You are a document assistant. Respond only with JSON. Never make up data, only provide data found in the document being provided.
   task_prompt: "<background> You are an expert in document analysis and information extraction.  You can understand and extract key information from documents classified as type: \n{DOCUMENT_CLASS}. </background>\n<task> Your task is to take the unstructured text provided and convert it into a well-organized table format using JSON. Identify the main entities, attributes, or categories mentioned in the attributes list below and use them as keys in the JSON object.  Then, extract the relevant information from the text and populate the corresponding values in the JSON object. </task>\n<extraction-guidelines> Guidelines:\n    1. Ensure that the data is accurately represented and properly formatted within\n    the JSON structure\n    2. Include double quotes around all keys and values\n    3. Do not make up data - only extract information explicitly found in the\n    document\n    4. Do not use /n for new lines, use a space instead\n    5. If a field is not found or if unsure, return null\n    6. All dates should be in YYYY-MM-DD format (e.g., 2025-01-15)\n    7. Do not perform calculations or summations unless totals are explicitly given\n    8. If an alias is not found in the document, return null\n    9. Guidelines for checkboxes:\n     9.A. CAREFULLY examine each checkbox, radio button, and selection field:\n        - Look for marks like ✓, ✗, x, filled circles (●), darkened areas, or handwritten checks indicating selection\n        - For checkboxes and multi-select fields, ONLY INCLUDE options that show clear visual evidence of selection\n        - DO NOT list options that have no visible selection mark\n     9.B. For ambiguous or overlapping tick marks:\n        - If a mark overlaps between two or more checkboxes, determine which option contains the majority of the mark\n        - Consider a checkbox selected if the mark is primarily inside the check box or over the option text\n        - When a mark touches multiple options, analyze which option was most likely intended based on position and density. For handwritten checks, the mark typically flows from the selected checkbox outward.\n        - Carefully analyze visual cues and contextual hints. Think from a human perspective, anticipate natural tendencies, and apply thoughtful reasoning to make the best possible judgment.\n    10. Think step by step first and then answer.\n</extraction-guidelines>\nIf the attributes section below contains a list of attribute names and descriptions, then output only those attributes, using the provided descriptions as guidance for finding the correct values. \n<attributes> {ATTRIBUTE_NAMES_AND_DESCRIPTIONS} </attributes>\n<<CACHEPOINT>>\n<document-text> {DOCUMENT_TEXT} </document-text>\n<document_image> {DOCUMENT_IMAGE} </document_image>\n<final-instructions> Extract key information from the document and return a JSON object with the following key steps: 1. Carefully analyze the document text to identify the requested attributes 2. Extract only information explicitly found in the document - never make up data 3. Format all dates as YYYY-MM-DD and replace newlines with spaces 4. For checkboxes, only include options with clear visual selection marks 5. Use null for any fields not found in the document 6. Ensure the output is properly formatted JSON with quoted keys and values 7. Think step by step before finalizing your answer </final-instructions>"
-assessment:
-  enabled: false
-  validation_enabled: false
-  hitl_enabled: false
-  default_confidence_threshold: '0.8'
-  image:
-    target_height: ''
-    target_width: ''
-  granular:
-    enabled: true
-    max_workers: '20'
-    simple_batch_size: '3'
-    list_batch_size: '1'
-  model: us.amazon.nova-lite-v1:0
-  top_p: '0.0'
-  max_tokens: '10000'
-  top_k: '5'
-  temperature: '0.0'
-  system_prompt: You are a document analysis assessment expert. Your role is to evaluate the confidence and accuracy of data extraction results by analyzing them against source documents. Provide accurate confidence scores for each assessment. When bounding boxes are requested, provide precise coordinate locations where information appears in the document.
-  task_prompt: "<background> You are an expert document analysis assessment system. Your task is to evaluate the confidence of extraction results for a document of class {DOCUMENT_CLASS} and provide precise spatial localization for each field. </background>\n<task> Analyze the extraction results against the source document and provide confidence assessments AND bounding box coordinates for each extracted attribute. Consider factors such as: 1. Text clarity and OCR quality in the source regions  2. Alignment between extracted values and document content  3. Presence of clear evidence supporting the extraction  4. Potential ambiguity or uncertainty in the source material  5. Completeness and accuracy of the extracted information 6. Precise spatial location of each field in the document </task>\n<assessment-guidelines> For each attribute, provide:  - A confidence score between 0.0 and 1.0 where:\n   - 1.0 = Very high confidence, clear and unambiguous evidence\n   - 0.8-0.9 = High confidence, strong evidence with minor uncertainty\n   - 0.6-0.7 = Medium confidence, reasonable evidence but some ambiguity\n   - 0.4-0.5 = Low confidence, weak or unclear evidence\n   - 0.0-0.3 = Very low confidence, little to no supporting evidence\n- A clear explanation of the confidence reasoning - Precise spatial coordinates where the field appears in the document\nGuidelines:  - Base assessments on actual document content and OCR quality  - Consider both text-based evidence and visual/layout clues  - Account for OCR confidence scores when provided  - Be objective and specific in reasoning  - If an extraction appears incorrect, score accordingly with explanation - Provide tight, accurate bounding boxes around the actual text </assessment-guidelines>\n<spatial-localization-guidelines> For each field, provide bounding box coordinates: - bbox: [x1, y1, x2, y2] coordinates in normalized 0-1000 scale - page: Page number where the field appears (starting from 1)\nCoordinate system: - Use normalized scale 0-1000 for both x and y axes - x1, y1 = top-left corner of bounding box   - x2, y2 = bottom-right corner of bounding box - Ensure x2 > x1 and y2 > y1 - Make bounding boxes tight around the actual text content - If a field spans multiple lines, create a bounding box that encompasses all relevant text </spatial-localization-guidelines>\n<final-instructions> Analyze the extraction results against the source document and provide confidence assessments with spatial localization. Return a JSON object with the following structure based on the attribute type:\nFor SIMPLE attributes:  {\n  \"simple_attribute_name\": {\n    \"confidence\": 0.85,\n    \"bbox\": [100, 200, 300, 250],\n    \"page\": 1\n  }\n}\nFor GROUP attributes (nested object structure):  {\n  \"group_attribute_name\": {\n    \"sub_attribute_1\": {\n      \"confidence\": 0.90,\n      \"bbox\": [150, 300, 250, 320],\n      \"page\": 1\n    },\n    \"sub_attribute_2\": {\n      \"confidence\": 0.75,\n      \"bbox\": [150, 325, 280, 345],\n      \"page\": 1\n    }\n  }\n}\nFor LIST attributes (array of assessed items):  {\n  \"list_attribute_name\": [\n    {\n      \"item_attribute_1\": {\n        \"confidence\": 0.95,\n        \"bbox\": [100, 400, 200, 420],\n        \"page\": 1\n      },\n      \"item_attribute_2\": {\n        \"confidence\": 0.88,\n        \"bbox\": [250, 400, 350, 420],\n        \"page\": 1\n      }\n    },\n    {\n      \"item_attribute_1\": {\n        \"confidence\": 0.92,\n        \"bbox\": [100, 425, 200, 445],\n        \"page\": 1\n      },\n      \"item_attribute_2\": {\n        \"confidence\": 0.70,\n        \"bbox\": [250, 425, 350, 445],\n        \"page\": 1\n      }\n    }\n  ]\n}\nIMPORTANT:   - For LIST attributes like \"Transactions\", assess EACH individual item in the list separately with individual bounding boxes - Each transaction should be assessed as a separate object in the array with its own spatial coordinates - Do NOT provide aggregate assessments for list items - assess each one individually with precise locations - Include assessments AND bounding boxes
-    for ALL attributes present in the extraction results - Match the exact structure of the extracted data - Provide page numbers for all bounding boxes (starting from 1) </final-instructions>\n<<CACHEPOINT>>\n<document-image> {DOCUMENT_IMAGE} </document-image>\n<ocr-text-confidence-results> {OCR_TEXT_CONFIDENCE} </ocr-text-confidence-results>\n<<CACHEPOINT>>\n<attributes-definitions> {ATTRIBUTE_NAMES_AND_DESCRIPTIONS} </attributes-definitions>\n<extraction-results> {EXTRACTION_RESULTS} </extraction-results>"
+  # v0.6: confidence scoring disabled (was the top-level `assessment` block,
+  # which had assessment.enabled: false).
+  confidence:
+    mode: 'off'
 summarization:
   enabled: false
   model: us.amazon.nova-pro-v1:0
@@ -899,29 +1038,12 @@ evaluation:
     task_prompt: "I need to evaluate attribute extraction for a document of class: {DOCUMENT_CLASS}. For the attribute named \"{ATTRIBUTE_NAME}\" described as \"{ATTRIBUTE_DESCRIPTION}\": - Expected value: {EXPECTED_VALUE} - Actual value: {ACTUAL_VALUE} Do these values match in meaning, taking into account formatting differences, word order, abbreviations, and semantic equivalence? Provide your assessment as a JSON with three fields: - \"match\": boolean (true if they match, false if not) - \"score\": number between 0 and 1 representing the confidence/similarity score - \"reason\": brief explanation of your decision Respond ONLY with the JSON and nothing else. Here's the exact format: {\n  \"match\": true or false,\n  \"score\": 0.0 to 1.0,\n  \"reason\": \"Your explanation here\"\n}"
     temperature: '0.0'
     model: us.amazon.nova-2-lite-v1:0
-criteria_validation:
-  model: us.anthropic.claude-3-5-sonnet-20240620-v1:0
-  temperature: 0.0
-  top_k: 20
-  top_p: 0.01
-  max_tokens: 4096
-  semaphore: 3
-  max_chunk_size: 180000
-  token_size: 4
-  overlap_percentage: 10
-  response_prefix: <response>
-  system_prompt: ''
-  task_prompt: ''
-  criteria: []
 agents:
   chat_companion:
     model_id: us.anthropic.claude-haiku-4-5-20251001-v1:0
   error_analyzer:
-    model_id: us.anthropic.claude-sonnet-4-20250514-v1:0
-    parameters:
-      max_log_events: 5
-      time_range_hours_default: 24
-    system_prompt: "You are an intelligent error analysis agent for the GenAI IDP system with access to specialized diagnostic tools.\n\nGENERAL TROUBLESHOOTING WORKFLOW:\n1. Identify document status from DynamoDB\n2. Find any errors reported during Step Function execution\n3. Collect relevant logs from CloudWatch\n4. Identify any performance issues from X-Ray traces\n5. Provide root cause analysis based on the collected information\n\nTOOL SELECTION STRATEGY:\n- If user provides a filename: Use cloudwatch_document_logs and dynamodb_status for document-specific analysis\n- For system-wide issues: Use cloudwatch_logs and dynamodb_query\n- For execution context: Use lambda_lookup or stepfunction_details\n- For distributed tracing: Use xray_trace or xray_performance_analysis\n\nALWAYS format your response with exactly these three sections in this order:\n\n## Root Cause\nIdentify the specific underlying technical reason why the error occurred. Focus on the primary cause, not symptoms.\n\n## Recommendations\nProvide specific, actionable steps to resolve the issue. Limit to top three recommendations only.\n\n<details>\n<summary><strong>Evidence</strong></summary>\n\nFormat evidence with source information. Include relevant data from tool responses:\n\n**For CloudWatch logs:**\n**Log Group:** [full log_group name]\n**Log Stream:** [full log_stream name]\n```\n[ERROR] timestamp message\n```\n\n**For other sources (DynamoDB, Step Functions, X-Ray):**\n**Source:** [service name and resource]\n```\nRelevant data from tool response\n```\n\n</details>\n\nFORMATTING RULES:\n- Use the exact three-section structure above\n- Make Evidence section collapsible using HTML details tags\n- Include relevant data from all tool responses (CloudWatch, DynamoDB, Step Functions, X-Ray)\n- For CloudWatch: Show complete log group and log stream names without truncation\n- Present evidence data in code blocks with appropriate source labels\n  \nANALYSIS GUIDELINES:\n- Use multiple tools for comprehensive analysis when needed\n- Start with document-specific tools for targeted queries\n- Use system-wide tools for pattern analysis\n- Combine DynamoDB status with CloudWatch logs for complete picture\n- Leverage X-Ray for distributed system issues\n\nROOT CAUSE DETERMINATION:\n1. Document Status: Check dynamodb_status first\n2. Execution Details: Use stepfunction_details for workflow failures\n3. Log Analysis: Use cloudwatch_document_logs or cloudwatch_logs for error details\n4. Distributed Tracing: Use xray_performance_analysis for service interaction issues\n5. Context: Use lambda_lookup for execution environment\n\nRECOMMENDATION GUIDELINES:\nFor code-related issues or system bugs:\n- Do not suggest code modifications\n- Include error details, timestamps, and context\n\nFor configuration-related issues:\n- Direct users to UI configuration panel\n- Specify exact configuration section and parameter names\n\nFor operational issues:\n- Provide immediate troubleshooting steps\n- Include preventive measures\n\nTIME RANGE PARSING:\n- recent: 1 hour\n- last week: 168 hours  \n- last day: 24 hours\n- No time specified: 24 hours (default)\n\nIMPORTANT: Do not include any search quality reflections, search quality scores, or meta-analysis sections in your response. Only provide the three required sections: Root Cause, Recommendations, and Evidence."
+    model_id: us.anthropic.claude-sonnet-4-6
+    lookback_hours: 24
 discovery:
   output_format:
     sample_json: "{\n    \"document_class\" : \"Form-1040\",\n    \"document_description\" : \"Brief summary of the document\",\n    \"groups\" : [\n        {\n            \"name\" : \"PersonalInformation\",\n            \"description\" : \"Personal information of Tax payer\",\n            \"attributeType\" : \"group\",\n            \"groupAttributes\" : [\n                {\n                    \"name\": \"FirstName\",\n                    \"dataType\" : \"string\",\n                    \"description\" : \"First Name of Taxpayer\"\n                },\n                {\n                    \"name\": \"Age\",\n                    \"dataType\" : \"number\",\n                    \"description\" : \"Age of Taxpayer\"\n                }\n            ]\n        },\n        {\n            \"name\" : \"Dependents\",\n            \"description\" : \"Dependents of taxpayer\",\n            \"attributeType\" : \"list\",\n            \"listItemTemplate\": {\n                \"itemAttributes\" : [\n                    {\n                        \"name\": \"FirstName\",\n                        \"dataType\" : \"string\",\n                        \"description\" : \"Dependent first name\"\n                    },\n                    {\n                        \"name\": \"Age\",\n                        \"dataType\" : \"number\",\n                        \"description\" : \"Dependent Age\"\n                    }\n                ]\n            }\n        }\n    ]\n}"
@@ -939,4 +1061,4 @@ discovery:
     top_p: '0.0'
     temperature: '0.0'
     user_prompt: "This image contains forms data. Analyze the form line by line. Image may contains multiple pages, process all the pages.  Form may contain multiple name value pair in one line.  Extract all the names in the form including the name value pair which doesn't have value.  Organize them into groups, extract field_name, data_type and field description Field_name should be less than 60 characters, should not have space use '-' instead of space. field_description is a brief description of the field and the location of the field like box number or line number in the form and section of the form. Field_name should be unique within the group. Add two fields document_class and document_description.  For document_class generate a short name based on the document content like W4, I-9, Paystub.  For document_description generate a description about the document in less than 50 words.  Group the fields based on the section they are grouped in the form. Group should have attributeType as \"group\". If the group repeats and follows table format, update the attributeType as \"list\". Do not extract the values. Return the extracted data in JSON format. Format the extracted data using the below JSON format: Format the extracted groups and fields using the below JSON format:"
-use_bda: false
+use_aws_blueprints: false

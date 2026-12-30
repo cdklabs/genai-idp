@@ -1,53 +1,57 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 
-import React, { useState, useEffect } from 'react';
+import React from 'react';
 import {
   Box,
   Container,
   SpaceBetween,
   Table,
   StatusIndicator,
-  Button,
   ButtonDropdown,
   Header,
-  FormField,
-  Select,
-  Input,
-  Textarea,
-  Modal,
-  Alert,
+  Badge,
+  Popover,
 } from '@cloudscape-design/components';
 import type { ButtonDropdownProps } from '@cloudscape-design/components';
-import { generateClient } from 'aws-amplify/api';
+import useLocaleCollection from '../../hooks/use-locale-collection';
+import { defineMessages, FormattedMessage, useIntl, type IntlShape, type NoMessageValues, type TypedMessageDescriptor } from 'react-intl';
+import { generateClient } from '../../api/client-shim';
 import { ConsoleLogger } from 'aws-amplify/utils';
 
-import FileViewer from '../document-viewer/JSONViewer';
 import { getSectionConfidenceAlertCount, getSectionConfidenceAlerts } from '../common/confidence-alerts-utils';
-import useConfiguration from '../../hooks/use-configuration';
+import { SectionClassMismatch } from '../common/ClassMismatchIndicator';
+import ClassNameText from '../common/ClassNameText';
+import { EMPTY_CLASSIFICATION_INDEX, type ClassificationIndex } from '../common/classification-comparison-utils';
+import { getSectionIssueStatus, issueCodeLabel } from '../common/processing-issues-utils';
+import { getSectionMissingRequiredFields } from '../common/missing-required-fields-utils';
+import type { EditableSection } from '../../types/documents';
+import useAppContext from '../../contexts/app';
 import useSettingsContext from '../../contexts/settings';
 import useUserRole from '../../hooks/use-user-role';
-import { processChanges, getFileContents, skipAllSectionsReview } from '../../graphql/generated';
-import { parseHITLReviewHistory } from '../../graphql/awsjson-parsers';
+import { documentEditHref } from '../../routes/constants';
+import { getFilePresignedUrl } from '../../graphql/generated';
+import { UiError } from '../../hooks/utils/graphql-error';
+import { getErrorMessage } from '../../utils/errorUtils';
+import { isBaselineAvailable } from '../document-panel/document-export';
+import { actionReasonMessages } from '../document-actions/action-reasons';
+import { ColumnPreferences, fillTableColumns, useColumnPreferences } from '../common/detail-table-columns';
+import { colorTextStatusInactive } from '@cloudscape-design/design-tokens';
 
 const client = generateClient();
 const logger = new ConsoleLogger('SectionsPanel');
 
-interface SectionItem {
-  Id: string;
-  Class: string;
-  PageIds: number[];
-  OutputJSONUri?: string;
-  OriginalId?: string | null;
-  isModified?: boolean;
-  isNew?: boolean;
-}
-
-interface PageItem {
-  Id: number;
-  ImageUri?: string;
-  TextUri?: string;
-}
+/**
+ * The row shape for the sections table.
+ *
+ * Derived from the generated GraphQL `Section` via `EditableSection` (issue
+ * #711) — this used to be a second, hand-written interface, so a field added to
+ * `schema.graphql` was invisible here even after codegen, with nothing failing
+ * to say so. That is why `InstanceCount` needed hand-wiring in two places, and
+ * why `Excluded` / `ExclusionReason` / `ConfidenceThresholdAlerts` had already
+ * drifted between the two Section shapes.
+ */
+type SectionItem = EditableSection;
 
 interface DocumentItem {
   hitlReviewOwner?: string;
@@ -70,16 +74,480 @@ interface DocumentItem {
 
 interface SectionsPanelProps {
   sections?: SectionItem[];
-  pages?: PageItem[];
   documentItem?: DocumentItem;
   mergedConfig?: Record<string, unknown> | null;
-  onDocumentUpdate?: (updater: (prev: Record<string, unknown>) => Record<string, unknown>) => void;
+  /**
+   * Ground-truth-vs-predicted classification for this document, loaded once by
+   * the document page. Empty (the default) when there is no ground truth, in
+   * which case no class is annotated.
+   */
+  classificationIndex?: ClassificationIndex;
 }
+
+const messages = defineMessages<{
+  title: NoMessageValues;
+  skipped: { readonly reason: string };
+  skippedNoReason: NoMessageValues;
+  suspectedHeader: NoMessageValues;
+  detectedHeader: NoMessageValues;
+  suspectedBody: { readonly count: number; readonly className: string };
+  suspectedBodyNoClass: { readonly count: number };
+  suspectedBodyAtLeast: { readonly count: number; readonly className: string };
+  suspectedBodyAtLeastNoClass: { readonly count: number };
+  suspectedBodySome: { readonly count: number; readonly extracted: number; readonly className: string };
+  suspectedBodySomeNoClass: { readonly count: number; readonly extracted: number };
+  suspectedBodySomeAtLeast: { readonly count: number; readonly extracted: number; readonly className: string };
+  suspectedBodySomeAtLeastNoClass: { readonly count: number; readonly extracted: number };
+  detectedBody: { readonly count: number; readonly className: string };
+  detectedBodyNoClass: { readonly count: number };
+  suspectedHint: NoMessageValues;
+  detectedHint: NoMessageValues;
+  missingRequiredHeader: NoMessageValues;
+  missingRequiredUnnamed: NoMessageValues;
+  missingRequiredBody: NoMessageValues;
+  issuesHeader: NoMessageValues;
+  issueFallback: NoMessageValues;
+  rootCause: { readonly rootCause: string };
+  downloadNoFileUri: NoMessageValues;
+  downloadPredictionFailed: NoMessageValues;
+  downloadPredictionFailedWithError: { readonly error: string };
+  downloadBaselineFailed: NoMessageValues;
+  downloadBaselineFailedWithError: { readonly error: string };
+  downloadBaselineNotFound: NoMessageValues;
+  downloadNoUrl: NoMessageValues;
+  downloadFetchFailed: { readonly status: string; readonly statusText: string };
+  editData: NoMessageValues;
+  viewData: NoMessageValues;
+  downloadData: NoMessageValues;
+  downloadBaseline: NoMessageValues;
+  actionsAriaLabel: { readonly section: string };
+  emptyTitle: NoMessageValues;
+  emptyBody: NoMessageValues;
+}>({
+  title: {
+    id: 'documents.sections.title',
+    defaultMessage: 'Document Sections',
+    description: 'Heading of the sections table on the document page; also names the table in its column preferences.',
+  },
+  skipped: {
+    id: 'documents.sections.skipped',
+    defaultMessage: 'Skipped: {reason}',
+    description:
+      "Badge beside a section's class in the Document Sections table when the configuration excludes that class from processing. {reason} is the exclusion reason the configuration gives, as written there.",
+  },
+  skippedNoReason: {
+    id: 'documents.sections.skippedNoReason',
+    defaultMessage: 'Skipped: excluded',
+    description:
+      "Badge beside a section's class in the Document Sections table when the configuration excludes that class from processing and gives no reason.",
+  },
+  suspectedHeader: {
+    id: 'documents.sections.multiInstance.suspectedHeader',
+    defaultMessage: 'Records may be missing from this section',
+    description:
+      "Heading of the popover behind a section's record count in the Document Sections table, when its pages appear to hold more records than were extracted.",
+  },
+  detectedHeader: {
+    id: 'documents.sections.multiInstance.detectedHeader',
+    defaultMessage: 'Multiple records in one section',
+    description:
+      "Heading of the popover behind a section's record count in the Document Sections table, when extraction found and extracted several records in the section.",
+  },
+  suspectedBody: {
+    id: 'documents.sections.multiInstance.suspectedBody',
+    defaultMessage:
+      'These pages appear to contain {count} separate {className} records, but only the first was extracted — the rest are not in the result.',
+    description:
+      "Text of the popover behind a section's record count when records may be missing. {count} is the number of records the pages appear to contain (2 or more); {className} is the section's class.",
+  },
+  suspectedBodyNoClass: {
+    id: 'documents.sections.multiInstance.suspectedBodyNoClass',
+    defaultMessage:
+      'These pages appear to contain {count} separate records, but only the first was extracted — the rest are not in the result.',
+    description:
+      "Text of the popover behind a section's record count when records may be missing, for a section without a class. {count} is the number of records the pages appear to contain (2 or more).",
+  },
+  suspectedBodyAtLeast: {
+    id: 'documents.sections.multiInstance.suspectedBodyAtLeast',
+    defaultMessage:
+      'These pages appear to contain at least {count} separate {className} records, but only the first was extracted — the rest are not in the result.',
+    description:
+      "Text of the popover behind a section's record count when records may be missing and the count is a lower bound: the section was extracted in page-range parts, each part counted only its own pages, and {count} is the largest of those counts (2 or more). {className} is the section's class.",
+  },
+  suspectedBodyAtLeastNoClass: {
+    id: 'documents.sections.multiInstance.suspectedBodyAtLeastNoClass',
+    defaultMessage:
+      'These pages appear to contain at least {count} separate records, but only the first was extracted — the rest are not in the result.',
+    description:
+      "Text of the popover behind a section's record count when records may be missing and the count is a lower bound, for a section without a class. The section was extracted in page-range parts, each part counted only its own pages, and {count} is the largest of those counts (2 or more).",
+  },
+  suspectedBodySome: {
+    id: 'documents.sections.multiInstance.suspectedBodySome',
+    defaultMessage:
+      'Only {extracted} of the {count} separate {className} records these pages appear to contain were extracted — the rest are not in the result.',
+    description:
+      "Text of the popover behind a section's record count when records may be missing and more than one record was extracted. {extracted} is the number of records extracted (2 or more), {count} the number the pages appear to contain (more than {extracted}); {className} is the section's class.",
+  },
+  suspectedBodySomeNoClass: {
+    id: 'documents.sections.multiInstance.suspectedBodySomeNoClass',
+    defaultMessage:
+      'Only {extracted} of the {count} separate records these pages appear to contain were extracted — the rest are not in the result.',
+    description:
+      "Text of the popover behind a section's record count when records may be missing and more than one record was extracted, for a section without a class. {extracted} is the number of records extracted (2 or more), {count} the number the pages appear to contain (more than {extracted}).",
+  },
+  suspectedBodySomeAtLeast: {
+    id: 'documents.sections.multiInstance.suspectedBodySomeAtLeast',
+    defaultMessage:
+      'Only {extracted} of at least {count} separate {className} records these pages appear to contain were extracted — the rest are not in the result.',
+    description:
+      "Text of the popover behind a section's record count when records may be missing, more than one record was extracted, and the count is a lower bound: the section was extracted in page-range parts, each part counted only its own pages, and {count} is the largest of those counts. {extracted} is the number of records extracted (2 or more); {className} is the section's class.",
+  },
+  suspectedBodySomeAtLeastNoClass: {
+    id: 'documents.sections.multiInstance.suspectedBodySomeAtLeastNoClass',
+    defaultMessage:
+      'Only {extracted} of at least {count} separate records these pages appear to contain were extracted — the rest are not in the result.',
+    description:
+      "Text of the popover behind a section's record count when records may be missing, more than one record was extracted, and the count is a lower bound, for a section without a class. The section was extracted in page-range parts, each part counted only its own pages, and {count} is the largest of those counts. {extracted} is the number of records extracted (2 or more).",
+  },
+  detectedBody: {
+    id: 'documents.sections.multiInstance.detectedBody',
+    defaultMessage: 'Extraction found {count} separate {className} records in this section. Each one was extracted as its own instance.',
+    description:
+      "Text of the popover behind a section's record count when several records were extracted. {count} is the number of records (2 or more); {className} is the section's class.",
+  },
+  detectedBodyNoClass: {
+    id: 'documents.sections.multiInstance.detectedBodyNoClass',
+    defaultMessage: 'Extraction found {count} separate records in this section. Each one was extracted as its own instance.',
+    description:
+      "Text of the popover behind a section's record count when several records were extracted, for a section without a class. {count} is the number of records (2 or more).",
+  },
+  suspectedHint: {
+    id: 'documents.sections.multiInstance.suspectedHint',
+    defaultMessage:
+      'Split the section (classification section splitting), or turn on multi-instance extraction for this class so every record is extracted.',
+    description: "Advice under the text of the popover behind a section's record count, when records may be missing.",
+  },
+  detectedHint: {
+    id: 'documents.sections.multiInstance.detectedHint',
+    defaultMessage: 'If these should be separate sections, review the classification settings for this class.',
+    description: "Advice under the text of the popover behind a section's record count, when several records were extracted.",
+  },
+  missingRequiredHeader: {
+    id: 'documents.sections.missingRequired.header',
+    defaultMessage: 'Missing required fields',
+    description:
+      'Heading of the popover behind a count in the Missing Required Fields column of the Document Sections table; it lists the required fields extraction found no value for.',
+  },
+  missingRequiredUnnamed: {
+    id: 'documents.sections.missingRequired.unnamedField',
+    defaultMessage: '(unnamed field)',
+    description: 'Shown in the list of missing required fields in place of a field that has no name.',
+  },
+  missingRequiredBody: {
+    id: 'documents.sections.missingRequired.body',
+    defaultMessage: 'The class schema marks these fields required and extraction found no value for them. They raise no confidence alert.',
+    description: 'Explanation under the list of missing required fields in their popover.',
+  },
+  issuesHeader: {
+    id: 'documents.sections.issues.header',
+    defaultMessage: 'Processing issues',
+    description:
+      "Heading of the popover behind a section's status in the Document Sections table; it lists the section's processing issues.",
+  },
+  issueFallback: {
+    id: 'documents.sections.issues.fallback',
+    defaultMessage: 'issue',
+    description:
+      "Shown in the Processing issues popover in place of an issue's code when the issue has neither a code nor a processing stage.",
+  },
+  rootCause: {
+    id: 'documents.sections.issues.rootCause',
+    defaultMessage: 'Root cause: {rootCause}',
+    description:
+      "Line under a processing issue's message in the Processing issues popover. {rootCause} is the cause the backend recorded, in English.",
+  },
+  downloadNoFileUri: {
+    id: 'documents.sections.download.noFileUri',
+    defaultMessage: 'File URI not available',
+    description: "Error notice when a section row's Download Data or Download Baseline finds no file location to download from.",
+  },
+  downloadPredictionFailed: {
+    id: 'documents.sections.download.predictionFailed',
+    defaultMessage: 'Failed to download prediction data',
+    description: "Error notice when a section row's Download Data fails and the failure carries no message.",
+  },
+  downloadPredictionFailedWithError: {
+    id: 'documents.sections.download.predictionFailedWithError',
+    defaultMessage: 'Failed to download prediction data: {error}',
+    description:
+      "Error notice when a section row's Download Data fails. {error} is why: the UI's own error in the UI's language, or the server's text, with its codes worded and the rest as sent.",
+  },
+  downloadNoUrl: {
+    id: 'documents.sections.download.noUrl',
+    defaultMessage: 'No presigned URL returned',
+    description:
+      'Why a section row\'s Download Data failed, after "Failed to download ... data:": the server gave no address to download the data from.',
+  },
+  downloadFetchFailed: {
+    id: 'documents.sections.download.fetchFailed',
+    defaultMessage: 'S3 fetch failed: {status} {statusText}',
+    description:
+      'Why a section row\'s Download Data failed, after "Failed to download ... data:": the storage (Amazon S3) refused to send the data. Keep S3 as it is. {status} is the HTTP status code, such as 403; {statusText} is the storage\'s own short text for it, such as Forbidden, shown as it is.',
+  },
+  downloadBaselineFailed: {
+    id: 'documents.sections.download.baselineFailed',
+    defaultMessage: 'Failed to download baseline data',
+    description: "Error notice when a section row's Download Baseline fails and the failure carries no message.",
+  },
+  downloadBaselineFailedWithError: {
+    id: 'documents.sections.download.baselineFailedWithError',
+    defaultMessage: 'Failed to download baseline data: {error}',
+    description:
+      "Error notice when a section row's Download Baseline fails. {error} is why: the UI's own error in the UI's language, or the server's text, with its codes worded and the rest as sent.",
+  },
+  downloadBaselineNotFound: {
+    id: 'documents.sections.download.baselineNotFound',
+    defaultMessage: 'Baseline data not found. The baseline may not have been set for this document yet.',
+    description: "Error notice when a section row's Download Baseline finds no baseline to download.",
+  },
+  editData: {
+    id: 'documents.sections.row.editData',
+    defaultMessage: 'Edit Data',
+    description:
+      "Item of a section row's menu in the Document Sections table that opens the section's data on the edit page, for a role that can edit.",
+  },
+  viewData: {
+    id: 'documents.sections.row.viewData',
+    defaultMessage: 'View Data',
+    description:
+      "Item of a section row's menu in the Document Sections table that opens the section's data on the edit page, for a role that can't edit.",
+  },
+  downloadData: {
+    id: 'documents.sections.row.downloadData',
+    defaultMessage: 'Download Data',
+    description: "Item of a section row's menu that downloads the section's data as a JSON file.",
+  },
+  downloadBaseline: {
+    id: 'documents.sections.row.downloadBaseline',
+    defaultMessage: 'Download Baseline',
+    description:
+      "Item of a section row's menu that downloads the section's evaluation baseline as a JSON file, offered when the document has one.",
+  },
+  actionsAriaLabel: {
+    id: 'documents.sections.row.actionsAriaLabel',
+    defaultMessage: 'Actions for section {section}',
+    description: "Screen-reader label of a section row's menu. {section} is the section id.",
+  },
+  emptyTitle: {
+    id: 'documents.sections.empty.title',
+    defaultMessage: 'No sections',
+    description: 'Heading of the sections table when the document has no section.',
+  },
+  emptyBody: {
+    id: 'documents.sections.empty.body',
+    defaultMessage: 'This document has no sections.',
+    description: 'Text of the sections table when the document has no section.',
+  },
+});
+
+/** The column headers, keyed by column id; the ⚙ preferences name the columns with the same messages. */
+const columnMessages = defineMessages<{
+  id: NoMessageValues;
+  class: NoMessageValues;
+  pageIds: NoMessageValues;
+  confidenceAlerts: NoMessageValues;
+  missingRequiredFields: NoMessageValues;
+  status: NoMessageValues;
+  actions: NoMessageValues;
+}>({
+  id: {
+    id: 'documents.sections.column.id',
+    defaultMessage: 'Section ID',
+    description: 'Column header of the sections table: the section id.',
+  },
+  class: {
+    id: 'documents.sections.column.class',
+    defaultMessage: 'Class/Type',
+    description: 'Column header of the sections table: the class the section was classified as.',
+  },
+  pageIds: {
+    id: 'documents.sections.column.pageIds',
+    defaultMessage: 'Page IDs',
+    description: "Column header of the sections table: the numbers of the section's pages.",
+  },
+  confidenceAlerts: {
+    id: 'documents.sections.column.confidenceAlerts',
+    defaultMessage: 'Low Confidence Fields',
+    description: "Column header of the sections table: how many of the section's fields scored below their confidence threshold.",
+  },
+  missingRequiredFields: {
+    id: 'documents.sections.column.missingRequiredFields',
+    defaultMessage: 'Missing Required Fields',
+    description: 'Column header of the sections table: how many required fields extraction found no value for.',
+  },
+  status: {
+    id: 'documents.sections.column.status',
+    defaultMessage: 'Status',
+    description: "Column header of the sections table: the section's status, from its processing issues.",
+  },
+  actions: {
+    id: 'documents.sections.column.actions',
+    defaultMessage: 'Actions',
+    description: 'Column header of the sections table: the row menu.',
+  },
+});
+
+/** The text in the UI's language; without `intl` (tests reading the column ids) the English source text. */
+const labelOf = (message: TypedMessageDescriptor<NoMessageValues>, intl?: IntlShape): string =>
+  intl ? intl.formatMessage(message) : String(message.defaultMessage);
 
 // Cell renderer components
 const IdCell = ({ item }: { item: SectionItem }): React.JSX.Element => <span>{item.Id}</span>;
-const ClassCell = ({ item }: { item: SectionItem }): React.JSX.Element => <span>{item.Class}</span>;
+
+// Render the class name, annotated with a "Skipped" badge when the section's
+// classification was marked x-aws-idp-exclude-from-processing=true in config,
+// and with a mismatch alert when ground truth expects a different class.
+const ClassCell = ({
+  item,
+  classificationIndex = EMPTY_CLASSIFICATION_INDEX,
+}: {
+  item: SectionItem;
+  classificationIndex?: ClassificationIndex;
+}): React.JSX.Element => {
+  // An excluded section is not extracted, so comparing its class to ground
+  // truth would flag a section nobody scored.
+  const mismatch = item.Excluded ? null : (
+    <SectionClassMismatch index={classificationIndex} pageNumbers={item.PageIds ?? []} predictedClass={item.Class} />
+  );
+
+  // Only rendered when the section holds more than one record, so a normal
+  // section is just its class name.
+  const instances = <MultiInstanceBadge item={item} />;
+
+  if (item.Excluded) {
+    return (
+      <SpaceBetween direction="horizontal" size="xs">
+        <ClassNameText color={colorTextStatusInactive}>{item.Class}</ClassNameText>
+        <Badge color="grey">
+          {item.ExclusionReason ? (
+            <FormattedMessage {...messages.skipped} values={{ reason: item.ExclusionReason }} />
+          ) : (
+            <FormattedMessage {...messages.skippedNoReason} />
+          )}
+        </Badge>
+      </SpaceBetween>
+    );
+  }
+  if (!mismatch && !instances) return <ClassNameText>{item.Class}</ClassNameText>;
+  return (
+    <SpaceBetween direction="horizontal" size="xs">
+      <ClassNameText>{item.Class}</ClassNameText>
+      {instances}
+      {mismatch}
+    </SpaceBetween>
+  );
+};
+
 const PageIdsCell = ({ item }: { item: SectionItem }): React.JSX.Element => <span>{item.PageIds.join(', ')}</span>;
+
+// Multi-instance annotation, rendered INSIDE the class cell rather than in a
+// column of its own. `InstanceCount` is how many separate records of this
+// section's Class extraction found in it, and it is worth screen space in
+// exactly one case:
+//   > 1        -> the section holds several distinct records that
+//                 classification did not split apart. A Badge (the same Badge
+//                 vocabulary the "Skipped" annotation uses) plus a hover Popover.
+//   1, 0, absent -> nothing at all. A column showed "1" on every row of a normal
+//                 document and cost width the table did not have (it wrapped its
+//                 own header to "Instanc/es" and pushed Actions off the panel).
+//                 It also distinguished "1" from "undetermined" — a diagnostic
+//                 distinction, still available on the API and in the Processing
+//                 Report, that no reader of this table was acting on.
+// The *warning* for the unflagged case is owned by the Status column (backend
+// raises a `extraction_multi_instance_detected` ProcessingIssue), so this stays
+// factual rather than alarming — a class configured for multiple instances is
+// working as intended.
+//
+// EXCEPT for the #753 case, where the count comes from the model's own answer to
+// "how many records are in these pages" and the extra records were NOT
+// extracted. "Each one was extracted as its own instance" would be flatly untrue
+// there, so the badge reads the section's own
+// `extraction_multi_instance_suspected` issue — the authoritative signal, already
+// on the row — rather than needing a new `InstanceSource` field plumbed through
+// the whole Section chain.
+const SUSPECTED_ISSUE_CODE = 'extraction_multi_instance_suspected';
+
+const MultiInstanceBadge = ({ item }: { item: SectionItem }): React.JSX.Element | null => {
+  const intl = useIntl();
+  const count = item.InstanceCount ?? 0;
+
+  if (count <= 1) {
+    return null;
+  }
+
+  const suspectedIssue = (item.ProcessingIssues ?? []).find((issue) => issue?.code === SUSPECTED_ISSUE_CODE);
+  const suspected = suspectedIssue !== undefined;
+  // #772: on a section Advanced extraction read in page-range shards, each shard
+  // counted only its own pages and the count is the largest of them, so the
+  // section holds AT LEAST that many. The issue's own message says "at least";
+  // the popover must not state the bound as an exact figure.
+  const atLeast = suspectedIssue?.lowerBound === true;
+  // #753: how many records extraction returned. "Only the first was extracted"
+  // is true only when that is 1; a section that returned 2 of 4 must say so. An
+  // issue recorded before the field existed has no count, and keeps the
+  // "only the first" wording it always had.
+  const extracted = suspectedIssue?.extractedCount;
+  const some = typeof extracted === 'number' && extracted > 1 && extracted < count;
+  const suspectedText = item.Class ? (
+    some ? (
+      <FormattedMessage
+        {...(atLeast ? messages.suspectedBodySomeAtLeast : messages.suspectedBodySome)}
+        values={{ count, extracted, className: item.Class }}
+      />
+    ) : (
+      <FormattedMessage {...(atLeast ? messages.suspectedBodyAtLeast : messages.suspectedBody)} values={{ count, className: item.Class }} />
+    )
+  ) : some ? (
+    <FormattedMessage
+      {...(atLeast ? messages.suspectedBodySomeAtLeastNoClass : messages.suspectedBodySomeNoClass)}
+      values={{ count, extracted }}
+    />
+  ) : (
+    <FormattedMessage {...(atLeast ? messages.suspectedBodyAtLeastNoClass : messages.suspectedBodyNoClass)} values={{ count }} />
+  );
+
+  return (
+    <Popover
+      dismissButton={false}
+      position="top"
+      size="medium"
+      triggerType="custom"
+      header={intl.formatMessage(suspected ? messages.suspectedHeader : messages.detectedHeader)}
+      content={
+        <SpaceBetween size="xs">
+          {suspected ? (
+            <Box variant="p">{suspectedText}</Box>
+          ) : (
+            <Box variant="p">
+              {item.Class ? (
+                <FormattedMessage {...messages.detectedBody} values={{ count, className: item.Class }} />
+              ) : (
+                <FormattedMessage {...messages.detectedBodyNoClass} values={{ count }} />
+              )}
+            </Box>
+          )}
+          <Box variant="small" color="text-body-secondary">
+            <FormattedMessage {...(suspected ? messages.suspectedHint : messages.detectedHint)} />
+          </Box>
+        </SpaceBetween>
+      }
+    >
+      <span style={{ cursor: 'pointer' }}>
+        <Badge color={suspected ? 'severity-medium' : 'blue'}>{count}</Badge>
+      </span>
+    </Popover>
+  );
+};
 
 // Confidence alerts cell showing only count
 const ConfidenceAlertsCell = ({
@@ -105,46 +573,113 @@ const ConfidenceAlertsCell = ({
   return <StatusIndicator type="warning">{alertCount}</StatusIndicator>;
 };
 
-const ActionsCell = ({
-  item,
-  pages,
-  documentItem,
-  mergedConfig,
-  isSectionCompleted,
-  isReviewerOnly,
-  isEditModeEnabled,
-  // Section navigation props
-  allSections = [],
-  currentSectionIndex = 0,
-  onNavigateToSection,
-  onViewerOpen,
-  onViewerClose,
-  isViewerOpen = false,
-}: {
-  item: SectionItem;
-  pages: PageItem[];
-  documentItem: DocumentItem | undefined;
-  mergedConfig: Record<string, unknown> | null | undefined;
-  isSectionCompleted: boolean;
-  isReviewerOnly: boolean;
-  isEditModeEnabled: boolean;
-  allSections?: SectionItem[];
-  currentSectionIndex?: number;
-  onNavigateToSection: (index: number) => void;
-  onViewerOpen: () => void;
-  onViewerClose: () => void;
-  isViewerOpen?: boolean;
-}) => {
+/**
+ * Required fields of this section's class that extraction left absent (#1527),
+ * as a count beside the low-confidence count, with the field names on hover. An
+ * absent field raises no confidence alert, so it is listed here instead.
+ */
+export const MissingRequiredFieldsCell = ({ item }: { item: SectionItem }): React.JSX.Element => {
+  const intl = useIntl();
+  const missing = getSectionMissingRequiredFields(item);
+  if (missing.length === 0) {
+    return <StatusIndicator type="success">0</StatusIndicator>;
+  }
+  return (
+    <Popover
+      dismissButton={false}
+      position="top"
+      size="medium"
+      triggerType="custom"
+      header={intl.formatMessage(messages.missingRequiredHeader)}
+      content={
+        <SpaceBetween size="xxs">
+          {missing.map((field) => (
+            // Paths are unique within a section, so the path is the key.
+            <Box key={field.attributeName || '(unnamed field)'} variant="code">
+              {field.attributeName || <FormattedMessage {...messages.missingRequiredUnnamed} />}
+            </Box>
+          ))}
+          <Box variant="small" color="text-body-secondary">
+            <FormattedMessage {...messages.missingRequiredBody} />
+          </Box>
+        </SpaceBetween>
+      }
+    >
+      <span style={{ cursor: 'pointer' }}>
+        <StatusIndicator type="warning">{missing.length}</StatusIndicator>
+      </span>
+    </Popover>
+  );
+};
+
+// Processing status cell: a worst-severity StatusIndicator over the section's
+// structured ProcessingIssues, wrapped in a hover Popover listing each issue's
+// message + root cause. Reuses the getSectionIssueStatus helper (mirrors the
+// hitl-status-renderer + confidence-alerts-utils conventions).
+const StatusCell = ({ item }: { item: SectionItem }): React.JSX.Element => {
+  const intl = useIntl();
+  const issues = item.ProcessingIssues || [];
+  const { type, label } = getSectionIssueStatus(item, intl);
+
+  const indicator = <StatusIndicator type={type}>{label}</StatusIndicator>;
+
+  if (issues.length === 0) {
+    return indicator;
+  }
+
+  return (
+    <Popover
+      dismissButton={false}
+      position="top"
+      size="large"
+      triggerType="custom"
+      header={intl.formatMessage(messages.issuesHeader)}
+      content={
+        <SpaceBetween size="s">
+          {issues.map((issue, idx) => (
+            <div key={`${issue.code ?? 'issue'}-${issue.message?.slice(0, 24) ?? idx}`}>
+              <Box variant="awsui-key-label">
+                <StatusIndicator
+                  type={
+                    (issue.severity || 'info').toLowerCase() === 'error'
+                      ? 'error'
+                      : (issue.severity || 'info').toLowerCase() === 'warning'
+                        ? 'warning'
+                        : 'info'
+                  }
+                >
+                  {issue.code ? issueCodeLabel(issue.code, intl) : issue.stage || intl.formatMessage(messages.issueFallback)}
+                </StatusIndicator>
+              </Box>
+              <Box variant="p">{issue.message}</Box>
+              {issue.rootCause && (
+                <Box variant="small" color="text-body-secondary">
+                  <FormattedMessage {...messages.rootCause} values={{ rootCause: issue.rootCause }} />
+                </Box>
+              )}
+            </div>
+          ))}
+        </SpaceBetween>
+      }
+    >
+      <span style={{ cursor: 'pointer' }}>{indicator}</span>
+    </Popover>
+  );
+};
+
+/**
+ * A section row's ⋮ menu: its data in the edit page's direct edit, on that section ("Edit
+ * Data" for a user who may edit, Admin, Author or Reviewer; "View Data" otherwise; the
+ * editor decides what is editable), and its data and baseline as JSON.
+ */
+const ActionsCell = ({ item, documentItem }: { item: SectionItem; documentItem: DocumentItem | undefined }) => {
+  const intl = useIntl();
   const [isDownloading, setIsDownloading] = React.useState(false);
   const { settings } = useSettingsContext();
-
-  // Disable View/Edit only if reviewer and no review owner (review not claimed)
-  // View Data should always be enabled, Edit Mode requires claimed review
-  const _hasReviewOwner = documentItem?.hitlReviewOwner || documentItem?.hitlReviewOwnerEmail;
-  const shouldDisableViewEdit = false; // View Data always enabled
-
-  // Check if baseline is available based on evaluation status
-  const isBaselineAvailable = documentItem?.evaluationStatus === 'BASELINE_AVAILABLE' || documentItem?.evaluationStatus === 'COMPLETED';
+  const { setErrorMessage } = useAppContext();
+  const { canWrite, canReview } = useUserRole();
+  const canEdit = canWrite || canReview;
+  const objectKey = (documentItem?.objectKey || documentItem?.ObjectKey || '') as string;
 
   // Construct baseline URI by replacing output bucket with evaluation baseline bucket
   const constructBaselineUri = (outputUri: string | undefined) => {
@@ -168,7 +703,7 @@ const ActionsCell = ({
       return null;
     }
 
-    const [, bucketName, objectKey] = match;
+    const [, bucketName, key] = match;
 
     // Verify this is actually the output bucket before replacing
     if (bucketName !== outputBucketName) {
@@ -176,7 +711,7 @@ const ActionsCell = ({
     }
 
     // Replace the output bucket with the baseline bucket (same object key)
-    const baselineUri = `s3://${baselineBucketName}/${objectKey}`;
+    const baselineUri = `s3://${baselineBucketName}/${key}`;
 
     logger.info(`Converted output URI to baseline URI:`);
     logger.info(`  Output: ${outputUri}`);
@@ -193,36 +728,41 @@ const ActionsCell = ({
   };
 
   // Download handler for both prediction and baseline data
-  const handleDownload = async (type: string) => {
+  const handleDownload = async (type: 'prediction' | 'baseline') => {
     setIsDownloading(true);
 
     try {
       const fileUri = type === 'baseline' ? constructBaselineUri(item.OutputJSONUri) : item.OutputJSONUri;
 
       if (!fileUri) {
-        alert('File URI not available');
+        setErrorMessage(intl.formatMessage(messages.downloadNoFileUri));
         return;
       }
 
       logger.info(`Downloading ${type} data from:`, fileUri);
 
-      // Fetch file contents using GraphQL
+      // Resolve a presigned GET URL and fetch the bytes directly from S3.
+      // Section result.json files can exceed Lambda's 6 MB synchronous
+      // response cap, so we must not proxy the content through the resolver.
       const response = await client.graphql({
-        query: getFileContents,
+        query: getFilePresignedUrl,
         variables: { s3Uri: fileUri },
       });
 
-      const result = response.data.getFileContents;
+      const result = response.data.getFilePresignedUrl;
 
-      if (result?.isBinary) {
-        alert('This file contains binary content that cannot be downloaded');
-        return;
+      if (!result?.presignedUrl) {
+        throw new UiError(messages.downloadNoUrl);
       }
 
-      const content = result?.content;
+      const s3Response = await fetch(result.presignedUrl);
+      if (!s3Response.ok) {
+        throw new UiError(messages.downloadFetchFailed, { status: String(s3Response.status), statusText: s3Response.statusText });
+      }
+      const content = await s3Response.text();
 
       // Create blob and download
-      const blob = new Blob([content as string], { type: 'application/json' });
+      const blob = new Blob([content], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
 
@@ -241,1238 +781,181 @@ const ActionsCell = ({
     } catch (error) {
       logger.error(`Error downloading ${type} data:`, error);
 
-      let errorMessage = `Failed to download ${type} data`;
+      // Which download failed picks the sentence; the failure is shown in the UI's language, and matched as raised.
+      const failure = getErrorMessage(error, intl);
+      let errorMessage = intl.formatMessage(type === 'baseline' ? messages.downloadBaselineFailed : messages.downloadPredictionFailed);
 
-      if (type === 'baseline' && (error as Error).message?.includes('not found')) {
-        errorMessage = 'Baseline data not found. The baseline may not have been set for this document yet.';
-      } else if ((error as Error).message) {
-        errorMessage = `Failed to download ${type} data: ${(error as Error).message}`;
+      if (type === 'baseline' && getErrorMessage(error).includes('not found')) {
+        errorMessage = intl.formatMessage(messages.downloadBaselineNotFound);
+      } else if (failure) {
+        errorMessage = intl.formatMessage(
+          type === 'baseline' ? messages.downloadBaselineFailedWithError : messages.downloadPredictionFailedWithError,
+          { error: failure },
+        );
       }
 
-      alert(errorMessage);
+      setErrorMessage(errorMessage);
     } finally {
       setIsDownloading(false);
     }
   };
 
-  // Build dropdown menu items
-  const downloadMenuItems: ButtonDropdownProps.ItemOrGroup[] = [
+  const items: ButtonDropdownProps.ItemOrGroup[] = [
     {
-      id: 'prediction',
-      text: 'Download Data',
-      iconName: 'download',
+      id: 'edit-data',
+      text: intl.formatMessage(canEdit ? messages.editData : messages.viewData),
+      href: documentEditHref(objectKey, { section: String(item.Id), from: 'document' }),
+      ...(canEdit ? { iconName: 'edit' as const } : {}),
+      disabled: !objectKey || !item.OutputJSONUri,
+      disabledReason: !item.OutputJSONUri ? intl.formatMessage(actionReasonMessages.sectionNoData) : undefined,
     },
+    { id: 'prediction', text: intl.formatMessage(messages.downloadData), iconName: 'download' },
+    ...(isBaselineAvailable(documentItem)
+      ? [{ id: 'baseline', text: intl.formatMessage(messages.downloadBaseline), iconName: 'download' as const }]
+      : []),
   ];
 
-  // Add baseline option if available
-  if (isBaselineAvailable) {
-    downloadMenuItems.push({
-      id: 'baseline',
-      text: 'Download Baseline',
-      iconName: 'download',
-    });
-  }
-
   return (
-    <SpaceBetween direction="horizontal" size="xs">
-      <FileViewer
-        fileUri={item.OutputJSONUri ?? ''}
-        fileType="json"
-        buttonText={isEditModeEnabled ? 'Edit Data' : 'View Data'}
-        sectionData={{ ...item, pages, documentItem, mergedConfig, isSectionCompleted, isReviewerOnly }}
-        onOpen={onViewerOpen}
-        onClose={onViewerClose}
-        disabled={shouldDisableViewEdit}
-        isReadOnly={!isEditModeEnabled}
-        allSections={allSections}
-        currentSectionIndex={currentSectionIndex}
-        onNavigateToSection={onNavigateToSection}
-        isExternallyOpen={isViewerOpen}
-      />
-      {!isViewerOpen && (
-        <ButtonDropdown
-          items={downloadMenuItems}
-          onItemClick={({ detail }) => handleDownload(detail.id)}
-          disabled={isDownloading}
-          loading={isDownloading}
-          variant="normal"
-          expandToViewport
-        >
-          Download
-        </ButtonDropdown>
-      )}
-    </SpaceBetween>
+    <ButtonDropdown
+      items={items}
+      variant="inline-icon"
+      expandToViewport
+      ariaLabel={intl.formatMessage(messages.actionsAriaLabel, { section: String(item.Id) })}
+      loading={isDownloading}
+      onItemClick={({ detail }) => {
+        if (detail.id === 'prediction' || detail.id === 'baseline') void handleDownload(detail.id);
+      }}
+    />
   );
 };
 
-// Editable cell components for edit mode (moved outside render)
-const EditableIdCell = ({
-  item,
-  validationErrors,
-  updateSectionId,
-}: {
-  item: SectionItem;
-  validationErrors: Record<string, string[]>;
-  updateSectionId: (oldId: string, newId: string) => void;
-}): React.JSX.Element => (
-  <FormField errorText={validationErrors[item.Id]?.find((err) => err.includes('Section ID'))}>
-    <Input
-      value={item.Id}
-      onChange={({ detail }) => updateSectionId(item.Id, detail.value)}
-      placeholder="e.g., section_1"
-      invalid={validationErrors[item.Id]?.some((err) => err.includes('Section ID'))}
-    />
-  </FormField>
-);
+/** The least width of the Status column, in pixels. */
+export const SECTION_STATUS_MIN_WIDTH = 140;
 
-const EditableClassCell = ({
-  item,
-  validationErrors,
-  updateSection,
-  getAvailableClasses,
-}: {
-  item: SectionItem;
-  validationErrors: Record<string, string[]>;
-  updateSection: (id: string, field: string, value: string) => void;
-  getAvailableClasses: () => { value: string; label: string }[];
-}): React.JSX.Element => (
-  <FormField errorText={validationErrors[item.Id]?.find((err) => err.includes('class'))}>
-    <Select
-      selectedOption={getAvailableClasses().find((option) => option.value === item.Class) || null}
-      onChange={({ detail }) => updateSection(item.Id, 'Class', detail.selectedOption.value ?? '')}
-      options={getAvailableClasses()}
-      placeholder="Select class/type"
-      invalid={validationErrors[item.Id]?.some((err) => err.includes('class'))}
-    />
-  </FormField>
-);
+/** The data columns a user may show or hide (⚙), in their order; each is named by its header's message. */
+const SECTION_COLUMNS = ['id', 'class', 'pageIds', 'confidenceAlerts', 'missingRequiredFields', 'status'] as const;
 
-const EditablePageIdsCell = ({
-  item,
-  validationErrors,
-  updateSection,
-}: {
-  item: SectionItem;
-  validationErrors: Record<string, string[]>;
-  updateSection: (id: string, field: string, value: number[]) => void;
-}): React.JSX.Element => {
-  // Store the raw input value separately from the parsed PageIds
-  const [inputValue, setInputValue] = React.useState(item.PageIds && item.PageIds.length > 0 ? item.PageIds.join(', ') : '');
-
-  // Update input value when item changes (e.g., when entering edit mode)
-  React.useEffect(() => {
-    setInputValue(item.PageIds && item.PageIds.length > 0 ? item.PageIds.join(', ') : '');
-  }, [item.PageIds]);
-
-  const parseAndUpdatePageIds = (value: string) => {
-    const trimmedValue = value.trim();
-
-    if (!trimmedValue) {
-      updateSection(item.Id, 'PageIds', []);
-      return;
-    }
-
-    // Parse comma-separated page IDs
-    const rawPageIds = trimmedValue
-      .split(/[,\s]+/) // Split on commas and/or whitespace
-      .map((id: string) => id.trim())
-      .filter((id: string) => id !== '');
-
-    const seenIds = new Set<number>();
-
-    const pageIds = rawPageIds
-      .map((rawId: string) => parseInt(rawId, 10))
-      .filter((parsed: number) => !Number.isNaN(parsed) && parsed > 0)
-      .filter((parsed: number) => {
-        if (seenIds.has(parsed)) {
-          return false;
-        }
-        seenIds.add(parsed);
-        return true;
-      });
-
-    updateSection(item.Id, 'PageIds', pageIds);
-  };
-
-  const handleInputChange = ({ detail }: { detail: { value: string } }) => {
-    // Only update the input value, don't parse yet
-    setInputValue(detail.value);
-  };
-
-  const handleBlur = () => {
-    // Parse and update PageIds when user finishes editing
-    parseAndUpdatePageIds(inputValue);
-  };
-
-  return (
-    <FormField
-      errorText={validationErrors[item.Id]?.find((err) => err.includes('Page') || err.includes('page'))}
-      description="Enter page numbers separated by commas (e.g., 1, 2, 3)"
-    >
-      <Textarea
-        value={inputValue}
-        onChange={handleInputChange}
-        onBlur={handleBlur}
-        placeholder="1, 2, 3"
-        {...({ autoComplete: 'off', spellCheck: false } as Record<string, unknown>)}
-        rows={1}
-        invalid={validationErrors[item.Id]?.some((err: string) => err.includes('Page') || err.includes('page'))}
-      />
-    </FormField>
-  );
+/**
+ * The sections table's columns, the ⋮ Actions column last. Their widths come from
+ * fillTableColumns (common/detail-table-columns): Actions fixed on the right, the data
+ * columns sharing the rest evenly, and Status never narrower than SECTION_STATUS_MIN_WIDTH.
+ */
+export const sectionColumnDefinitions = (
+  documentItem: DocumentItem | undefined,
+  mergedConfig: Record<string, unknown> | null | undefined,
+  classificationIndex: ClassificationIndex,
+  intl?: IntlShape,
+) => {
+  return [
+    {
+      id: 'id',
+      header: labelOf(columnMessages.id, intl),
+      cell: (item: SectionItem) => <IdCell item={item} />,
+      sortingField: 'Id',
+    },
+    {
+      id: 'class',
+      header: labelOf(columnMessages.class, intl),
+      cell: (item: SectionItem) => <ClassCell item={item} classificationIndex={classificationIndex} />,
+      sortingField: 'Class',
+    },
+    {
+      id: 'pageIds',
+      header: labelOf(columnMessages.pageIds, intl),
+      cell: (item: SectionItem) => <PageIdsCell item={item} />,
+    },
+    {
+      id: 'confidenceAlerts',
+      header: labelOf(columnMessages.confidenceAlerts, intl),
+      cell: (item: SectionItem) => <ConfidenceAlertsCell item={item} mergedConfig={mergedConfig} />,
+    },
+    {
+      id: 'missingRequiredFields',
+      header: labelOf(columnMessages.missingRequiredFields, intl),
+      cell: (item: SectionItem) => <MissingRequiredFieldsCell item={item} />,
+    },
+    {
+      id: 'status',
+      header: labelOf(columnMessages.status, intl),
+      cell: (item: SectionItem) => <StatusCell item={item} />,
+      // Room for the icon and the longest one-word status ("Degraded", "Incomplete"), which
+      // the even share of a six-column table split mid-word.
+      minWidth: SECTION_STATUS_MIN_WIDTH,
+    },
+    {
+      id: 'actions',
+      header: labelOf(columnMessages.actions, intl),
+      cell: (item: SectionItem) => <ActionsCell item={item} documentItem={documentItem} />,
+    },
+  ];
 };
 
-const EditableActionsCell = ({
-  item,
-  deleteSection,
-  pages,
+const SectionsPanel = ({
+  sections,
   documentItem,
   mergedConfig,
-  // Navigation props for edit mode
-  allSections = [],
-  currentSectionIndex = 0,
-  onNavigateToSection,
-  onViewerOpen,
-  onViewerClose,
-  isViewerOpen = false,
-}: {
-  item: SectionItem;
-  deleteSection: (id: string) => void;
-  pages: PageItem[];
-  documentItem: DocumentItem | undefined;
-  mergedConfig: Record<string, unknown> | null | undefined;
-  allSections?: SectionItem[];
-  currentSectionIndex?: number;
-  onNavigateToSection: (index: number) => void;
-  onViewerOpen: () => void;
-  onViewerClose: () => void;
-  isViewerOpen?: boolean;
-}) => {
-  return (
-    <SpaceBetween direction="horizontal" size="xs">
-      <FileViewer
-        fileUri={item.OutputJSONUri ?? ''}
-        fileType="json"
-        buttonText="Edit Data"
-        sectionData={{ ...item, pages, documentItem, mergedConfig, isSectionCompleted: false, isReviewerOnly: false }}
-        onOpen={onViewerOpen}
-        onClose={onViewerClose}
-        disabled={!item.OutputJSONUri}
-        isReadOnly={false}
-        allSections={allSections}
-        currentSectionIndex={currentSectionIndex}
-        onNavigateToSection={onNavigateToSection}
-        isExternallyOpen={isViewerOpen}
-      />
-      {!isViewerOpen && <Button variant="icon" iconName="remove" ariaLabel="Delete section" onClick={() => deleteSection(item.Id)} />}
-    </SpaceBetween>
-  );
-};
-
-// Column definitions - now a factory that takes navigation params
-const createColumnDefinitions = (
-  pages: PageItem[],
-  documentItem: DocumentItem | undefined,
-  mergedConfig: Record<string, unknown> | null | undefined,
-  isReviewerOnly: boolean,
-  isEditModeEnabled: boolean,
-  // Navigation params
-  allSections: SectionItem[],
-  openViewerSectionIndex: number | null,
-  setOpenViewerSectionIndex: (index: number | null) => void,
-  onNavigateToSection: (index: number) => void,
-) => {
-  // Get completed sections from documentItem
-  const completedSections = documentItem?.hitlSectionsCompleted || [];
-
-  return [
-    {
-      id: 'id',
-      header: 'Section ID',
-      cell: (item: SectionItem) => <IdCell item={item} />,
-      sortingField: 'Id',
-      minWidth: 160,
-      width: 160,
-      isResizable: true,
-    },
-    {
-      id: 'class',
-      header: 'Class/Type',
-      cell: (item: SectionItem) => <ClassCell item={item} />,
-      sortingField: 'Class',
-      minWidth: 200,
-      width: 200,
-      isResizable: true,
-    },
-    {
-      id: 'pageIds',
-      header: 'Page IDs',
-      cell: (item: SectionItem) => <PageIdsCell item={item} />,
-      minWidth: 120,
-      width: 120,
-      isResizable: true,
-    },
-    {
-      id: 'confidenceAlerts',
-      header: 'Low Confidence Fields',
-      cell: (item: SectionItem) => <ConfidenceAlertsCell item={item} mergedConfig={mergedConfig} />,
-      minWidth: 140,
-      width: 140,
-      isResizable: true,
-    },
-    {
-      id: 'actions',
-      header: 'Actions',
-      cell: (item: SectionItem) => {
-        // Find index of current item in allSections
-        const currentIndex = allSections?.findIndex((s: SectionItem) => s.Id === item.Id) ?? -1;
-        const isThisViewerOpen = openViewerSectionIndex === currentIndex;
-
-        return (
-          <ActionsCell
-            item={item}
-            pages={pages}
-            documentItem={documentItem}
-            mergedConfig={mergedConfig}
-            isSectionCompleted={completedSections.includes(item.Id)}
-            isReviewerOnly={isReviewerOnly}
-            isEditModeEnabled={isEditModeEnabled}
-            allSections={allSections}
-            currentSectionIndex={currentIndex}
-            onNavigateToSection={onNavigateToSection}
-            onViewerOpen={() => setOpenViewerSectionIndex(currentIndex)}
-            onViewerClose={() => setOpenViewerSectionIndex(null)}
-            isViewerOpen={isThisViewerOpen}
-          />
-        );
-      },
-      minWidth: 400,
-      width: 400,
-      isResizable: true,
-    },
-  ];
-};
-
-// Pattern-1 edit mode column definitions - data-only editing (read-only section structure)
-const createPattern1EditColumnDefinitions = (
-  pages: PageItem[],
-  documentItem: DocumentItem | undefined,
-  mergedConfig: Record<string, unknown> | null | undefined,
-  // Navigation params
-  allSections: SectionItem[],
-  openViewerSectionIndex: number | null,
-  setOpenViewerSectionIndex: (index: number | null) => void,
-  onNavigateToSection: (index: number) => void,
-) => {
-  // Get completed sections from documentItem
-  const completedSections = documentItem?.hitlSectionsCompleted || [];
-
-  return [
-    {
-      id: 'id',
-      header: 'Section ID',
-      cell: (item: SectionItem) => <IdCell item={item} />,
-      sortingField: 'Id',
-      minWidth: 160,
-      width: 160,
-      isResizable: true,
-    },
-    {
-      id: 'class',
-      header: 'Class/Type',
-      cell: (item: SectionItem) => <ClassCell item={item} />,
-      sortingField: 'Class',
-      minWidth: 200,
-      width: 200,
-      isResizable: true,
-    },
-    {
-      id: 'pageIds',
-      header: 'Page IDs',
-      cell: (item: SectionItem) => <PageIdsCell item={item} />,
-      minWidth: 120,
-      width: 120,
-      isResizable: true,
-    },
-    {
-      id: 'confidenceAlerts',
-      header: 'Low Confidence Fields',
-      cell: (item: SectionItem) => <ConfidenceAlertsCell item={item} mergedConfig={mergedConfig} />,
-      minWidth: 140,
-      width: 140,
-      isResizable: true,
-    },
-    {
-      id: 'actions',
-      header: 'Actions',
-      cell: (item: SectionItem) => {
-        // Find index of current item in allSections
-        const currentIndex = allSections?.findIndex((s: SectionItem) => s.Id === item.Id) ?? -1;
-        const isThisViewerOpen = openViewerSectionIndex === currentIndex;
-
-        return (
-          <SpaceBetween direction="horizontal" size="xs">
-            <FileViewer
-              fileUri={item.OutputJSONUri ?? ''}
-              fileType="json"
-              buttonText="Edit Data"
-              sectionData={{
-                ...item,
-                pages,
-                documentItem,
-                mergedConfig,
-                isSectionCompleted: completedSections.includes(item.Id),
-                isReviewerOnly: false,
-              }}
-              onOpen={() => setOpenViewerSectionIndex(currentIndex)}
-              onClose={() => setOpenViewerSectionIndex(null)}
-              disabled={!item.OutputJSONUri}
-              isReadOnly={false}
-              allSections={allSections}
-              currentSectionIndex={currentIndex}
-              onNavigateToSection={onNavigateToSection}
-              isExternallyOpen={isThisViewerOpen}
-            />
-          </SpaceBetween>
-        );
-      },
-      minWidth: 200,
-      width: 200,
-      isResizable: true,
-    },
-  ];
-};
-
-// Edit mode column definitions for Pattern-2/3 - expanded to use maximum available width
-const createEditColumnDefinitions = (
-  validationErrors: Record<string, string[]>,
-  updateSection: (id: string, field: string, value: unknown) => void,
-  updateSectionId: (oldId: string, newId: string) => void,
-  getAvailableClasses: () => { value: string; label: string }[],
-  deleteSection: (id: string) => void,
-  pages: PageItem[],
-  documentItem: DocumentItem | undefined,
-  mergedConfig: Record<string, unknown> | null | undefined,
-  // Navigation params
-  allSections: SectionItem[],
-  openViewerSectionIndex: number | null,
-  setOpenViewerSectionIndex: (index: number | null) => void,
-  onNavigateToSection: (index: number) => void,
-) => [
-  {
-    id: 'id',
-    header: 'Section ID',
-    cell: (item: SectionItem) => <EditableIdCell item={item} validationErrors={validationErrors} updateSectionId={updateSectionId} />,
-    minWidth: 160,
-    width: 300,
-    isResizable: true,
-  },
-  {
-    id: 'class',
-    header: 'Class/Type',
-    cell: (item: SectionItem) => (
-      <EditableClassCell
-        item={item}
-        validationErrors={validationErrors}
-        updateSection={updateSection}
-        getAvailableClasses={getAvailableClasses}
-      />
-    ),
-    minWidth: 200,
-    width: 400,
-    isResizable: true,
-  },
-  {
-    id: 'pageIds',
-    header: 'Page IDs',
-    cell: (item: SectionItem) => <EditablePageIdsCell item={item} validationErrors={validationErrors} updateSection={updateSection} />,
-    minWidth: 250,
-    width: 500,
-    isResizable: true,
-  },
-  {
-    id: 'actions',
-    header: 'Actions',
-    cell: (item: SectionItem) => {
-      // Find index of current item in allSections
-      const currentIndex = allSections?.findIndex((s: SectionItem) => s.Id === item.Id) ?? -1;
-      const isThisViewerOpen = openViewerSectionIndex === currentIndex;
-
-      return (
-        <EditableActionsCell
-          item={item}
-          deleteSection={deleteSection}
-          pages={pages}
-          documentItem={documentItem}
-          mergedConfig={mergedConfig}
-          allSections={allSections}
-          currentSectionIndex={currentIndex}
-          onNavigateToSection={onNavigateToSection}
-          onViewerOpen={() => setOpenViewerSectionIndex(currentIndex)}
-          onViewerClose={() => setOpenViewerSectionIndex(null)}
-          isViewerOpen={isThisViewerOpen}
-        />
-      );
-    },
-    minWidth: 300,
-    width: 350,
-    isResizable: true,
-  },
-];
-
-const SectionsPanel = ({ sections, pages = [], documentItem, mergedConfig, onDocumentUpdate }: SectionsPanelProps): React.JSX.Element => {
-  const [isEditMode, setIsEditMode] = useState(false);
-  const [editedSections, setEditedSections] = useState<SectionItem[]>([]);
-  const [validationErrors, setValidationErrors] = useState<Record<string, string[]>>({});
-  const [showConfirmModal, setShowConfirmModal] = useState(false);
-  const [showSkipAllModal, setShowSkipAllModal] = useState(false);
-  const [isProcessing, setIsProcessing] = useState(false);
-  const [isSkipping, setIsSkipping] = useState(false);
-  // Track which section's viewer is open for navigation
-  const [openViewerSectionIndex, setOpenViewerSectionIndex] = useState<number | null>(null);
-  const { mergedConfig: configuration } = useConfiguration();
-  const { settings: settings2 } = useSettingsContext();
-  const { isReviewerOnly, canWrite, canReview } = useUserRole();
-
-  // Check if current pattern is Pattern-1 (for data-only edit mode)
-  const isPattern1 = () => {
-    const pattern = settings2?.IDPPattern as string | undefined;
-    return pattern && pattern.toLowerCase().includes('pattern1');
-  };
-
-  // Check if document has pending HITL review
-  const hitlStatusLower = documentItem?.hitlStatus?.toLowerCase().replace(/\s+/g, '') || '';
-  const isHitlSkipped = hitlStatusLower === 'skipped' || hitlStatusLower === 'reviewskipped';
-  const isHitlCompleted = hitlStatusLower === 'completed' || hitlStatusLower === 'reviewcompleted';
-  const hasPendingHITL = documentItem?.hitlTriggered && !isHitlCompleted && !isHitlSkipped;
-  // Show skip button only if HITL pending and not already completed/skipped
-  const showSkipAllButton = canReview && hasPendingHITL;
-
-  // Log for debugging
-  logger.debug('HITL Status Check:', {
-    hitlStatus: documentItem?.hitlStatus,
-    hitlStatusLower,
-    isHitlSkipped,
-    isHitlCompleted,
-    hitlTriggered: documentItem?.hitlTriggered,
-    hasPendingHITL,
-    showSkipAllButton,
+  classificationIndex = EMPTY_CLASSIFICATION_INDEX,
+}: SectionsPanelProps): React.JSX.Element => {
+  const intl = useIntl();
+  // Sort sections by their starting page ID for consistent display order.
+  // During parallel Map state execution (Extraction/Assessment), events may arrive out
+  // of order — the DynamoDB Sections array order depends on which parallel Lambda
+  // finishes first. Sorting ensures stable visual ordering.
+  const tableItems = [...(sections || [])].sort((a, b) => {
+    const aMin = Math.min(...(a.PageIds || [Infinity]));
+    const bMin = Math.min(...(b.PageIds || [Infinity]));
+    return aMin - bMin;
   });
 
-  // Edit Mode should be disabled for reviewers until they click Start Review (claim the document)
-  const hasReviewOwner = !!(documentItem?.hitlReviewOwner || documentItem?.hitlReviewOwnerEmail);
-  const hitlTriggered = !!documentItem?.hitlTriggered;
-
-  // Check if document is currently processing (disable edit during reprocessing)
-  const processingStatuses = ['queued', 'running', 'processing', 'postprocessing', 'summarizing', 'evaluating'];
-  const docStatus = documentItem?.objectStatus?.toLowerCase() || '';
-  const isDocumentProcessing = processingStatuses.includes(docStatus);
-
-  // Disable edit mode if:
-  // - User has no write or review permissions (Viewer role), OR
-  // - REVIEWER only: HITL triggered but not claimed, document processing, or HITL completed/skipped
-  // Admins and Authors can always edit
-  const isEditModeDisabled =
-    (!canWrite && !canReview) ||
-    (isReviewerOnly && ((hitlTriggered && !hasReviewOwner) || isDocumentProcessing || isHitlCompleted || isHitlSkipped));
-
-  logger.debug('Edit Mode Check:', { isReviewerOnly, isEditModeDisabled, isHitlCompleted, isHitlSkipped });
-
-  // Auto-exit edit mode for reviewers when document starts processing or HITL is completed/skipped
-  useEffect(() => {
-    if (isReviewerOnly && isEditMode && (isDocumentProcessing || isHitlCompleted || isHitlSkipped)) {
-      logger.info('Auto-exiting edit mode due to status change');
-      setIsEditMode(false);
-    }
-  }, [isReviewerOnly, isDocumentProcessing, isHitlCompleted, isHitlSkipped, isEditMode]);
-
-  // Handle skip all sections review (Admin only)
-  const handleSkipAllSections = async () => {
-    setIsSkipping(true);
-    setShowSkipAllModal(false);
-
-    try {
-      const objectKey = documentItem?.objectKey || documentItem?.ObjectKey;
-      if (!objectKey) {
-        throw new Error('Document object key is missing');
-      }
-
-      const result = await client.graphql({
-        query: skipAllSectionsReview,
-        variables: { objectKey },
-      });
-
-      logger.info('All sections review skipped successfully', result);
-
-      // Update document state immediately with mutation response
-      const updatedData = result.data.skipAllSectionsReview;
-      if (updatedData && onDocumentUpdate) {
-        // Parse HITLReviewHistory from AWSJSON using typed parser
-        const reviewHistory = parseHITLReviewHistory(updatedData.HITLReviewHistory as string);
-
-        onDocumentUpdate((prev) => {
-          const newState = {
-            ...prev,
-            objectStatus: updatedData.ObjectStatus ?? prev.objectStatus,
-            hitlStatus: updatedData.HITLStatus ?? prev.hitlStatus,
-            hitlTriggered: updatedData.HITLTriggered ?? prev.hitlTriggered,
-            hitlCompleted: updatedData.HITLCompleted ?? true,
-            hitlSectionsPending: updatedData.HITLSectionsPending ?? [],
-            hitlSectionsCompleted: updatedData.HITLSectionsCompleted ?? prev.hitlSectionsCompleted,
-            hitlSectionsSkipped: updatedData.HITLSectionsSkipped ?? [],
-            hitlReviewOwner: updatedData.HITLReviewOwner || prev.hitlReviewOwner,
-            hitlReviewOwnerEmail: updatedData.HITLReviewOwnerEmail || prev.hitlReviewOwnerEmail,
-            hitlReviewHistory: reviewHistory ?? prev.hitlReviewHistory,
-          };
-          logger.info('Skip All Reviews - Updated document state:', {
-            hitlStatus: newState.hitlStatus,
-            hitlCompleted: newState.hitlCompleted,
-          });
-          return newState;
-        });
-      }
-    } catch (error) {
-      logger.error('Failed to skip all sections review:', error);
-      alert(`Failed to skip all sections: ${(error as Error).message || 'Unknown error'}`);
-    } finally {
-      setIsSkipping(false);
-    }
-  };
-
-  // Initialize edited sections when entering edit mode
-  useEffect(() => {
-    if (isEditMode && sections) {
-      const sectionsWithEditableFormat = sections.map((section) => ({
-        ...section, // Copy all properties including OutputJSONUri
-        Id: section.Id,
-        Class: section.Class,
-        PageIds: section.PageIds ? [...section.PageIds] : [],
-        OriginalId: section.Id,
-        isModified: false,
-        isNew: false,
-      }));
-      setEditedSections(sectionsWithEditableFormat);
-    }
-  }, [isEditMode, sections]);
-
-  // Get available classes from configuration
-  const getAvailableClasses = () => {
-    if (!configuration?.classes) return [];
-    return (configuration.classes as Record<string, unknown>[])
-      .map((cls: Record<string, unknown>) => {
-        // Support both JSON Schema and legacy formats
-        // JSON Schema: $id or x-aws-idp-document-type
-        // Legacy: name
-        const className = String(cls.$id || cls['x-aws-idp-document-type'] || cls.name || '');
-
-        return {
-          label: className,
-          value: className,
-        };
-      })
-      .filter((option) => option.value); // Remove any undefined entries
-  };
-
-  // Generate next sequential section ID
-  const getNextSectionId = () => {
-    const allSections = [...(sections || []), ...editedSections];
-
-    // Extract all numeric values from existing section IDs
-    const sectionNumbers = allSections
-      .map((section) => {
-        // Handle both formats: simple numbers ("1", "2") and prefixed ("section_1", "section_2")
-        const simpleMatch = section.Id.match(/^\d+$/);
-        const prefixedMatch = section.Id.match(/^section_(\d+)$/);
-
-        if (simpleMatch) {
-          return parseInt(section.Id, 10);
-        }
-        if (prefixedMatch) {
-          return parseInt(prefixedMatch[1], 10);
-        }
-        return null;
-      })
-      .filter((num): num is number => num !== null && !Number.isNaN(num));
-
-    // Determine the format to use based on existing sections
-    const hasSimpleFormat = allSections.some((section) => /^\d+$/.test(section.Id));
-    const hasPrefixedFormat = allSections.some((section) => /^section_\d+$/.test(section.Id));
-
-    // Get the next number
-    const maxNumber = sectionNumbers.length > 0 ? Math.max(...sectionNumbers) : 0;
-    const nextNumber = maxNumber + 1;
-
-    // Use existing format or default to simple format
-    if (hasSimpleFormat && !hasPrefixedFormat) {
-      return nextNumber.toString();
-    }
-    return `section_${nextNumber}`;
-  };
-
-  // Validate page ID overlaps and section ID uniqueness
-  const validateSections = (sectionsToValidate: SectionItem[]): boolean => {
-    const errors: Record<string, string[]> = {};
-    const pageIdMap = new Map();
-    const sectionIdMap = new Map();
-
-    // Get available page IDs from the document
-    const availablePageIds = pages ? pages.map((page) => page.Id) : [];
-    const maxPageId = availablePageIds.length > 0 ? Math.max(...availablePageIds) : 0;
-
-    sectionsToValidate.forEach((section) => {
-      const sectionErrors = [];
-
-      // Check for empty or invalid section ID
-      if (!section.Id || !section.Id.trim()) {
-        sectionErrors.push('Section ID cannot be empty');
-      } else if (sectionIdMap.has(section.Id)) {
-        sectionErrors.push(`Section ID '${section.Id}' is already used by another section`);
-      } else {
-        sectionIdMap.set(section.Id, true);
-      }
-
-      // Check for empty page IDs
-      if (!section.PageIds || section.PageIds.length === 0) {
-        sectionErrors.push('Section must have at least one valid page ID');
-      } else {
-        // Check each page ID for validity
-        const invalidPageIds: number[] = [];
-        const nonExistentPageIds: number[] = [];
-
-        section.PageIds.forEach((pageId) => {
-          // Check if page ID is valid (should be handled by parsing, but double-check)
-          // Note: BDA (Pattern-1) uses 0-based page indices, so we allow pageId >= 0
-          if (!Number.isInteger(pageId) || pageId < 0) {
-            invalidPageIds.push(pageId);
-          } else if (!availablePageIds.includes(pageId)) {
-            // Check if page exists in document
-            nonExistentPageIds.push(pageId);
-          } else if (pageIdMap.has(pageId)) {
-            // Check for overlaps with other sections
-            const conflictSection = pageIdMap.get(pageId);
-            sectionErrors.push(`Page ${pageId} is already assigned to section ${conflictSection}`);
-          } else {
-            pageIdMap.set(pageId, section.Id);
-          }
-        });
-
-        // Add specific error messages for invalid page IDs
-        if (invalidPageIds.length > 0) {
-          sectionErrors.push(`Invalid page IDs: ${invalidPageIds.join(', ')} (must be non-negative integers)`);
-        }
-
-        if (nonExistentPageIds.length > 0) {
-          const minPageId = availablePageIds.length > 0 ? Math.min(...availablePageIds) : 0;
-          sectionErrors.push(
-            `Page IDs ${nonExistentPageIds.join(', ')} do not exist in this document (available: ${minPageId}-${maxPageId})`,
-          );
-        }
-      }
-
-      if (sectionErrors.length > 0) {
-        errors[section.Id] = sectionErrors;
-      }
-    });
-
-    setValidationErrors(errors);
-    return Object.keys(errors).length === 0;
-  };
-
-  // Handle section modifications
-  const updateSection = (sectionId: string, field: string, value: unknown): void => {
-    const updatedSections = editedSections.map((section) => {
-      if (section.Id === sectionId) {
-        const updated = {
-          ...section,
-          [field]: value,
-          isModified: true,
-        };
-        return updated;
-      }
-      return section;
-    });
-
-    setEditedSections(updatedSections);
-
-    // Re-validate after changes
-    setTimeout(() => validateSections(updatedSections), 0);
-  };
-
-  // Handle section ID updates
-  const updateSectionId = (oldId: string, newId: string): void => {
-    const updatedSections = editedSections.map((section) => {
-      if (section.Id === oldId) {
-        return {
-          ...section,
-          Id: newId.trim(),
-          isModified: true,
-        };
-      }
-      return section;
-    });
-
-    setEditedSections(updatedSections);
-
-    // Update validation errors - move errors from old ID to new ID
-    const updatedErrors = { ...validationErrors };
-    if (updatedErrors[oldId]) {
-      updatedErrors[newId.trim()] = updatedErrors[oldId];
-      delete updatedErrors[oldId];
-      setValidationErrors(updatedErrors);
-    }
-
-    // Re-validate after changes
-    setTimeout(() => validateSections(updatedSections), 0);
-  };
-
-  // Add new section
-  const addSection = () => {
-    const newId = getNextSectionId();
-    const newSection: SectionItem = {
-      Id: newId,
-      Class: '',
-      PageIds: [] as number[],
-      OriginalId: null,
-      isModified: false,
-      isNew: true,
-    };
-
-    const updatedSections = [...editedSections, newSection];
-    setEditedSections(updatedSections);
-  };
-
-  // Delete section
-  const deleteSection = (sectionId: string): void => {
-    const updatedSections = editedSections.filter((section) => section.Id !== sectionId);
-    setEditedSections(updatedSections);
-
-    // Remove validation errors for deleted section
-    const updatedErrors = { ...validationErrors };
-    delete updatedErrors[sectionId];
-    setValidationErrors(updatedErrors);
-
-    // Re-validate remaining sections
-    setTimeout(() => validateSections(updatedSections), 0);
-  };
-
-  // Sort sections by starting page ID
-  const sortSectionsByPageId = (sectionsToSort: SectionItem[]) => {
-    return [...sectionsToSort].sort((a, b) => {
-      const aMin = Math.min(...(a.PageIds || [Infinity]));
-      const bMin = Math.min(...(b.PageIds || [Infinity]));
-      return aMin - bMin;
-    });
-  };
-
-  // Check if a section has actually been modified
-  const hasActualChanges = (section: SectionItem, originalSections: SectionItem[] | undefined) => {
-    // If it's a new section, it's always a change
-    if (section.isNew) {
-      return true;
-    }
-
-    // Find the original section
-    const originalSection = originalSections?.find((orig: SectionItem) => orig.Id === section.OriginalId);
-    if (!originalSection) {
-      // If we can't find the original, treat as modified (shouldn't happen)
-      return true;
-    }
-
-    // Check for changes in classification
-    if (section.Class !== originalSection.Class) {
-      return true;
-    }
-
-    // Check for changes in page IDs (deep comparison)
-    const originalPageIds = [...(originalSection.PageIds || [])].sort();
-    const currentPageIds = [...(section.PageIds || [])].sort();
-
-    if (originalPageIds.length !== currentPageIds.length) {
-      return true;
-    }
-
-    for (let i = 0; i < originalPageIds.length; i += 1) {
-      if (originalPageIds[i] !== currentPageIds[i]) {
-        return true;
-      }
-    }
-
-    // Check for section ID changes
-    if (section.Id !== section.OriginalId) {
-      return true;
-    }
-
-    return false;
-  };
-
-  // Handle Edit Sections button click
-  // For Pattern-1: enters "data-only" edit mode (can edit data but not section structure)
-  // For Pattern-2/3: enters full edit mode (can edit data, section structure, add/delete sections)
-  const handleEditSectionsClick = () => {
-    setIsEditMode(true);
-  };
-
-  // Handle save changes
-  const handleSaveChanges = async () => {
-    if (!validateSections(editedSections)) {
-      return;
-    }
-
-    setShowConfirmModal(true);
-  };
-
-  // Confirm and process changes
-  const confirmSaveChanges = async () => {
-    setIsProcessing(true);
-    setShowConfirmModal(false);
-
-    try {
-      // Try different possible property names for the object key
-      const objectKey =
-        documentItem?.ObjectKey ||
-        documentItem?.objectKey ||
-        documentItem?.key ||
-        documentItem?.Key ||
-        documentItem?.id ||
-        documentItem?.Id;
-
-      if (!objectKey) {
-        const availableProps = documentItem ? Object.keys(documentItem).join(', ') : 'none';
-        throw new Error(`Document object key is missing. Available properties: ${availableProps}`);
-      }
-
-      // Filter to only include sections that have actually changed
-      const actuallyModifiedSections = editedSections.filter((section) => hasActualChanges(section, sections));
-
-      // Sort modified sections by starting page ID
-      const sortedModifiedSections = sortSectionsByPageId(actuallyModifiedSections);
-
-      // Create payload for actually modified sections only
-      const modifiedSections = sortedModifiedSections.map((section) => ({
-        sectionId: section.Id,
-        classification: section.Class,
-        pageIds: section.PageIds,
-        isNew: section.isNew,
-        isDeleted: false,
-      }));
-
-      // Find deleted sections
-      const deletedSectionIds =
-        sections
-          ?.filter((original) => !editedSections.find((edited) => edited.OriginalId === original.Id))
-          ?.map((section) => ({
-            sectionId: section.Id,
-            classification: section.Class,
-            pageIds: section.PageIds,
-            isNew: false,
-            isDeleted: true,
-          })) || [];
-
-      const allChanges = [...modifiedSections, ...deletedSectionIds];
-
-      // Log the changes for debugging
-      console.log(`Processing ${allChanges.length} actual changes out of ${editedSections.length} total sections`);
-      console.log('Modified sections:', modifiedSections);
-      console.log('Deleted sections:', deletedSectionIds);
-
-      // Call the GraphQL API with timeout
-      const result = await Promise.race([
-        client.graphql({
-          query: processChanges,
-          variables: {
-            objectKey,
-            modifiedSections: allChanges,
-          },
-        }),
-        new Promise<never>((_, reject) => {
-          setTimeout(() => reject(new Error('Request timed out after 30 seconds')), 30000);
-        }),
-      ]);
-
-      const response = result.data.processChanges;
-
-      if (!response?.success) {
-        throw new Error((response?.message as string) || 'Failed to process changes - no response received');
-      }
-
-      // Update document state with new HITL status (review completed via Save and Reprocess)
-      if (onDocumentUpdate) {
-        onDocumentUpdate((prev) => ({
-          ...prev,
-          hitlStatus: 'Review Completed',
-          hitlCompleted: true,
-          objectStatus: 'QUEUED',
-        }));
-      }
-
-      // Exit edit mode
-      setIsEditMode(false);
-      setEditedSections([]);
-      setValidationErrors({});
-
-      alert('Section changes submitted!');
-    } catch (error) {
-      // Handle different types of errors
-      let errorMessage = 'Failed to process changes';
-      const err = error as { message?: string; errors?: { message?: string }[]; data?: { processChanges?: { message?: string } } };
-
-      if (err?.message) {
-        errorMessage = err.message;
-      } else if (err?.errors && err.errors.length > 0) {
-        errorMessage = err.errors[0].message || 'GraphQL error occurred';
-      } else if (typeof error === 'string') {
-        errorMessage = error;
-      } else if (err?.data?.processChanges?.message) {
-        errorMessage = err.data.processChanges.message;
-      }
-
-      alert(`Error processing changes: ${errorMessage}`);
-    } finally {
-      setIsProcessing(false);
-    }
-  };
-
-  // Cancel edit mode
-  const cancelEdit = () => {
-    setIsEditMode(false);
-    setEditedSections([]);
-    setValidationErrors({});
-  };
-
-  // Handle section navigation - just update the open section index
-  // The FileViewer will close current viewer and open the new one based on the new index
-  const handleNavigateToSection = (newIndex: number): void => {
-    logger.info('Section navigation requested:', { from: openViewerSectionIndex, to: newIndex });
-    // Update the open viewer index - this triggers the FileViewer to close and re-open with new section
-    setOpenViewerSectionIndex(newIndex);
-  };
-
-  // Get all sections for navigation (use current view - edited or original)
-  const allSectionsForNav = isEditMode ? editedSections : sections || [];
-
-  // Determine which columns and data to use
-  // Pattern-1: uses data-only edit mode (no section structure editing)
-  // Pattern-2/3: uses full edit mode with section structure editing
-  const columnDefinitions = isEditMode
-    ? isPattern1()
-      ? createPattern1EditColumnDefinitions(
-          pages,
-          documentItem,
-          mergedConfig,
-          // Navigation params for edit mode
-          allSectionsForNav,
-          openViewerSectionIndex,
-          setOpenViewerSectionIndex,
-          handleNavigateToSection,
-        )
-      : createEditColumnDefinitions(
-          validationErrors,
-          updateSection,
-          updateSectionId,
-          getAvailableClasses,
-          deleteSection,
-          pages,
-          documentItem,
-          mergedConfig,
-          // Navigation params for edit mode
-          allSectionsForNav,
-          openViewerSectionIndex,
-          setOpenViewerSectionIndex,
-          handleNavigateToSection,
-        )
-    : createColumnDefinitions(
-        pages,
-        documentItem,
-        mergedConfig,
-        isReviewerOnly,
-        isEditMode,
-        // Navigation params
-        allSectionsForNav,
-        openViewerSectionIndex,
-        setOpenViewerSectionIndex,
-        handleNavigateToSection,
-      );
-
-  const tableItems = isEditMode ? editedSections : sections || [];
-
-  // Check if there are any validation errors
-  const hasValidationErrors = Object.keys(validationErrors).length > 0;
+  // Sorting via the design system's own collection hook rather than a hand-rolled
+  // sort: it honours BOTH `sortingField` and `sortingComparator` columns and owns
+  // the direction, so every column that declares a sort works. Starts unsorted,
+  // so the default view keeps its existing order.
+  const { items: sortedItems, collectionProps } = useLocaleCollection(tableItems, { sorting: {} });
+  const columnOptions = SECTION_COLUMNS.map((id) => ({ id, label: intl.formatMessage(columnMessages[id]) }));
+  const { preferences, setPreferences, visibleColumns } = useColumnPreferences('document-sections-columns', columnOptions);
 
   return (
-    <SpaceBetween size="l">
-      <Container
-        header={
-          <Header
-            variant="h2"
-            actions={
-              <SpaceBetween direction="horizontal" size="xs">
-                {!isEditMode ? (
-                  <>
-                    {showSkipAllButton && (
-                      <Button variant="normal" onClick={() => setShowSkipAllModal(true)} disabled={isSkipping} loading={isSkipping}>
-                        Skip All Reviews
-                      </Button>
-                    )}
-                    <Button variant="primary" iconName="edit" onClick={handleEditSectionsClick} disabled={isEditModeDisabled}>
-                      Edit Mode
-                    </Button>
-                  </>
-                ) : (
-                  <>
-                    <Button variant="link" onClick={cancelEdit} disabled={isProcessing}>
-                      Cancel
-                    </Button>
-                    {/* Hide Add Section button for Pattern-1 (section structure managed by BDA) */}
-                    {!isPattern1() && (
-                      <Button iconName="add-plus" onClick={addSection} disabled={isProcessing}>
-                        Add Section
-                      </Button>
-                    )}
-                    <Button
-                      variant="primary"
-                      iconName="external"
-                      onClick={handleSaveChanges}
-                      disabled={(hasValidationErrors && !isPattern1()) || isProcessing}
-                      loading={isProcessing}
-                    >
-                      {isPattern1() ? 'Save and Reprocess' : 'Process Changes'}
-                    </Button>
-                  </>
-                )}
-              </SpaceBetween>
-            }
-          >
-            Document Sections
-          </Header>
-        }
-      >
-        {hasValidationErrors && (
-          <Alert type="error" header="Validation Errors">
-            Please fix the following errors before saving:
-            <ul>
-              {Object.entries(validationErrors).map(([sectionId, errors]) => (
-                <li key={sectionId}>
-                  <strong>Section {sectionId}:</strong>
-                  <ul>
-                    {errors.map((error) => (
-                      <li key={`${sectionId}-error-${error.slice(0, 50)}`}>{error}</li>
-                    ))}
-                  </ul>
-                </li>
-              ))}
-            </ul>
-          </Alert>
-        )}
-
-        <div style={{ overflowX: 'auto', position: 'relative' }}>
-          <Table
-            columnDefinitions={columnDefinitions}
-            items={tableItems}
-            sortingDisabled
-            variant="embedded"
-            resizableColumns
-            stickyHeader={false}
-            empty={
-              <Box textAlign="center" color="inherit">
-                <b>No sections</b>
-                <Box padding={{ bottom: 's' }} variant="p" color="inherit">
-                  {isEditMode ? "Click 'Add Section' to create a new section." : 'This document has no sections.'}
-                </Box>
+    <Container
+      header={
+        <Header variant="h2">
+          <FormattedMessage {...messages.title} />
+        </Header>
+      }
+    >
+      <div style={{ overflowX: 'auto', position: 'relative' }}>
+        <Table
+          columnDefinitions={fillTableColumns(
+            sectionColumnDefinitions(documentItem, mergedConfig, classificationIndex, intl),
+            visibleColumns,
+          )}
+          visibleColumns={visibleColumns}
+          preferences={
+            <ColumnPreferences
+              title={intl.formatMessage(messages.title)}
+              options={columnOptions}
+              preferences={preferences}
+              setPreferences={setPreferences}
+            />
+          }
+          items={sortedItems}
+          {...collectionProps}
+          variant="embedded"
+          stickyHeader={false}
+          empty={
+            <Box textAlign="center" color="inherit">
+              <b>
+                <FormattedMessage {...messages.emptyTitle} />
+              </b>
+              <Box padding={{ bottom: 's' }} variant="p" color="inherit">
+                <FormattedMessage {...messages.emptyBody} />
               </Box>
-            }
-            wrapLines
-          />
-        </div>
-      </Container>
-
-      {/* Confirmation Modal */}
-      <Modal
-        onDismiss={() => setShowConfirmModal(false)}
-        visible={showConfirmModal}
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setShowConfirmModal(false)}>
-                Cancel
-              </Button>
-              <Button variant="primary" onClick={confirmSaveChanges}>
-                Confirm & Process
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-        header="Confirm Reprocessing"
-      >
-        <SpaceBetween size="s">
-          {(() => {
-            // Calculate changes to determine modal content
-            const actuallyModifiedSections = editedSections.filter((section) => hasActualChanges(section, sections));
-            const deletedSectionIds =
-              sections?.filter((original) => !editedSections.find((edited) => edited.OriginalId === original.Id)) || [];
-            const hasStructuralChanges = actuallyModifiedSections.length > 0 || deletedSectionIds.length > 0;
-
-            if (hasStructuralChanges) {
-              return (
-                <>
-                  <Box>You are about to save changes to document sections and trigger selective reprocessing. This will:</Box>
-                  <ul>
-                    <li>Update section classifications and page assignments</li>
-                    <li>Remove extraction data for modified sections</li>
-                    <li>Reprocess only the changed sections (skipping OCR and classification steps)</li>
-                  </ul>
-                </>
-              );
-            }
-            return (
-              <>
-                <Box>
-                  No section structure changes detected. This will trigger <strong>evaluation and summarization</strong> reprocessing.
-                </Box>
-                <Box>Use this when you have edited extraction data (predictions or baseline) and want to:</Box>
-                <ul>
-                  <li>Re-run evaluation to compare predictions against baseline</li>
-                  <li>Update the document summary report</li>
-                </ul>
-                <Alert type="info">
-                  {isPattern1()
-                    ? 'BDA (Bedrock Data Automation) processing will be automatically skipped since existing data is preserved.'
-                    : 'OCR, Classification, Extraction, and Assessment steps will be automatically skipped since existing data is preserved.'}
-                </Alert>
-              </>
-            );
-          })()}
-        </SpaceBetween>
-      </Modal>
-
-      {/* Skip All Sections Review Modal (Admin only) */}
-      <Modal
-        onDismiss={() => setShowSkipAllModal(false)}
-        visible={showSkipAllModal}
-        footer={
-          <Box float="right">
-            <SpaceBetween direction="horizontal" size="xs">
-              <Button variant="link" onClick={() => setShowSkipAllModal(false)}>
-                Cancel
-              </Button>
-              <Button variant="primary" onClick={handleSkipAllSections}>
-                Skip All Reviews
-              </Button>
-            </SpaceBetween>
-          </Box>
-        }
-        header="Skip All Section Reviews"
-      >
-        <SpaceBetween size="s">
-          <Alert type="warning">This action will skip all pending section reviews and continue the document processing workflow.</Alert>
-          <Box>Skipping review will:</Box>
-          <ul>
-            <li>Mark all pending sections as review skipped without human verification</li>
-            <li>Record this action in the review history</li>
-          </ul>
-          <Box>Are you sure you want to skip all section reviews?</Box>
-        </SpaceBetween>
-      </Modal>
-    </SpaceBetween>
+            </Box>
+          }
+          wrapLines
+        />
+      </div>
+    </Container>
   );
 };
 

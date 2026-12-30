@@ -19,15 +19,31 @@ Item Type Mapping (from PK prefix):
 - testset# → ItemType = "testset"
 - list#    → skip (shard index entries, not needed in GSI)
 - agent#   → skip (agent job entries)
+
+The custom resource (``handler``, ``BackfillCustomResourceG2``) follows the
+custom-resource contract (``idp_common.cfn.custom_resource``). A Delete removes
+nothing in any stack status: the attributes it backfilled belong to the table's
+rows. Its Create is adopt-or-create: the backfill keeps no completion marker of its
+own, so the trigger now names each execution after the ``BackfillVersion`` it ran
+(``backfill-v<version>-<time>``), and a Create (no previous properties, such as
+the same resource under a new logical id) whose version already has a succeeded or
+running execution skips the run. Executions started by earlier releases carry no
+version in their name, so the first Create after such an upgrade still runs the
+backfill once; the backfill itself is idempotent.
 """
 
 import json
 import logging
 import os
+import re
 import time
 
 import boto3
 from botocore.exceptions import ClientError
+from review_statuses import normalize_hitl_status
+
+from idp_common.cfn import custom_resource
+from idp_common.utils.log_sanitizer import sanitize_event_for_logging
 
 logger = logging.getLogger()
 logger.setLevel(os.environ.get("LOG_LEVEL", "INFO"))
@@ -37,14 +53,6 @@ PK_PREFIX_TO_ITEM_TYPE = {
     "doc#": "document",
     "testrun#": "testrun",
     "testset#": "testset",
-}
-
-# HITL statuses that indicate review is complete (not pending)
-HITL_COMPLETED_STATUSES = {
-    "completed",
-    "reviewcompleted",
-    "skipped",
-    "reviewskipped",
 }
 
 # Safety margin before Lambda timeout (60 seconds)
@@ -107,12 +115,14 @@ def lambda_handler(event, context):
         "Segment": segment,
         "TotalSegments": total_segments,
         # Fetch attributes needed for ItemType, HITL status, and ConfidenceAlertCount backfill
-        "ProjectionExpression": "PK, SK, #it, HITLTriggered, HITLCompleted, HITLStatus, HITLPendingReview, InitialEventTime, ConfidenceAlertCount, Sections",
+        "ProjectionExpression": "PK, SK, #it, HITLTriggered, HITLCompleted, HITLStatus, HITLPendingReview, InitialEventTime, ConfidenceAlertCount, Sections, SubmissionSource, TestSetId",
         "ExpressionAttributeNames": {"#it": "ItemType"},
     }
 
     if exclusive_start_key:
         scan_kwargs["ExclusiveStartKey"] = exclusive_start_key
+
+    run_exists = _test_run_verifier(table)
 
     while True:
         # Check if we're approaching Lambda timeout
@@ -147,7 +157,7 @@ def lambda_handler(event, context):
             pk = item.get("PK", "")
             
             # Determine what updates are needed
-            updates = _determine_updates(item, pk)
+            updates = _determine_updates(item, pk, run_exists, sk=item.get("SK"))
             
             if not updates:
                 stats["skipped"] += 1
@@ -182,11 +192,97 @@ def lambda_handler(event, context):
     return stats
 
 
-def _determine_updates(item, pk):
+#: ``SubmissionSource`` on a document the Test Studio copier submitted; the value
+#: ``idp_common.testrun_documents`` defines, restated because this handler carries
+#: no ``idp_common`` layer (a test pins the two together).
+SUBMISSION_SOURCE_TEST_STUDIO = "test-studio"
+
+_TEST_RUN_KEY_RE = re.compile(r"^doc#([^/]+-\d{8}-\d{6})/")
+
+
+def _looks_like_test_run_document(pk, item, run_exists=None):
+    """True when this document item was submitted by a test run.
+
+    A TestSetId, or a SubmissionSource of ``test-studio``, is definitive when
+    present: the same markers ``idp_common.testrun_documents.has_test_run_marker``
+    reads, so a row is retyped exactly when the document APIs treat it as a test-run
+    document. Another source (the PII anonymizer's redacted copies) is production
+    work and is not retyped. For documents stored
+    before those were recorded, the only signal is key shape
+    ("<testSetId>-<YYYYMMDD>-<HHMMSS>/", written by the test file copier) — and a
+    real upload can share it, since nothing stops a customer from organising a
+    bucket into timestamped folders. Retyping one hides it from the Document List
+    entirely, which is worse than leaving a legacy test document visible there, so
+    the shape alone is not enough: ``run_exists`` must confirm the prefix names an
+    actual test run. Without a verifier the document is left as it is.
+    """
+    if item.get("TestSetId") or item.get("SubmissionSource") == (
+        SUBMISSION_SOURCE_TEST_STUDIO
+    ):
+        return True
+    match = _TEST_RUN_KEY_RE.match(pk)
+    if not match or run_exists is None:
+        return False
+    return bool(run_exists(match.group(1)))
+
+
+def _test_run_verifier(table):
+    """Confirm a run id has a test-run record, memoised across the segment.
+
+    One run covers many documents, so this is a handful of reads per scan rather
+    than one per item.
+    """
+    seen = {}
+
+    def exists(run_id):
+        if run_id not in seen:
+            try:
+                seen[run_id] = "Item" in table.get_item(
+                    Key={"PK": f"testrun#{run_id}", "SK": "metadata"},
+                    ProjectionExpression="PK",
+                )
+            except ClientError as e:
+                logger.warning(f"Could not verify test run '{run_id}': {e}")
+                seen[run_id] = False
+        return seen[run_id]
+
+    return exists
+
+
+def _status_rules_out_pending(hitl_status):
+    """True when a stored HITLStatus means the document is not awaiting legacy review.
+
+    That is a finished legacy review (completed or skipped), or any status a review
+    queue writes: ``complete`` and ``rejected`` end a queue review, and a document
+    still ``in_review`` is worked from its queue item. The live writer
+    (``DocumentDynamoDBService``) keeps HITLPendingReview only for the legacy
+    pending statuses and removes it for every queue status, so the backfill must not
+    put it back (#1568).
+
+    ``COMPLETED`` is the one finished spelling a real writer stored that the
+    exact-match normaliser does not know: the earlier SageMaker A2I flow wrote it,
+    and retained rows may still carry it.
+    """
+    view = normalize_hitl_status(hitl_status)
+    return (
+        view.queue_managed
+        or view.kind in ("complete", "skipped")
+        or hitl_status == "COMPLETED"
+    )
+
+
+def _determine_updates(item, pk, run_exists=None, sk="none"):
     """
     Determine which attributes need to be set on this item.
     Returns a dict of {attribute_name: value} or empty dict if no updates needed.
+
+    In a ``doc#`` partition only the document row (``SK = "none"``) is a document:
+    the run (``run#``), attribute lookup (``attr#``) and history (``hist#``) items
+    beside it must never gain ``ItemType`` or ``ConfidenceAlertCount``, which would
+    put them on the document-list GSI.
     """
+    if pk.startswith("doc#") and sk != "none":
+        return {}
     updates = {}
     
     # 1. Check if ItemType needs to be set
@@ -197,6 +293,12 @@ def _determine_updates(item, pk):
                 break
         # If PK doesn't match any known prefix (e.g., list#, agent#), skip ItemType
 
+    # 1b. Retype test-run submissions: without this they carry ItemType="document"
+    # and show up in the Document List alongside real uploads.
+    if item.get("ItemType") == "document" or updates.get("ItemType") == "document":
+        if _looks_like_test_run_document(pk, item, run_exists):
+            updates["ItemType"] = "test-document"
+
     # 2. Check if HITLPendingReview needs to be set (only for documents)
     if pk.startswith("doc#") and "HITLPendingReview" not in item:
         hitl_triggered = item.get("HITLTriggered")
@@ -206,13 +308,11 @@ def _determine_updates(item, pk):
         # Set HITLPendingReview if:
         # - HITL was triggered (True or "true")
         # - HITL is not completed
-        # - Status is not in a completed state
+        # - Status does not say the review is finished or queue-managed
         is_triggered = hitl_triggered in (True, "true", "True")
         is_completed = hitl_completed in (True, "true", "True")
-        status_normalized = hitl_status.lower().replace(" ", "") if hitl_status else ""
-        is_status_complete = status_normalized in HITL_COMPLETED_STATUSES
 
-        if is_triggered and not is_completed and not is_status_complete:
+        if is_triggered and not is_completed and not _status_rules_out_pending(hitl_status):
             updates["HITLPendingReview"] = "true"
 
     # 3. For testrun# items, ensure InitialEventTime is set from CreatedAt
@@ -273,7 +373,7 @@ def _apply_update(table, pk, sk, updates):
         expr_names[placeholder_name] = attr_name
         expr_values[placeholder_value] = attr_value
 
-    update_expression = "SET " + ", ".join(set_parts)
+    update_expression = "SET " + ", ".join(set_parts)  # nosemgrep: python.aws-lambda.security.tainted-sql-string.tainted-sql-string - DynamoDB UpdateExpression, not SQL; values parameterised via ExpressionAttributeValues
 
     # Build condition: at least one of the attributes doesn't exist yet OR
     # ConfidenceAlertCount is 0 (repair case for serialization bug).
@@ -286,6 +386,14 @@ def _apply_update(table, pk, sk, updates):
                 f"(attribute_not_exists(#attr{i}) OR #attr{i} = :zero)"
             )
             expr_values[":zero"] = 0
+        elif attr_name == "ItemType" and attr_value == "test-document":
+            # Retyping deliberately overwrites an existing "document" value, so
+            # attribute_not_exists alone would reject it. Still idempotent: the
+            # condition fails once the value is already "test-document".
+            condition_parts.append(
+                f"(attribute_not_exists(#attr{i}) OR #attr{i} = :legacy_doc_type)"
+            )
+            expr_values[":legacy_doc_type"] = "document"
         else:
             condition_parts.append(f"attribute_not_exists(#attr{i})")
     condition_expression = " OR ".join(condition_parts)
@@ -299,121 +407,160 @@ def _apply_update(table, pk, sk, updates):
     )
 
 
-def _send_cfn_response(event, context, status, data=None, reason=""):
-    """Send response to CloudFormation custom resource."""
-    import urllib3
-    
-    response_url = event.get("ResponseURL", "")
-    if not response_url:
-        logger.warning("No ResponseURL in event - skipping CFN response")
-        return
-    
-    response_body = {
-        "Status": status,
-        "Reason": reason or f"See CloudWatch Log Stream: {context.log_stream_name}",
-        "PhysicalResourceId": event.get("LogicalResourceId", context.log_stream_name),
-        "StackId": event.get("StackId", ""),
-        "RequestId": event.get("RequestId", ""),
-        "LogicalResourceId": event.get("LogicalResourceId", ""),
-        "Data": data or {},
-    }
-    
-    http = urllib3.PoolManager()
+#: The states an execution counts as having done (or doing) a version's backfill in.
+_DONE_STATUSES = ("SUCCEEDED", "RUNNING")
+#: How many pages of executions a Create reads before giving up and running anyway.
+_MAX_EXECUTION_PAGES = 5
+
+
+def execution_prefix(version):
+    """``backfill-v<version>-`` with only the characters an execution name allows."""
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", str(version))
+    return f"backfill-v{safe}-"
+
+
+def version_already_backfilled(sfn_client, state_machine_arn, version):
+    """The name of a succeeded or running execution at ``version``, or None.
+
+    Best effort: an unreadable history reads as "not done", so the backfill runs.
+    """
+    prefix = execution_prefix(version)
     try:
-        http.request(
-            "PUT",
-            response_url,
-            body=json.dumps(response_body).encode("utf-8"),
-            headers={"Content-Type": ""},
+        pages = sfn_client.get_paginator("list_executions").paginate(
+            stateMachineArn=state_machine_arn
         )
-        logger.info(f"CFN response sent: {status}")
-    except Exception as e:
-        logger.error(f"Failed to send CFN response: {e}")
+        for number, page in enumerate(pages):
+            for execution in page.get("executions", []):
+                if execution.get("name", "").startswith(prefix) and execution.get(
+                    "status"
+                ) in _DONE_STATUSES:
+                    return execution["name"]
+            if number + 1 >= _MAX_EXECUTION_PAGES:
+                break
+    except Exception as e:  # noqa: BLE001 - the history is only a shortcut
+        logger.warning(f"Could not read the backfill's execution history: {e}")
+    return None
 
 
 def handler(event, context):
     """CloudFormation Custom Resource handler for triggering backfill."""
-    logger.info(f"Custom Resource event: {json.dumps(event)}")
+    logger.info(
+        f"Custom Resource event: {json.dumps(sanitize_event_for_logging(event))}"
+    )
+    return custom_resource.run(event, context, create=trigger, remove_created=None)
 
-    request_type = event.get("RequestType", "")
-    
-    if request_type == "Delete":
-        _send_cfn_response(event, context, "SUCCESS", reason="Delete - no action needed")
-        return
 
-    # On Create/Update, check if backfill is needed and start the state machine
+def _done(data, reason):
+    return custom_resource.Created(data=data, reason=reason)
+
+
+def trigger(request):
+    """Create and Update: start the backfill state machine when it is needed.
+
+    Never fails the stack: an error is reported as ``BackfillStatus: ERROR``, and
+    the backfill can be retried manually.
+    """
     try:
-        table_name = event["ResourceProperties"]["TrackingTableName"]
-        state_machine_arn = event["ResourceProperties"]["BackfillStateMachineArn"]
-        total_segments = int(event["ResourceProperties"].get("TotalSegments", "10"))
-        
+        table_name = request.properties["TrackingTableName"]
+        state_machine_arn = request.properties["BackfillStateMachineArn"]
+        total_segments = int(request.properties.get("TotalSegments", "10"))
+        version = str(request.properties.get("BackfillVersion", ""))
+        sfn_client = boto3.client("stepfunctions")
+
+        # Adopt-or-create: a Create (no previous properties) at a version that
+        # already ran, or is running, has nothing to start.
+        if request.request_type == "Create":
+            done = version_already_backfilled(sfn_client, state_machine_arn, version)
+            if done:
+                logger.info(f"BackfillVersion {version} already ran as {done}")
+                return custom_resource.Created(
+                    data={"BackfillStatus": "ALREADY_DONE", "ExecutionName": done},
+                    reason=f"Backfill {version} already ran ({done})",
+                    adopted=True,
+                )
+
         # Quick check: sample one item to see if ItemType already exists
         dynamodb = boto3.resource("dynamodb")
         table = dynamodb.Table(table_name)
-        
-        # Scan for one doc# item to check which attributes need backfilling
+
+        # Scan for one doc# item to check which attributes need backfilling.
+        # filtered-scan-ok: a deliberate one-item SAMPLE, not a search for a
+        # specific row — any doc# item answers "has the backfill already run?",
+        # and the state machine re-checks per segment. Paginating here would just
+        # cost a full table scan to learn the same thing.
         response = table.scan(
-            FilterExpression="begins_with(PK, :prefix)",
+            FilterExpression="begins_with(PK, :prefix)",  # nosemgrep: python.aws-lambda.security.tainted-sql-string.tainted-sql-string - DynamoDB FilterExpression with hardcoded value, not SQL
             ExpressionAttributeValues={":prefix": "doc#"},
             Limit=1,
             ProjectionExpression="PK, ItemType, ConfidenceAlertCount",
         )
-        
+
         items = response.get("Items", [])
         if not items:
             logger.info("No items found in table - new stack, no backfill needed")
-            _send_cfn_response(
-                event, context, "SUCCESS",
+            return _done(
                 {"BackfillStatus": "SKIPPED", "Reason": "Empty table"},
-                reason="No items to backfill"
+                "No items to backfill",
             )
-            return
 
         # Check if the sampled item already has all required attributes
         sample_item = items[0]
         has_item_type = "ItemType" in sample_item
         has_confidence_count = "ConfidenceAlertCount" in sample_item
-        if has_item_type and has_confidence_count:
-            logger.info(f"Sample item already has ItemType and ConfidenceAlertCount - backfill likely complete")
-            _send_cfn_response(
-                event, context, "SUCCESS",
-                {"BackfillStatus": "ALREADY_DONE", "Reason": "All GSI attributes present"},
-                reason="Backfill already complete"
+
+        # A one-item sample can only answer "is an attribute missing?", never "is
+        # an attribute's VALUE now wrong?". The retype pass is the second kind: a
+        # legacy test-run document already carries ItemType="document", so it looks
+        # complete here while being exactly the row that needs rewriting — and the
+        # stacks holding those rows are precisely the ones that ran an earlier
+        # backfill and would be skipped. So a changed BackfillVersion starts the
+        # run unconditionally; the sample only short-circuits when this resource's
+        # properties are unchanged (a no-op stack update re-invoking Create).
+        old_version = str(request.old_properties.get("BackfillVersion", ""))
+        version_changed = version != old_version
+        if has_item_type and has_confidence_count and not version_changed:
+            logger.info(
+                "Sample item already has ItemType and ConfidenceAlertCount and "
+                f"BackfillVersion is unchanged ({version}) - nothing to do"
             )
-            return
-        
-        logger.info(f"Backfill needed: ItemType={'present' if has_item_type else 'MISSING'}, ConfidenceAlertCount={'present' if has_confidence_count else 'MISSING'}")
+            return _done(
+                {"BackfillStatus": "ALREADY_DONE", "Reason": "All GSI attributes present"},
+                "Backfill already complete",
+            )
+
+        logger.info(
+            f"Backfill needed: ItemType={'present' if has_item_type else 'MISSING'}, "
+            f"ConfidenceAlertCount={'present' if has_confidence_count else 'MISSING'}, "
+            f"BackfillVersion={old_version or '(none)'} -> {version}"
+        )
 
         # Start the backfill state machine
-        sfn_client = boto3.client("stepfunctions")
         execution_input = {
             "tableName": table_name,
             "totalSegments": total_segments,
         }
-        
-        execution_name = f"backfill-{int(time.time())}"
+
+        execution_name = f"{execution_prefix(version)}{int(time.time())}"
         sfn_client.start_execution(
             stateMachineArn=state_machine_arn,
             name=execution_name,
             input=json.dumps(execution_input),
         )
-        
+
         logger.info(f"Started backfill state machine: {execution_name}")
-        _send_cfn_response(
-            event, context, "SUCCESS",
+        return _done(
             {
                 "BackfillStatus": "STARTED",
                 "ExecutionName": execution_name,
                 "TotalSegments": str(total_segments),
             },
-            reason=f"Backfill started: {execution_name}"
+            f"Backfill started: {execution_name}",
         )
 
     except Exception as e:
         logger.error(f"Error in custom resource handler: {e}")
         # Don't fail the stack update - backfill can be retried manually
-        _send_cfn_response(
-            event, context, "SUCCESS",
+        return _done(
             {"BackfillStatus": "ERROR", "Error": str(e)},
-            reason=f"Backfill error (non-blocking): {str(e)}"
+            f"Backfill error (non-blocking): {str(e)}",
         )

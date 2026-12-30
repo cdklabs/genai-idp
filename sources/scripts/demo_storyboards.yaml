@@ -1,0 +1,1032 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+#
+# Storyboards for the product-demo skill (.claude/skills/product-demo/SKILL.md).
+#
+# A storyboard is a demo that has been proposed, confirmed by a person and (usually)
+# recorded once. It is kept so the same demo can be re-recorded on a later release
+# without re-deriving what to show and what to say — the equivalent of what
+# scripts/ux_flows.yaml is for UX reviews.
+#
+# This file is memory, not scope. A demo run starts from what the user asks for
+# (a changelog section, a PR, a feature) and proposes three storyboards; an entry
+# here is offered as one of the three when it covers the request. Add an entry
+# AFTER the user has confirmed it, when its chapters, fixtures and narration have
+# been rehearsed against a real stack. Written beforehand it encodes a guess.
+#
+# Storyboards hold no document content, account ids, stack names or people, so
+# they are safe to commit. The recordings themselves live under
+# scratch/ux-recordings/ and are never committed.
+#
+# Fields:
+#   id             Stable slug. The session's docs-entry and report name it.
+#   title          The title card and the docs/demo-videos.md heading.
+#   source         What the demo is of: a CHANGELOG section and entries, a PR/MR,
+#                  or a feature doc.
+#   audience       Who it is for, in a phrase.
+#   hook           One sentence: what the viewer can do after watching. Spoken on
+#                  the title card (start --say).
+#   persona        The Cognito group the demo is recorded as (Admin, Author,
+#                  Reviewer, Annotator, Viewer).
+#   duration_target  "m:ss". Published demos run 2–5 minutes; aim for 2–4. A
+#                  new-viewer overview of the whole product may run longer.
+#   fixtures       What must exist before recording, and how to make it. Shipped
+#                  samples and synthetic data unless the user agreed otherwise.
+#   chapters       One per `mark`. `label` is the chapter name, `say` the narration
+#                  spoken before the action (first person plural, present tense,
+#                  why before what), `do` the browser steps precise enough to
+#                  rehearse from.
+#   closing        Spoken on the end card (stop --say): the takeaway and the doc.
+#   takeaways      3–5 lines for the Key takeaways end card. Claims, not a table
+#                  of contents.
+#   not_shown      What the demo deliberately leaves out, and why.
+#   docs           The docs page (and anchor) the docs entry links to.
+#   category       The docs/demo-videos.md heading the entry belongs under.
+#   last_recorded  {date, version} of the most recent recording, or null.
+
+storyboards:
+  - id: test-set-from-documents-only-zip
+    title: Start a test set from documents alone
+    source: 'CHANGELOG [Unreleased] Fixed — a test-set zip with only an input/ folder is accepted as an unlabeled set (#897)'
+    audience: Teams beginning ground-truth collection with no labels yet
+    hook: >-
+      You can start a test set from a folder of documents and nothing else, and let
+      the pipeline draft the first labels for you.
+    persona: Admin
+    duration_target: '2:30'
+    fixtures:
+      - A zip holding a single input/ folder with two or three PDFs from samples/
+        (for example lending_package.pdf and a bank statement sample), zipped from
+        the command line with no baseline/ folder.
+      - The stack signed in as an Admin, on Test Studio → Test sets.
+    chapters:
+      - label: Why start without labels
+        say: >-
+          Ground truth is the expensive part of a test set. Test Studio lets us start
+          with just the documents and have the pipeline draft the labels, so the
+          reviewers correct instead of type.
+        do:
+          - Open Test Studio → Test sets so the table of existing sets is on screen.
+      - label: Create a set from a documents-only zip
+        say: >-
+          We create a test set and choose Upload documents only. The zip we are
+          uploading is a plain input folder with a few sample PDFs and nothing else.
+        do:
+          - Create test set → Upload documents only → choose the fixture zip →
+            name the set → submit.
+      - label: The set completes as unlabeled
+        say: >-
+          The zip is processed in the background. The set completes with its
+          documents counted and the Labels column reading Unlabeled, which is a
+          healthy state, not an error.
+        do:
+          - Wait for the row to reach COMPLETED (pause/resume around the wait if it
+            runs long); point out the file count and the Labels column.
+      - label: Draft labels are one action away
+        say: >-
+          Inside the set every document is present and unlabeled, and Generate draft
+          labels is offered. That is the next step, and the reviewers take it from
+          there in the annotation queue.
+        do:
+          - Open the set; show the document list, the Unlabeled state, and the
+            Generate draft labels action.
+      - label: A mismatched zip is still refused
+        say: >-
+          The guard for real mistakes stays. A zip whose baseline folder covers only
+          some of its documents is refused, and the row says which files are
+          missing.
+        do:
+          - Upload the second fixture (baselines for one of two documents); show the
+            FAILED row and its reason popover.
+      - label: Clean up
+        say: We remove both fixture sets so nothing is left behind.
+        do:
+          - Delete both sets from the table.
+    closing: >-
+      That is a test set started from documents alone. The details are in the Test
+      Studio documentation under creating custom test sets.
+    takeaways:
+      - A zip with only an input/ folder creates an unlabeled test set
+      - Unlabeled is a healthy state; draft labels are one action away
+      - Baselines that do not match the documents are still refused, with a reason
+    not_shown:
+      - Generating the draft labels and reviewing them (its own demo — the
+        annotation queue)
+      - Adding documents to an existing set by zip (same path, covered by the
+        test-set editing demo)
+    docs: docs/creating-custom-test-sets.md
+    category: Evaluation & Testing
+    last_recorded:
+      date: '2026-09-18'
+      version: 0.6.9.dev2
+
+  - id: tenant-isolation-shared-deployment
+    title: Tenant isolation in a shared deployment
+    source: 'CHANGELOG [Unreleased] Added — Tenant isolation for shared deployments; Tenants granted by the identity provider or an entitlement system; docs/multi-tenancy.md'
+    audience: Admins and platform teams serving several business units or customers from one stack
+    hook: >-
+      One deployment can serve several tenants and keep each tenant's documents
+      visible only to that tenant's users. We set up a tenant, map its folder, give
+      it a user, and watch the safeguards refuse every way of crossing the boundary.
+    persona: Admin
+    duration_target: '5:30'
+    fixtures:
+      - Stack deployed with TenantIsolationMode=Strict and TenantGrantSource=Manual.
+      - Tenants acme (clients/acme/, acme-*) and globex (clients/globex/, globex-*)
+        declared, each with a prefix mapping to its own profile and one Viewer user
+        whose first sign-in is complete.
+      - A processed copy of samples/lending_package.pdf under each of clients/acme/
+        and clients/globex/.
+      - A Configuration Profile initech-invoices, copied from acme-invoices with
+        idp-cli config-upload, so the new tenant has a profile to map to.
+      - Terminal pages (local HTML) holding the real output of the stack-parameter
+        query and of idp-cli tenancy put, list, audit, generate-policies and verify,
+        captured before recording. generate-policies uses a principals file naming
+        roles in the documentation account 111122223333.
+    chapters:
+      - label: The deployment parameters
+        say: >-
+          Tenant isolation is controlled by three deployment parameters. Tenant Isolation
+          Mode is Off by default, and Strict makes isolation fail closed. Tenant Grant
+          Source decides who sets a user's tenant: an Admin, the identity provider's
+          claim, or an entitlement system through the API. And Refresh Token Validity
+          Hours bounds how long a web session can keep a tenant that was taken away.
+        do:
+          - Terminal page — describe-stacks table, then smooth-scroll through the three
+            parameter definitions from template.yaml.
+      - label: Tenants
+        say: >-
+          Tenants are declared on the Prefix Mappings page. Each one owns a set of
+          Input bucket folders, and the Configuration Profiles whose names match its
+          pattern. This deployment already serves Acme and Globex, with strict
+          isolation on.
+        do:
+          - Configuration › Prefix Mappings (fresh load); hold on the Tenants table and
+            the Strict alert.
+      - label: Declare a tenant
+        say: >-
+          A folder can belong to only one tenant, so a new tenant that reaches inside
+          Acme's folder is refused, and the message names the folder it collides with.
+          Instead we add Initech. It owns the clients initech folder, and every profile
+          whose name starts with initech dash belongs to it.
+        do:
+          - Create tenant → ID overlap, prefix clients/acme/eu/, pattern overlap-* →
+            Save tenant → refusal shown.
+          - Same dialog → ID initech, prefix clients/initech/, pattern initech-*,
+            description "Initech business unit" → Save tenant → three tenants listed.
+      - label: Map the tenant's folder
+        say: >-
+          Prefix mappings respect the same boundary. Sending a folder inside Acme to a
+          Globex profile is refused when it is saved. A mapping for Initech's own folder
+          is accepted, so the folder a document arrives in decides both how it is
+          processed and who can see it.
+        do:
+          - Create mapping → folder clients/acme/eu → profile globex-invoices → Save →
+            refusal shown.
+          - Same dialog → folder clients/initech → profile initech-invoices → Save →
+            mapping listed. (The dialog's Cancel sits beside Save; pick Save by label.)
+      - label: Give the tenant a user
+        say: >-
+          In strict mode a user with no scope sees nothing, so a new Initech Viewer gets
+          a configuration profile scope. Adding a Globex profile as well would let one
+          person read across two tenants, so that scope is refused. Confined to Initech,
+          the user is created alongside the existing Acme and Globex users.
+        do:
+          - User Management → Create User → email, role Viewer, scope initech-invoices
+            and globex-invoices → Create User → refusal shown.
+          - Remove globex-invoices → Create User → success; hold on the users table.
+      - label: Strict mode checks every upload
+        say: >-
+          Strict mode also checks uploads. A folder outside every tenant is refused,
+          and the panel says so before anything is sent. A document that asks for
+          another tenant's profile is processed under its own tenant's profile instead.
+        do:
+          - Upload Documents → choose samples/lending_package.pdf → prefix inbox/2026 →
+            refusal alert, Upload disabled.
+          - Prefix clients/acme/2026, profile globex-invoices → "Your profile selection
+            will be ignored" notice.
+      - label: The same from the command line
+        say: >-
+          Everything we did in the console has a command line equivalent. Tenancy put
+          declares a tenant, list shows the tenants with the isolation mode, and audit
+          reports anything that weakens isolation. Here, there is nothing to report.
+        do:
+          - Terminal page — idp-cli tenancy put, list, audit.
+      - label: Per-tenant access points
+        say: >-
+          Generate policies writes a template of S3 access points, one per tenant and
+          bucket, that let each tenant's uploaders write only under its own folders,
+          and its consumers read only its own results.
+        do:
+          - Terminal page — generate-policies output, then smooth-scroll through Acme's
+            Input access point policy.
+      - label: A live cross-tenant check
+        say: >-
+          Verify proves the boundary on the running deployment. It signs in as throwaway
+          users of two tenants, checks that each one reads only its own documents, and
+          that strict mode refuses the uploads it should, then removes what it made.
+        do:
+          - Terminal page — tenancy verify, every check PASS.
+      - label: The tenant's own view
+        say: >-
+          Finally, we sign in as Acme's user. They see Acme's document and nothing of
+          Globex's, the assistants that read across documents are not offered, and a
+          direct link to another tenant's document is refused.
+        do:
+          - App tab → user menu → Sign out → sign in as the acme user → Document List
+            shows only clients/acme/... → open the clients/globex/test/lending.pdf
+            link directly → "Couldn't open this document".
+    closing: >-
+      Declare tenants, audit, then switch to strict mode, and one deployment keeps each
+      tenant's documents to its own users. The Multi-Tenant Isolation guide has the
+      details.
+    takeaways:
+      - A tenant is a set of Input folders plus a profile name pattern
+      - Overlapping tenants, cross-tenant mappings and spanning scopes are refused when saved
+      - Strict mode fails closed — unscoped users see nothing, out-of-tenant uploads are refused
+      - Admins stay cross-tenant, so keep that group small
+      - idp-cli tenancy audit, generate-policies and verify cover the rollout
+    not_shown:
+      - TenantGrantSource IdpClaim and Api (described in the parameters chapter only;
+        this stack uses Manual and has no external identity provider).
+      - Deploying the generated access point template, and the s3:CreateAccessPoint
+        prerequisite (an account-level control; see the guide).
+      - Creating the initech-invoices Configuration Profile (a fixture).
+      - The Test Studio and PII anonymizer exceptions to the ingest rule.
+    docs: docs/multi-tenancy.md
+    category: Access Control & Tenant Isolation
+    last_recorded: {date: 2026-11-05, version: 0.6.13}
+
+  - id: terraform-deploy-update-migrate
+    title: Deploy the IDP Accelerator with Terraform
+    source: 'CHANGELOG [0.6.15] Added — Experimental Terraform deployment; migrate-from-genai-idp-terraform'
+    audience: Teams that standardise on Terraform or OpenTofu, and current genai-idp-terraform users
+    hook: >-
+      Every release of the IDP Accelerator now ships as a Terraform module as well as
+      CloudFormation templates. In the next few minutes we deploy it from a published
+      module and from a local clone, update it, and plan a move off the
+      genai-idp-terraform repository, all from the command line.
+    persona: Admin
+    duration_target: '4:30'
+    fixtures:
+      - A Terraform deployment made with idp-cli deploy --terraform from the published
+        0.6.15 module, with its state directory (reused, not created for the demo).
+      - A scratch root configuration with one module block pointing at the published
+        zip URL, used for init and plan only — never applied.
+      - An upstream genai-idp-terraform deployment at the pinned tag, seeded with
+        sample documents and users, made with scripts/sdlc/terraform_migration_test.py
+        --stop-after seed --keep and torn down with --teardown-only afterwards.
+      - Terminal footage is real command output, captured with script(1), redacted
+        (account ids, emails) and long output trimmed, replayed in a local file://
+        terminal page in the recorded tab. The web UI is a disposable Admin user
+        from ux_test_session.py setup, torn down after.
+    chapters:
+      - label: One release, two formats
+        say: >-
+          Each release publishes its Terraform module beside its CloudFormation
+          templates, in the same bucket, with a checksum, and a small pointer file
+          that always names the newest one.
+        do:
+          - Terminal - aws s3 ls of the release's terraform/ prefix; curl the
+            idp-terraform-latest.json pointer.
+      - label: The published module in your own configuration
+        say: >-
+          If you already run Terraform, the accelerator is one module block. Point its
+          source at the release zip, give it a name and an admin email, and init and
+          plan as usual. The module is generated from the same templates, so it
+          deploys the same resources with the same settings.
+        do:
+          - Terminal - cat main.tf; terraform init (module download); terraform plan
+            ending in its Plan summary line.
+      - label: Or let idp-cli write it for you
+        say: >-
+          For a quicker start, idp-cli deploy with the terraform flag writes the root
+          configuration, plans, checks the plan and applies it. The parameters are the
+          same CloudFormation parameter names you already use.
+        do:
+          - Terminal - idp-cli deploy --terraform against the existing deployment's
+            directory; show the generated main.tf, terraform.tfvars and
+            idp-cli-parameters.json, and the init, plan, check and apply lines.
+      - label: Build and deploy from a local clone
+        say: >-
+          To deploy your own changes, add from-code and point it at your clone. It
+          builds and publishes the templates and the module to your own bucket, then
+          deploys that module the same way.
+        do:
+          - Terminal - idp-cli deploy --terraform --from-code . ; show the build and
+            publish summary, then the plan and apply.
+      - label: Updates keep your data safe
+        say: >-
+          Updating is the same command with only what changes. idp-cli remembers the
+          earlier parameters, and it refuses any plan that would delete or replace a
+          bucket, table, user pool or key, unless we explicitly allow it.
+        do:
+          - Terminal - idp-cli deploy --terraform --parameters with one setting
+            changed; show the small plan and the apply. If rehearsal finds a safe
+            parameter that triggers it, show the stateful-replace refusal.
+      - label: Still the same IDP
+        say: >-
+          A small read-only CloudFormation label lets idp-cli and the SDK find a
+          Terraform deployment by name, so the commands you already know work
+          unchanged. Here we send a sample document through it.
+        do:
+          - Terminal - describe the label's description and tags; idp-cli process
+            --stack-name with a sample document.
+      - label: The web application you know
+        say: >-
+          And the web application is exactly the one you know. The document we sent is
+          processed and classified, and the deployment info shows the version it runs.
+        do:
+          - Browser - the deployment's web UI, signed in as a disposable Admin; open the
+            processed document; scroll to its sections and to Deployment Info.
+      - label: Moving off genai-idp-terraform
+        say: >-
+          The separate genai-idp-terraform repository is now deprecated. The migrate
+          command moves a deployment onto the built-in module in place. Its plan
+          phase reads the old state and decides, for every resource, whether it is
+          adopted, recreated or kept, so documents, configuration, users and
+          passwords stay.
+        do:
+          - Terminal - idp-cli terraform migrate-from-genai-idp-terraform plan against
+            the seeded upstream deployment; show the verdict table and the files it
+            writes.
+      - label: Every phase is a dry run first
+        say: >-
+          Each later phase is a dry run until we add apply, and the command refuses
+          anything it cannot prove is safe. The migration guide walks through every
+          step.
+        do:
+          - Terminal - migrate-from-genai-idp-terraform --help listing the phases in
+            order.
+    closing: >-
+      Terraform support is experimental, and we want your feedback. If anything does
+      not work, open an issue on GitHub and we will do our best to fix it quickly.
+      From now on, every release ships for Terraform and CloudFormation at the same
+      time. Start with the Terraform Deployment page in the documentation.
+    takeaways:
+      - Every release now ships for CloudFormation and Terraform at the same time
+      - Use the published module in your own Terraform, or idp-cli deploy --terraform
+      - --from-code builds and deploys your local clone the same way
+      - Updates refuse to replace buckets, tables, user pools and keys unless you allow it
+      - Migrate from genai-idp-terraform in place, and tell us what breaks on GitHub
+    not_shown:
+      - A full first apply (about half an hour); the published-module chapter stops at
+        plan, and the idp-cli chapters run against an existing deployment
+      - The migration phases after plan (check-retention through detach) — plan only,
+        by choice; they are listed, not run
+      - Headless and GovCloud module variants, --terraform-assume-role-arn, deleting
+        a Terraform deployment
+      - Feature-platform extensions, which still install as CloudFormation stacks
+    docs: docs/terraform.md
+    category: Command Line Interface (CLI)
+    last_recorded:
+      date: '2026-11-13'
+      version: 0.6.15
+
+  - id: idp-overview-documents-to-decisions
+    title: 'The GenAI IDP Accelerator: from documents to decisions'
+    source: Feature overview for docs/idp-in-action.html (the product landing page)
+    audience: 'New viewers: customers, SAs and partners meeting the accelerator for the first
+      time'
+    hook: In the next eight minutes, we take a packet of loan documents, and a brand-new document
+      type, from a plain description of what we need to structured, reviewed, measured data,
+      and see every major part of the GenAI IDP Accelerator along the way.
+    persona: Admin
+    duration_target: '8:00'
+    fixtures:
+    - A fresh stack with hitl.enabled true in the default profile.
+    - Shipped samples processed beforehand (lending, bank statement, insurance, healthcare,
+      pay stub) so the lists and analytics have content.
+    - 'Two Test Studio runs of 10 Fake W-2 documents: fake-w2 (Claude Sonnet 5 extraction) and
+      a w2-nova-lite profile (Amazon Nova 2 Lite extraction).'
+    - No Quick Start or Agent Chat history; no rehearsal copy of lending_package.pdf at the
+      root.
+    chapters:
+    - label: What it is
+      say: The GenAI IDP Accelerator is open-source sample code from AWS that runs in your own
+        AWS account. It's serverless, built on Lambda, Step Functions, SQS and DynamoDB, so
+        it scales from one document to millions and you pay only for what you process. It uses
+        the Amazon Bedrock models you choose for each step. Everything here comes from one CloudFormation
+        template, with this web interface on top. These are documents it has already processed,
+        each with its status, the configuration that processed it, and how many values need
+        a second look.
+      do:
+      - Document List with the processed shipped samples on screen.
+    - label: Quick Start / Approve the configuration
+      say: A new deployment doesn't know our documents yet. Say we also need to process supplier
+        invoices. With Quick Start we describe them in plain language, and it drafts the document
+        class and its fields for us. There's no schema to write by hand. It can also start from
+        an example document you attach. In a few seconds it proposes the class, with every field
+        and its type, including the line-item table. We approve it, and Quick Start saves it
+        as a new configuration profile and makes it active, ready to process invoices.
+      do:
+      - Open Quick Start from the side navigation; type the supplier-invoice description (real
+        keystrokes, not fill); send; pause until the schema table renders; scroll it into view.
+      - Type 'Looks good. Approve it.'; pause until the profile is created and activated.
+    - label: Upload the lending packet / The processing workflow
+      say: 'Now the main event: a loan application packet. It''s one PDF that holds several
+        different documents, the way they usually arrive. We pick the sample lending packet
+        that ships with the accelerator, and choose the configuration profile to process it
+        with, the lending configuration, rather than the invoice profile we just created. Documents
+        can also arrive by dropping them into the input bucket, or from the command line in
+        batches. And a sample can bring its own tuned configuration with it, imported in the
+        same step. It''s queued, and a Step Functions workflow takes over: OCR, classification,
+        extraction, confidence assessment, rule validation and a summary, with concurrency limits
+        and retries built in. This one takes about a minute.'
+      do:
+      - Close Quick Start; Upload Documents; Sample documents; pick Lending Package; untick
+        the import checkbox; choose the default profile; Process sample.
+      - Pause while it processes (about a minute); resume on the Document List showing it in
+        review. Do not open the document page before its tracking record exists.
+    - label: One upload, many documents / Extraction and confidence
+      say: 'The packet comes back as separate documents. Each section has its class and its
+        pages: a pay slip, a driver''s license, a check, a bank statement, a W-2 and a homeowner''s
+        insurance application. We sorted nothing beforehand. The accelerator found where each
+        document starts and ends. And when a section comes back with something missing, such
+        as an empty list on the driver''s license, it''s marked as degraded, so a gap is never
+        silent. We open the pay slip. Every field is extracted to the schema, and each value
+        has a confidence score against its own threshold. Selecting a value highlights exactly
+        where on the page it came from, so nobody has to hunt for it. Values below their threshold
+        are flagged at the top as review reasons, so we know which ones to check, and the rest
+        can flow straight through. Boxes can come from the OCR geometry or from the model itself,
+        set in the configuration.'
+      do:
+      - Open lending_package.pdf; scroll to Document Sections.
+      - Section 1 Actions, Edit Data; close the side navigation; highlight CurrentNetPay on
+        the page image.
+    - label: Human review
+      say: Those flags sent the document to a review queue, so it waits for a person before
+        it finishes. As the reviewer, we check the net pay against the highlighted box on the
+        page. It's right, so we confirm it and process the changes. A finalize run produces
+        the reviewed output, and the original stays on record as an earlier version.
+      do:
+      - Process Changes; land on the Default review queue.
+    - label: Configuration
+      say: 'Behind all of this is the configuration. Here is the invoice profile Quick Start
+        created: the document class, its attributes and their types, and the shared line-item
+        class. The same profile holds the prompts, the model for each step, few-shot examples,
+        and a single switch to run documents through Bedrock Data Automation instead. Every
+        change is saved as a new revision, and every document records the revision that processed
+        it.'
+      do:
+      - View/Edit Configuration; open the Quick Start profile; Document Schema tab.
+    - label: Test Studio / Compare two runs
+      say: Before a change reaches production, we measure it. Here two runs of the same ten
+        W-2 forms used two different extraction models. Test Studio scores every field against
+        ground truth and adds up the cost, so we compare them side by side. Test sets come from
+        documents you've already processed, from public datasets like this one, or from synthetic
+        documents the test set generator creates. The larger model is about fifteen points more
+        accurate, at about twice the cost per page. Now that is a decision we can make with
+        numbers, document by document, instead of a guess.
+      do:
+      - Test Executions; tick both Fake W-2 runs (scroll the table into view first); Test Comparison.
+      - Scroll to Average Accuracy.
+    - label: Ask your documents / Knowledge Base
+      say: 'Now we ask questions across every processed document. Agent Chat routes the question
+        to its analytics agent, which works out which tables to query, writes and runs the SQL
+        against the reporting database, and draws the answer. Here is the chart it produced:
+        document sections processed, by document class, ready to explore or switch to another
+        chart type. Other agents in the same chat explain failed documents from their logs,
+        or answer questions about the accelerator itself. For questions about what the documents
+        actually say, the Knowledge Base answers in plain language. We ask for the borrower''s
+        net pay, and it answers two hundred ninety-one dollars and ninety cents, issued by Any
+        Company Corp, and cites the document it found the answer in. Every answer is grounded
+        in your own processed documents, not the open web.'
+      do:
+      - Agent Chat; ask for a bar chart of sections per document class; pause until the chart
+        renders; scroll to it and hold several seconds before the next mark.
+      - Knowledge Base; ask for the borrower's net pay and employer.
+    - label: Cost and control / Prices, capacity and users
+      say: 'Every document shows an itemized estimate of what it cost: the OCR pages, and the
+        model tokens for each step, including prompt-cache savings, at list prices administrators
+        can replace with their own rates. This six-page packet came to about seven and a half
+        cents a page. Administrators manage the prices, plan capacity against their Bedrock
+        and Textract service quotas, and decide who sees what. Admin, Author, Reviewer, Annotator
+        and Viewer roles are enforced on the server, and a user can be limited to the configuration
+        profiles of their own use case, or to their own tenant''s documents.'
+      do:
+      - Back to the document; Reports, Estimated Cost; scroll to the total; close.
+      - View / Edit Pricing; Capacity Planning. Do NOT open User Management on a stack whose
+        admin is a real address.
+    - label: Beyond the web UI
+      say: 'Everything here is available from code too. The command line deploys the accelerator,
+        sends batches and downloads results, the Python SDK does the same from your applications,
+        and the MCP server brings documents and analytics into AI assistants such as Amazon
+        Quick Suite. And extensions install into a running deployment without forking the code:
+        PII anonymization before the models see a page, a generator for labeled synthetic test
+        sets, an auto optimizer for prompts and models, and more to come.'
+      do:
+      - Extensions catalog.
+    closing: That's the GenAI IDP Accelerator. It handles any document type, gives every value
+      its evidence, brings in people where they're needed, and measures accuracy, all in your
+      own AWS account. Deploy it with CloudFormation or Terraform, and start with the IDP in
+      Action page.
+    takeaways:
+    - Describe a document type and get a working configuration
+    - Packets are split, classified and extracted, with evidence for every value
+    - People review only the values that need it
+    - Accuracy and cost are measured before a change ships
+    - Open source and serverless, in your own AWS account
+    not_shown:
+    - Blueprint mode (one configuration switch; named in the Configuration chapter)
+    - Discovery, deployment, GovCloud and Terraform (named in the closing only)
+    - The CLI and SDK in a terminal (the recorder captures the browser; the page embeds the
+      existing IDP CLI video)
+    - User Management (it lists the stack admin's real address)
+    docs: docs/idp-in-action.md
+    category: Overview & Getting Started
+    last_recorded:
+      date: '2026-11-15'
+      version: 0.6.15
+
+  - id: dmn-routing-rules-review-results
+    title: DMN Routing Rules
+    source: 'docs/review-routing.md and docs/policy-discovery.md; CHANGELOG [Unreleased] Added — general policy rules and the sample notice, review results and reroute, the review_result and review_reason routing inputs'
+    audience: Admins who set up Policy Discovery and review routing, and the teams downstream of a review
+    hook: >-
+      You can find a bank's policy rules from a sample statement, route the
+      statements that break them to a person with a DMN decision table, and let
+      the reviewer hand a statement on to the fraud team.
+    persona: Admin
+    duration_target: '5:00'
+    fixtures:
+      - The profile from the earlier DMN routing take, with Review Routing on and
+        policy rule validation enabled, its Policy Discovery task prompt restored
+        to the shipped default, and no policy classes or routing rules of its own
+        before the discovery job (only the two built-in routing rules).
+      - A Policy Discovery job on samples/bank-statement-multipage.pdf, run before
+        recording, so chapter 2 opens on the finished job and its saved rules (one
+        policy class; the sample fails its balance rule,
+        new_balance_calculation_is_correct). An older job on the same file is
+        listed below it; it is not opened.
+      - A Fraud team review queue, and the Default queue with one reroute reason
+        (key fraud_team, label Reroute to Fraud team, target Fraud team).
+      - Recorded as the Admin throughout; the Admin works the review item as the
+        reviewer (the stack's Admin signs in through single sign-on, so the
+        recorded tab cannot switch to another persona).
+      - Rehearsal creates the two routing rules; delete them before recording, so
+        the recorded chapters create them again.
+    chapters:
+      - label: The use case
+        say: >-
+          A bank checks every statement against its review policy, and wants a
+          person to see only the statements that break a rule. We set that up with
+          policy rules, a review queue and a routing rule.
+        do:
+          - Configuration › View/Edit Configuration › Configuration Profiles › the
+            profile, which opens its own page; show Review Routing on.
+      - label: Policy rules from a bank statement
+        say: >-
+          Policy Discovery proposes the rules for us. We gave it a sample statement
+          rather than the policy, and it says so: the rules it saved are general
+          ones that any statement can be checked against, with none of this
+          statement's figures.
+        do:
+          - Configuration › Discovery; open the newest job on the sample statement
+            from Discovery Jobs (its top row; every tab lists the jobs, and the job
+            page is titled Policy Discovery Job); show the notice "This document
+            looks like a sample".
+          - View in Configuration opens the Policy Schema tab on the rules that job
+            saved; scroll the rule list.
+      - label: Reasons for each way a review ends
+        say: >-
+          The review queue lists the reasons a reviewer can give for each way a
+          review ends. A reroute reason also names where the document goes: here,
+          the fraud team.
+        do:
+          - Review Studio › Review Management › the Default queue › Settings; scroll
+            to the reason lists and the reroute reason with its target; Cancel.
+      - label: A routing rule that holds a failing statement
+        say: >-
+          Now the routing table. The first rule reads the result of policy rule
+          validation: a statement that fails the balance rule goes to the review
+          queue, with a reason the reviewer reads.
+        do:
+          - The profile's Routing Rules tab › Add routing rule; id and label;
+            condition 1 Policy rule verdict, policy rule
+            new_balance_calculation_is_correct (type in the picker's filter), value
+            fail; condition 2 Reviewed, No (so a reviewed statement is not held
+            again); outcome the Default queue (preselected); click the reason field
+            and type the reviewer reason; Save routing rule. It joins the table
+            after the built-in routing rules.
+      - label: A rule that reads the reviewer's decision
+        say: >-
+          A second rule reads what the reviewer decided. A statement rerouted to the
+          fraud team goes to that team's queue. The table is standard DMN, and we
+          save it.
+        do:
+          - Add routing rule; id and label; condition 1 Review result, rerouted;
+            condition 2 Review reason, type fraud_team and press Tab (the value
+            becomes a token and moves the form down); Review queue › Fraud Team;
+            Save routing rule.
+          - Open More actions to show Import DMN and the DMN 1.5 and 1.3 exports
+            (an export only downloads a file); close the menu; Save changes.
+      - label: A statement is held, with its reason
+        say: >-
+          A statement arrives. It fails the balance rule, so routing holds it in the
+          review queue, and the reviewer can see why.
+        do:
+          - Upload Documents › a folder prefix of its own (a new one for each
+            upload) › choose samples/bank-statement-multipage.pdf › Upload; pause
+            while it processes (about six minutes); resume on Review Management ›
+            the Default queue; open the item; show the Review information panel
+            (the routing rule and its reason), then open Show details (the failed
+            policy rules).
+      - label: The reviewer reroutes it
+        say: >-
+          As the reviewer, we decide this statement belongs with the fraud team. We
+          finish the review with the reroute reason and a short review note.
+        do:
+          - On the item opened from the Default queue (an Admin has no Claim;
+            Process Changes assigns the item) › Process Changes › Reroute the
+            document › Reroute reason, Reroute to Fraud team › click the Review
+            note and type it › Complete review. Pause while the run finishes
+            (about ten minutes).
+      - label: The fraud team sees the earlier review
+        say: >-
+          The statement now waits in the fraud team's queue. Its next reviewer finds
+          the earlier review in the document's history: the result, the reason, the
+          note, and who wrote it.
+        do:
+          - Review Management › the Fraud team queue › the statement › Reports ›
+            History › Review Results.
+      - label: What downstream systems read
+        say: >-
+          Downstream systems read the same review result from the document, so the
+          fraud team's own tools can act on what the reviewer decided.
+        do:
+          - Document List › the statement; its Document Details show Review Result,
+            Review Reason and Review Target.
+    closing: >-
+      Policy rules stay general, routing rules hold the statements that break them,
+      and a reviewer's decision travels with the document. The details are in the
+      review routing documentation.
+    takeaways:
+      - Policy Discovery writes general rules, and says when it was given a sample
+      - A DMN routing table holds the statements that fail a policy rule
+      - Routing rules can act on what the reviewer decided
+      - Earlier reviews and their notes stay in the document's history
+    not_shown:
+      - Skip review and Release (the same dialog pattern; covered by the Document
+        Review and Reprocessing demo and the docs)
+      - The SDK, CLI and MCP views of the review result (the recorder captures the
+        browser)
+      - Policy Discovery on a policy document (the policy's own limits are kept;
+        see the Policy Discovery docs)
+      - The Policy Schema's flags on rules that hold one document's values (the
+        rules discovered here hold none; see Policy rules that may hold document
+        values in the web UI docs)
+    docs: docs/review-routing.md#routing-rules
+    category: Web User Interface
+    last_recorded:
+      date: '2026-12-01'
+      version: 0.6.17.dev1
+
+  - id: document-review-and-reprocessing
+    title: Document Review and Reprocessing
+    source: 'docs/human-review.md (Review Process, What a completed review runs, Document Editor) and docs/review-queues.md#review-results; CHANGELOG [Unreleased] Added — review results, review notes on every ending, the document History'
+    audience: Reviewers and Annotators who work review queues, and the Admins who look after them
+    hook: >-
+      You can see why a document is in review, send it back to be processed again,
+      correct its values against the page, and finish with a review note that the
+      next reviewer and downstream systems can read.
+    persona: Admin
+    duration_target: '4:30'
+    fixtures:
+      - The DMN Routing Rules profile, with the routing rule that holds a statement
+        failing the balance rule.
+      - The Default queue with one accepted reason (for example key values_corrected,
+        label Values corrected), so Complete asks for a reason.
+      - Recorded as the Admin, who works the item as the reviewer (the stack's Admin
+        signs in through single sign-on, so the recorded tab cannot switch persona).
+      - A copy of samples/bank-statement-multipage.pdf uploaded and processed before
+        recording, held in the Default queue and claimed by the Admin.
+    chapters:
+      - label: Why it is in review
+        say: >-
+          A statement is waiting for us. We open it from our tasks, and the Review
+          information panel says why it is here: the routing rule that held it and
+          its reason, and under Show details, the policy rule it failed and its
+          low-confidence fields.
+        do:
+          - Home › Tasks › the statement; show the Review information panel, then
+            open Show details.
+      - label: Send it back for reprocessing
+        say: >-
+          The values on the first page look wrong throughout, so we send the
+          statement back to be processed again, with a review note saying why.
+        do:
+          - Process Changes › Send back › type a review note › confirm. Pause while
+            the statement is processed again and held again.
+      - label: Back in review, with the earlier review
+        say: >-
+          Processed again, the statement is held once more. When we claim it, its
+          history shows the earlier review: we sent it back, with our note.
+        do:
+          - Home › Queues › the Default queue › Next item; Show details, then
+            Reports › History › Review Results; close the dialog.
+      - label: Correct the values against the page
+        say: >-
+          We step through the flagged fields, check each one against the page
+          image, and correct the values that are wrong. Our edits are saved as a
+          draft as we go.
+        do:
+          - Next alert; click the field and type the corrected value; keep to one or
+            two fields so the edit page stays short.
+      - label: Finish with a reason and a review note
+        say: >-
+          We complete the review with a reason and a review note for the teams
+          downstream. The dialog lists what the run does next: apply our
+          corrections and check the policy rules again.
+        do:
+          - Process Changes › Complete review › choose the reason › type a review
+            note › Complete. Pause while the run finishes.
+      - label: Reprocessed with the corrections
+        say: >-
+          The run writes our corrections onto the extracted values and checks the
+          statement again, and it completes. Its review result is on the document
+          for anyone who reads it.
+        do:
+          - Open the document's Document Details; show the status, Review Result,
+            Review Reason and Review Completed By.
+      - label: The history of the review
+        say: >-
+          Everything that happened is kept. The document's History shows every event
+          on its timeline, each field we changed, from and to, and each review result
+          with its note.
+        do:
+          - On the Document Details page › Reports › History; show Timeline, Field
+            Edits, then Review Results.
+    closing: >-
+      A review ends with a result, a reason and a note that travel with the
+      document, and its corrections are applied by processing it again. The
+      details are in the human review documentation.
+    takeaways:
+      - The Review information panel says why a document is in review
+      - Send back processes a document again, and its note follows it
+      - Corrections are saved as a draft and applied when the review completes
+      - Every review ends with a result, a reason and a review note
+      - History keeps each field edit and each review result
+    not_shown:
+      - Reroute (shown in the DMN Routing Rules demo)
+      - Release, Reject and an Admin's Skip review (the same dialog pattern; see the
+        human review docs)
+      - Edit Page Grouping (needs a document split in the wrong place; see
+        Regrouping pages in a review)
+    docs: docs/human-review.md#2-review-process
+    category: Web User Interface
+    last_recorded: null
+
+  - id: pii-tokenize-and-restore
+    title: Tokenize PII, restore real values
+    source: 'Feature docs/extensions/pii-anonymizer.md — Tokenize and restore mode (#2503; PRs #2546, #2547, #2548, #2549)'
+    audience: Teams in regulated settings that cannot send original document content to a generative model
+    hook: >-
+      We'll process a document without its personal data ever reaching a model. Then
+      we'll show a reviewer the real values, and only the reviewer.
+    persona: Admin
+    duration_target: '2:15'
+    fixtures:
+      - A synthetic two-page bank statement letter processed to COMPLETED under a
+        tokenize-and-restore profile with value_protection set (its fields hold
+        tokens such as [PII_CITY_0001]), processed after the tokenized review
+        image shipped so its pages show tokens rather than the blank placeholder.
+        Hard-reload the tab first so it runs the current web UI.
+      - The demo user in the PiiRevealer group plus Admin (ux_test_session.py
+        setup --group Admin, then add PiiRevealer).
+      - A base profile with no existing <base>__pii_tokens profile
+        (lending-package-sample). Delete the profile the demo creates afterwards.
+      - Start on Extensions → PII Anonymization → Config Pairing, side navigation
+        closed.
+    chapters:
+      - label: A tokenize profile from an existing one
+        say: >-
+          We start in the PII Anonymization extension. We pick the profile we
+          already process with, and choose the mode Tokenize and restore.
+        do:
+          - Base configuration profile → lending-package-sample.
+          - Mode → Tokenize and restore.
+      - label: Detection without a generative model
+        say: >-
+          Personal data is found after OCR with Amazon Comprehend and regular
+          expressions, so no model is needed to find it. Page images are replaced
+          by a placeholder, which means no page pixels reach a model either.
+        do:
+          - Leave Comprehend and Regex selected, and Text only page images. Scroll
+            so the fields are on screen.
+      - label: Custom patterns are checked as you type
+        say: >-
+          We can add our own patterns for identifiers the built-in methods don't
+          know. A pattern that could hang the tokenizer is caught before it's
+          saved.
+        do:
+          - Type a nested-quantifier pattern; the error appears and Save is
+            disabled.
+          - Replace it with a loan-number pattern (LN- followed by 8 digits).
+      - label: One profile, ready to use
+        say: >-
+          Saving creates one new profile, which stays inactive until we choose it.
+          The wizard also tells us what it changed in the copy, such as sending
+          text only to classification.
+        do:
+          - Save tokenize profile; let the "Saved, with warnings" panel settle.
+      - label: What the pipeline sees
+        say: >-
+          Here is a statement that was processed under a profile like this one. On
+          the page and in the fields, each personal value is replaced by its token,
+          and the rest of the statement stays readable. The models received only a
+          blank placeholder.
+        do:
+          - pause; open the document's Edit view; wait for the tokenized page image
+            (review-image.jpg) and the fields; resume.
+      - label: Show real values
+        say: >-
+          A reviewer in the PiiRevealer group gets one extra switch. Turning it on
+          shows the real values and the original page. Each opening is recorded in
+          an audit table.
+        do:
+          - Turn on Show real values; wait for the original page and the
+            "Real values are shown" notice.
+      - label: Corrections go back as tokens
+        say: >-
+          The reviewer can correct a value while seeing the real data. When the
+          edit is applied, it's turned back into a token, so a real value is never
+          saved in the results.
+        do:
+          - Change ZIP Code to 62704-1234 → Apply edits.
+          - Turn Show real values off; the ZIP field now reads [PII_ZIP_0002].
+    closing: >-
+      That's tokenize and restore. Models see tokens, and the real values stay with
+      the people allowed to see them. See the PII
+      Anonymization guide, under Tokenize and restore mode.
+    takeaways:
+      - Personal data is found after OCR with Comprehend and regex, so no model is needed
+      - Models get tokens and a blank page; reviewers see each value's token in place on the page
+      - Restored results with the real values are written at the end of processing
+      - PiiRevealer reviewers can see real values on demand, and each view is audited
+      - Corrections made with real values are saved back as tokens
+    not_shown:
+      - The restored result files in the extension's restricted bucket (not
+        browsable in the web UI)
+      - Retention, and what the toggle shows after it expires
+      - The masked page-image mode, and LLM detection
+      - Activating the profile and processing a document (minutes of waiting);
+        the demo uses a document processed beforehand
+    docs: docs/extensions/pii-anonymizer.md#tokenize-and-restore-mode
+    category: Access Control & Tenant Isolation
+    last_recorded:
+      date: '2026-12-15'
+      version: 0.6.19.dev1
+
+  - id: textract-insights-config-results-test-studio
+    title: Amazon Textract Insights in the IDP Accelerator
+    source: CHANGELOG [Unreleased] Added — Blueprint mode runs on Amazon Bedrock Data Automation
+      or Amazon Textract Insights; Textract Insights is an OCR backend in Pipeline mode
+    audience: Solution builders choosing a processing service for their documents
+    hook: Amazon Textract Insights is now built into the accelerator. We'll turn it on in a
+      configuration and look at a document it processed. Then we'll use Test Studio to compare
+      it with Bedrock Data Automation and with Pipeline mode, on accuracy and cost.
+    persona: Admin
+    duration_target: '3:45'
+    fixtures:
+    - The stack-managed lending-package-textract-insights profile, synced to a Textract Insights
+      project, and samples/lending_package.pdf processed under it (textract-insights/ prefix).
+    - 'realkie-fcc-verified-blueprint-bda and realkie-fcc-verified-blueprint-textract-insights:
+      copies of realkie-fcc-verified with use_aws_blueprints true and blueprint_service set,
+      each synced (Textract Insights from the UI, since the CLI needs botocore 1.44.8 or later).'
+    - realkie-fcc-verified-textract-insights (Pipeline mode, ocr.backend textract-insights)
+      for the last segment.
+    - 'Display-only scripts installed after every reload: one replaces the signed-in email and
+      the account id, one draws the highlight box and arrow.'
+    - 'Three RealKIE-FCC-Verified runs with ''3-way'' in the context: realkie-fcc-verified (Pipeline
+      mode) and the two Blueprint-mode copies. A Textract Insights document that runs for hours
+      (see docs/textract-insights.md Limitations) can be stopped so the run finishes.'
+    recording_method: 'See Recording in .claude/skills/product-demo/SKILL.md: one mark per beat
+      listed in the steps, set up and highlighted while paused, mark before resume.'
+    chapters:
+    - label: Choose the blueprint service
+      say: Blueprint mode hands a whole document to an AWS managed service. The service splits
+        it, classifies it and extracts its fields in one step. A new setting, Blueprint service,
+        chooses that service. It can be Amazon Bedrock Data Automation or Amazon Textract Insights.
+        This lending profile uses Textract Insights.
+      do:
+      - 'Beat ''Blueprint mode'' (one mark, saying: Blueprint mode hands a whole document to
+        an AWS managed service. The service splits it, classifies it and extracts its fields
+        in one step.): Configuration → lending-package-textract-insights; highlight the Use
+        AWS managed blueprints field.'
+      - 'Beat ''Choose the blueprint service'' (one mark, saying: A new setting, Blueprint service,
+        chooses that service. It can be Amazon Bedrock Data Automation or Amazon Textract Insights.
+        This lending profile uses Textract Insights.): Open the Blueprint service dropdown;
+        highlight the field with withListbox so the box covers both options.'
+    - label: One blueprint per document class
+      say: Sync blueprints creates a Textract Insights project for the profile, with one blueprint
+        for each document class. This profile's project is linked and synced. We run the sync
+        from the Actions menu, and run it again whenever the classes change.
+      do:
+      - 'Beat ''One blueprint per document class'' (one mark, saying: Sync blueprints creates
+        a Textract Insights project for the profile, with one blueprint for each document class.
+        This profile''s project is linked and synced.): Scroll to top; highlight the Blueprint
+        project linked banner.'
+      - 'Beat ''Sync from the Actions menu'' (one mark, saying: We run the sync from the Actions
+        menu, and run it again whenever the classes change.): Open Actions; highlight Sync blueprints
+        to project. Do not run it.'
+    - label: A processed document
+      say: This lending package was processed on that profile. Its details name the service
+        that processed it. Textract Insights split the package into six documents and classified
+        each one.
+      do:
+      - 'Beat ''A processed lending package'' (one mark, saying: This lending package was processed
+        on that profile. Its details name the service that processed it.): Open textract-insights/lending_package.pdf;
+        highlight Blueprint service in Document Details.'
+      - 'Beat ''Split and classified'' (one mark, saying: Textract Insights split the package
+        into six documents and classified each one.): Highlight the Document Sections table.'
+    - label: Confidence and location
+      say: Each extracted value has a confidence score and a location on the page. Here the
+        employer name is outlined on the W-2. A value below its confidence threshold is shown
+        in red, so a reviewer knows to check it.
+      do:
+      - 'Beat ''Confidence and location'' (one mark, saying: Each extracted value has a confidence
+        score and a location on the page. Here the employer name is outlined on the W-2.): Section
+        5 (W2) → Edit Data; click Highlight employer_name; highlight the field and the red box
+        on the image.'
+      - 'Beat ''Low confidence is flagged'' (one mark, saying: A value below its confidence
+        threshold is shown in red, so a reviewer knows to check it.): Highlight the employer_address
+        confidence line.'
+    - label: What it cost
+      say: The estimated cost lists the pages under Textract Insights' own metering keys. All
+        six pages matched a blueprint, so they're billed at the custom rate.
+      do:
+      - 'Beat ''What it cost'' (one mark, saying: The estimated cost lists the pages under Textract
+        Insights'' own metering keys. All six pages matched a blueprint, so they''re billed
+        at the custom rate.): Reports → Estimated Cost; highlight the two TextractInsights rows.'
+    - label: Three ways, one test set
+      say: To compare the options, we use Test Studio with Real K I E. It's a public test set
+        of seventy-five invoices from the Federal Communications Commission, with verified labels.
+        We ran the test set three times, each under its own profile. Pipeline mode uses Amazon
+        Textract to read the text and a language model to extract the fields. The other two
+        are Blueprint mode, once on each service. Pipeline mode and Bedrock Data Automation
+        finished all seventy-five documents. Textract Insights finished seventy-four, because
+        one long invoice did not complete.
+      do:
+      - 'Beat ''The Real K I E test set'' (one mark, saying: To compare the options, we use
+        Test Studio with Real K I E. It''s a public test set of seventy-five invoices from the
+        Federal Communications Commission, with verified labels.): Test Executions → choose
+        RealKIE-FCC-Verified; highlight Select Test Set.'
+      - 'Beat ''Three ways to process it'' (one mark, saying: We ran the test set three times,
+        each under its own profile. Pipeline mode uses Amazon Textract to read the text and
+        a language model to extract the fields. The other two are Blueprint mode, once on each
+        service.): Open Configuration Profile; highlight realkie-fcc-verified and the two realkie-fcc-verified-blueprint
+        options.'
+      - 'Beat ''All three runs'' (one mark, saying: Pipeline mode and Bedrock Data Automation
+        finished all seventy-five documents. Textract Insights finished seventy-four, because
+        one long invoice did not complete.): Filter Test Results by ''3-way''; highlight the
+        three rows. The counts are the recorded runs''; re-read them on a re-record.'
+    - label: Compare accuracy and cost
+      say: We select all three runs and open the comparison. Because one run has a document
+        fewer, cost per page is the fair measure. All three cost about four cents a page. On
+        this test set, Pipeline mode scored highest, at 0.814. Textract Insights followed at
+        0.808, and Bedrock Data Automation at 0.800. The configuration comparison shows the
+        two settings that separate the runs. One turns Blueprint mode on, and the other chooses
+        the service that runs it.
+      do:
+      - 'Beat ''Compare the runs'' (one mark, saying: We select all three runs and open the
+        comparison.): Select the three rows; highlight Test Comparison (3).'
+      - 'Beat ''Cost per page'' (one mark, saying: Because one run has a document fewer, cost
+        per page is the fair measure. All three cost about four cents a page.): Open the comparison
+        (about 40 s to load, while paused); highlight Avg Cost/Page.'
+      - 'Beat ''Accuracy'' (one mark, saying: On this test set, Pipeline mode scored highest,
+        at 0.814. Textract Insights followed at 0.808, and Bedrock Data Automation at 0.800.):
+        Highlight Average Weighted Overall Score. The figures are the recorded runs''; re-read
+        them on a re-record.'
+      - 'Beat ''What differs'' (one mark, saying: The configuration comparison shows the two
+        settings that separate the runs. One turns Blueprint mode on, and the other chooses
+        the service that runs it.): Scroll to Configuration Comparison; box the use_aws_blueprints
+        and blueprint_service rows separately, finding each by its first cell (the notes row
+        also contains the text use_aws_blueprints).'
+    - label: Also an OCR backend
+      say: Textract Insights can also run just the OCR step in Pipeline mode. That takes one
+        setting, the OCR backend.
+      do:
+      - 'Beat ''Also an OCR backend'' (one mark, saying: Textract Insights can also run just
+        the OCR step in Pipeline mode. That takes one setting, the OCR backend.): Configuration
+        → realkie-fcc-verified-textract-insights → OCR; highlight OCR backend.'
+    closing: Textract Insights is one setting away, as the service behind Blueprint mode or
+      as an OCR backend. Test Studio measures what each option does for your own documents.
+      See the Amazon Textract Insights page of the documentation.
+    takeaways:
+    - Blueprint service chooses Bedrock Data Automation or Amazon Textract Insights per profile
+    - Sync blueprints turns your existing classes into a Textract Insights project
+    - Results keep per-field confidence and locations, and pages are metered per service
+    - Test Studio compares Pipeline mode and both Blueprint services on your own documents
+    - Textract Insights can also be the OCR step of Pipeline mode
+    not_shown:
+    - 'ExtractBench Pro in Blueprint mode: many of its classes exceed blueprint field limits,
+      and the account''s BDA blueprint quota was full.'
+    - The long RealKIE invoice's Textract Insights job, which fails after about 2 hours (reported
+      to the service).
+    - Region availability and account access for Textract Insights (in the docs).
+    docs: docs/textract-insights.md
+    category: Configuration & Management
+    last_recorded:
+      date: '2026-12-18'
+      version: 0.6.19.dev2

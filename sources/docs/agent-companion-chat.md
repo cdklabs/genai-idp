@@ -1,5 +1,6 @@
 ---
 title: "Agent Companion Chat"
+description: "Conversational agent for document analysis"
 ---
 
 Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
@@ -24,6 +25,7 @@ The Agent Companion Chat provides an intelligent conversational interface throug
 - **Session Persistence**: Conversations are saved and resume where you left off
 - **Sample Prompts**: Pre-defined queries to help you get started quickly
 - **Privacy Controls**: Optional Code Intelligence with user consent for external services
+- **CLI & SDK Access**: Use the Analytics and Error Analyzer agents from the terminal via `idp-cli chat` (which can also include the Code Intelligence and External MCP agents, with a flag for each) or programmatically via `IDPClient.chat` — see [IDP CLI chat command](./idp-cli.md#chat)
 
 Updated Demo Video: 
 https://github.com/user-attachments/assets/c48b9e48-e0d4-457c-8c95-8cdb7a9d332b
@@ -87,13 +89,66 @@ The Agent Companion Chat includes an optional Code Intelligence Agent that can p
 3. **Use other agents** (Analytics, Error Analyzer) for queries involving your actual system data
 4. **Enable only when needed** for generic code help, then disable it again
 
+### Opt-in agents and conversations that hold your data
+
+Two kinds of agent send their query to a service outside your deployment: the Code
+Intelligence Agent and every External MCP agent. Each kind is off until you turn it
+on for the conversation, with its own checkbox under the chat input ("Enable Code
+Intelligence Agent", "Enable External MCP agents"). A new conversation starts with
+both off.
+
+The Analytics Agent and the Error Analyzer Agent read your deployment's own data —
+the reporting database, logs and execution records — and their results stay in the
+conversation's memory for the turns that follow. So the two kinds of agent are
+never used in the same conversation:
+
+- Once the Analytics Agent or the Error Analyzer Agent has returned a result in a
+  conversation, Code Intelligence and External MCP agents are left out of it from
+  then on, whatever the checkboxes say. This also holds for a second turn running
+  at the same time on the same conversation, for example in another browser tab:
+  an opt-in agent checks again just before it runs. Within the turn that produced the result, an
+  opt-in agent that had already been made available answers that it is not
+  available once those results have been returned, instead of running.
+- Turning on either opt-in in such a conversation starts a new conversation, with
+  empty memory, and a short notice above the chat input says why. A message sent
+  with an opt-in on to such a conversation through the API is handled the same
+  way: it is stored and answered in a new session, and the response (or, when
+  streaming, a `session_replaced` event) carries the new session id.
+
+The record that a conversation holds those results is kept on the session's owner
+record in `ChatSessionOwnersTable`, which belongs to one signed-in user, so it
+applies to that user's conversation and no other. That record is kept for the
+data-retention period (`DataRetentionInDays`) after the conversation's last turn,
+plus an hour. The conversation's memory is kept for the same retention period after
+its last write, so it expires first, and memory past its expiry is not loaded even
+before DynamoDB deletes it: a conversation resumed after both have expired starts
+with neither its memory nor the record. Memory written before this behaviour was
+introduced carries no expiry.
+
+The same agent selection and the same within-turn rule apply wherever the
+orchestrator is built: the Agent Analysis page (`submitAgentQuery`, where
+selecting an opt-in agent is the opt-in to it; see
+[Agent Analysis](agent-analysis.md#agent-selection)), `idp-cli chat`, which
+includes the Code Intelligence Agent and External MCP agents only with
+`--enable-code-intelligence` and `--enable-external-mcp-agents` respectively, and
+the SDK's `client.chat`, which includes them only with `enable_code_intelligence`
+and `enable_external_mcp_agents`. None of them includes the Quick Start agent.
+Those routes keep no record on `ChatSessionOwnersTable`: a `submitAgentQuery` job
+is a single turn with no conversation memory, and the CLI and the SDK, which run
+with the operator's AWS credentials rather than as a signed-in user, include an
+opt-in agent only in a session they have just started. The CLI starts a new
+session on every run. The SDK continues such a session only through the client
+that started it, in the same process, with the same opt-ins, and refuses any other
+request naming it (see [Chat Operations](idp-sdk.md#chat-operations)), so the rule
+is applied for as long as that session's orchestrator lives.
+
 ### Data Storage and Retention
 
 **Conversation History**:
 - All conversations are stored in DynamoDB within your AWS account
 - Conversation history is retained for the duration of your session
 - Data remains within your AWS environment and is subject to your AWS security policies
-- No conversation data is sent to external services except when Code Intelligence is enabled and invoked
+- No conversation data is sent to external services except when Code Intelligence or External MCP agents are enabled and invoked, and never from a conversation that holds Analytics or Error Analyzer results (see above)
 
 **Session Isolation**:
 - Each conversation has a unique session ID
@@ -109,9 +164,9 @@ The Agent Companion Chat uses a session-based architecture that differs fundamen
 ### System Components
 
 ```
-User → Web UI → AppSync GraphQL API → Lambda Functions:
-                                      ├── agent_chat_resolver (Entry point)
-                                      └── agent_chat_processor (Agent execution)
+User → Web UI → API Gateway REST API → dispatcher Lambda → Lambda Functions:
+                (POST /op/{field},     (idp_common          ├── agent_chat_resolver (Entry point)
+                 Cognito authorizer)    .api_adapter)       └── agent_chat_processor (Agent execution)
                                                 ↓
                                       Agent System:
                                       ├── Orchestrator Agent (Router)
@@ -124,7 +179,7 @@ User → Web UI → AppSync GraphQL API → Lambda Functions:
                                       ├── ChatMessagesTable (Message storage)
                                       └── ChatMemoryTable (Conversation history)
                                                 ↓
-Results ← Web UI ← AppSync Subscription ← Real-time Updates
+Tokens ← Web UI ← Lambda Function URL (RESPONSE_STREAM, SigV4, read directly by the browser)
 ```
 
 ### Architecture Transformation
@@ -142,7 +197,7 @@ The companion chat introduces a fundamentally different interaction model from t
 | **Streaming** | Final result only | Real-time progressive updates with sub-agent visibility |
 | **Follow-up Questions** | Not supported (each query independent) | Supported (remembers conversation context) |
 | **UI Location** | Agent Analysis page | Agent Chat page |
-| **GraphQL Operations** | `submitAgentQuery`, `getAgentJobStatus` | `sendAgentChatMessage`, `onAgentChatMessageUpdate` |
+| **API Operations** | `submitAgentQuery`, `getAgentJobStatus` | `sendAgentChatMessage`, `getChatMessages`; replies arrive over the streaming Lambda Function URL rather than a subscription |
 
 ### Multi-Agent System
 
@@ -171,17 +226,27 @@ The Agent Companion Chat uses a multi-agent architecture with:
 
 ### Real-Time Streaming
 
-Messages stream in real-time using AWS AppSync GraphQL subscriptions:
+Messages stream in real time over a **Lambda Function URL** with
+`InvokeMode=RESPONSE_STREAM`, which the browser reads directly as
+Server-Sent Events. This is the one flow in the solution that keeps true
+sub-second push rather than polling — see
+[AppSync → REST API Migration](./migration-appsync-to-rest.md) §3.
 
 **Streaming Flow**:
-1. User sends message via GraphQL mutation
+1. User sends message through the REST API (`POST /op/sendAgentChatMessage`)
 2. Message stored in ChatMessagesTable
 3. agent_chat_processor invoked asynchronously
 4. Agent loads conversation history from ChatMemoryTable
 5. Agent processes query and streams response chunks
-6. Chunks published via AppSync subscription
+6. Chunks written to the streaming response body, which the browser is already reading
 7. UI displays chunks progressively
 8. Complete turn saved to ChatMemoryTable
+
+The Function URL is `AuthType=AWS_IAM`: the browser SigV4-signs the request with
+its authenticated Cognito Identity Pool credentials, so AWS rejects an
+unauthenticated reader at the function edge. Because the browser addresses the
+Function URL directly, streaming behaves identically under CloudFront and under
+the API Gateway hosting option (API Gateway buffers responses and cannot stream).
 
 **Benefits**:
 - Users see responses immediately as they're generated
@@ -225,6 +290,18 @@ The Agent Companion Chat implements a security-first design:
 - Only calls each agent once per user query to prevent redundant calls
 - Automatically detects when Code Intelligence is disabled
 - Provides clear stopping criteria to avoid unnecessary tool usage
+- Answers in the language the web UI is in. In French (Canada) or Korean it writes its
+  replies in that language and names screens and settings as that language shows them
+  (for example **Configuration › Afficher/modifier la configuration** in French). The
+  Analytics and Error Analyzer agents are given the language too, so the titles and
+  headings of their tables and charts, and the working text they stream into the
+  tool-activity block, are in it; the queries and searches they run are as they are in
+  English. The Code Intelligence agent and external MCP agents are not given it, because
+  their queries go to services outside the deployment, so their working text in the
+  tool-activity block stays English while the reply that uses it is in the chosen
+  language. The chat sends the UI's language with each message, and only an exact match
+  for one of the UI's translated languages changes the reply language; any other value
+  is treated as English, and English replies are unchanged
 
 ### Analytics Agent
 
@@ -280,7 +357,7 @@ The Analytics Agent has access to four specialized tools:
    - Generates visualizations and tables from query data
    - Uses Pandas, Matplotlib, and other standard Python libraries
    - Outputs JSON-formatted charts and tables for web display
-   - Runs in isolated AgentCore sandbox for security
+   - Runs in an AgentCore Code Interpreter session with no AWS credentials and no public internet access; the session can still reach Amazon S3 in its region (see [Network reach of the Python interpreter](agent-analysis.md#network-reach-of-the-python-interpreter))
 
 **Workflow**:
 1. Agent explores database schema using Database Info tool
@@ -364,7 +441,8 @@ More information of the agent can be found in error-analyzer.md
 2. Click to enable or disable
 3. When disabled, the orchestrator won't route queries to this agent
 4. Your preference is saved for the session
-5. **Recommendation**: Keep disabled unless you specifically need code assistance and are certain your queries contain no sensitive information
+5. In a conversation that already holds Analytics or Error Analyzer results, enabling it starts a new conversation (see [Opt-in agents and conversations that hold your data](#opt-in-agents-and-conversations-that-hold-your-data))
+6. **Recommendation**: Keep disabled unless you specifically need code assistance and are certain your queries contain no sensitive information
 
 ### MCP Integration
 
@@ -391,6 +469,10 @@ More information of the agent can be found in error-analyzer.md
 "Retrieve data from our custom analytics platform"
 ```
 
+**Enabling External MCP agents**:
+- External MCP agents are off by default in every conversation. Turn on "Enable External MCP agents" under the chat input to include them, or pass `enableExternalMcpAgents: true` with the message through the API.
+- Like Code Intelligence, they are never used in a conversation that holds Analytics or Error Analyzer results, and enabling them there starts a new conversation (see [Opt-in agents and conversations that hold your data](#opt-in-agents-and-conversations-that-hold-your-data)).
+
 **Setting Up MCP Integration**:
 
 For detailed instructions on integrating custom MCP agents, see the [Custom MCP Agent Documentation](./custom-MCP-agent.md).
@@ -407,9 +489,23 @@ For detailed instructions on integrating custom MCP agents, see the [Custom MCP 
 ### Accessing the Feature
 
 1. Log in to the GenAI IDP Web UI
-2. Navigate to the **Agent Chat** section in the main navigation
+2. Open **Assistants › Agent Chat** in the side navigation
 3. The chat interface opens with a welcome message and sample prompts
 4. Start typing your question or click a sample prompt to begin
+
+**Who sees it.** The side navigation shows **Agent Chat** (in the **Assistants**
+section) to Admins only. The `sendAgentChatMessage` operation itself allows the
+Admin, Author and Viewer groups (see [rbac.md](rbac.md)), so an Author or a Viewer
+who opens the page's route can still chat; only the navigation link is Admin-only.
+
+**Setting up the system is Quick Start's job.** Agent Chat answers questions about
+your documents, analytics, errors and the codebase; it does not author schemas,
+create configuration versions or change configuration. When you ask for that, the
+orchestrator tells you it is handled by the separate **Quick Start** assistant, which
+an Admin opens with the **Quick Start** button at the top of the side navigation (see
+[Quick Start](quick-start.md)). Both chat routes, the REST mutation and the streaming
+Function URL, refuse a Quick Start turn from anyone who is not an Admin, and from
+everyone on a deployment with `EnableQuickStartWidget=false`.
 
 ### Your First Conversation
 
@@ -452,18 +548,23 @@ The chat interface provides sample prompts to help you get started:
 - This creates a new session and clears conversation history
 - Previous conversations are saved but not accessible in the current session
 
-**Code Intelligence Toggle**:
-- Located near the top of the chat interface
-- Shows current status (enabled/disabled)
+**Code Intelligence and External MCP Toggles**:
+- Located under the chat input
+- Show current status (enabled/disabled); both start disabled in a new conversation
 - Click to toggle on or off
 - Changes take effect immediately for new messages
+- In a conversation that holds Analytics or Error Analyzer results, turning either on starts a new conversation and shows a notice
 
 ### Understanding Responses
 
 **Message Types**:
 
 1. **Text Responses**: Standard conversational answers with Markdown formatting
-2. **Structured Data**: Automatically rendered charts, tables, or formatted code
+2. **Structured Data**: Automatically rendered charts, tables, or formatted code.
+   A reply is shown as a table or chart only when the Analytics agent returned one
+   in that turn. A JSON table that another agent quotes in its answer, such as the
+   Code Intelligence agent explaining how the chat formats a table, stays part of
+   that answer's text
 3. **Tool Usage**: Expandable sections showing agent tool executions
 4. **Error Messages**: Clear error notifications if something goes wrong
 
@@ -634,10 +735,17 @@ Agent: "You can add validation by including criteria in your config..."
 
 ## Configuration
 
-**Supported Models**:
-- `us.anthropic.claude-3-7-sonnet-20250219-v1:0` 
-- `us.anthropic.claude-sonnet-4-20250514-v1:0` (Default - Best for complex reasoning)
-- `us.anthropic.claude-3-5-sonnet-20241022-v2:0` 
+**Supported Models**: the configuration editor offers every model in the
+`agents.chat_companion.model_id` enum of the configuration schema in
+`patterns/unified/template.yaml`, in its `us.`, `eu.` and `global.` forms. Common
+choices:
+- `us.anthropic.claude-haiku-4-5-20251001-v1:0` (Default - fast and inexpensive for conversational use)
+- `us.anthropic.claude-sonnet-4-6` (Best for complex reasoning)
+- `us.anthropic.claude-sonnet-5`
+- `us.anthropic.claude-sonnet-5-5`
+- `us.anthropic.claude-sonnet-5-6` and `us.anthropic.claude-opus-5-6` (thinking cannot be turned off; no `eu.` profile, so EU stacks use the `global.` forms)
+- `us.anthropic.claude-haiku-5-5`
+- `us.anthropic.claude-sonnet-4-5-20250929-v1:0` (legacy from 2026-10-08, end of life 2027-04-08)
 - `us.amazon.nova-pro-v1:0` (AWS native option)
 - `us.amazon.nova-lite-v1:0` (Lightweight option)
 
@@ -651,19 +759,38 @@ The feature automatically creates:
 - **Lambda Functions**: 
   - `agent_chat_resolver`: Entry point for messages
   - `agent_chat_processor`: Agent execution and streaming
-- **AppSync Resolvers**: GraphQL API endpoints for web UI integration
+- **API Resolvers**: the chat operations the REST API dispatcher routes to (`nested/api-resolvers/`)
+- **Chat Stream Processor**: `src/lambda/chat_stream_processor`, exposed as a Lambda Function URL for token streaming
 - **IAM Roles**: Minimal permissions for secure operation
 
 ### Environment Variables
 
-Key configuration settings:
+Set on `AgentChatProcessorFunction` and `ChatStreamProcessorFunction` in
+`template.yaml`. These are the ones worth knowing; read the template for the
+full set.
 
 - `CHAT_MESSAGES_TABLE`: DynamoDB table for message storage
-- `CHAT_MEMORY_TABLE`: DynamoDB table for conversation history
-- `ORCHESTRATOR_MODEL_ID`: AI model for orchestrator agent
-- `ANALYTICS_TABLE`: DynamoDB table for analytics job tracking
-- `ATHENA_DATABASE`: Database containing processed document data
-- `LOG_LEVEL`: Logging verbosity (INFO, DEBUG, ERROR)
+- `CHAT_SESSIONS_TABLE`: DynamoDB table of sessions, used for the ownership check
+- `ID_HELPER_CHAT_MEMORY_TABLE`: DynamoDB table for conversation history. When
+  unset the processor logs a warning and runs without persisting memory
+- `MEMORY_METHOD`: memory backend, `dynamodb`
+- `MAX_CONVERSATION_TURNS`: sliding-window size, `20`
+- `MAX_MESSAGE_SIZE_KB`: per-message truncation threshold, `8.5`
+- `STREAMING_ENABLED`: whether the processor emits incremental chunks
+- `CONFIGURATION_TABLE_NAME`: DynamoDB table the agent model IDs are read from
+- `ATHENA_DATABASE`, `ATHENA_OUTPUT_LOCATION`: the analytics agent's query target
+- `LOG_LEVEL`, `STRANDS_LOG_LEVEL`: logging verbosity (INFO, DEBUG, ERROR)
+
+`ChatStreamProcessorFunction` adds the Lambda Web Adapter trio
+(`AWS_LAMBDA_EXEC_WRAPPER`, `AWS_LWA_INVOKE_MODE=response_stream`, `PORT`)
+that makes response streaming work.
+
+**The agent model IDs are not environment variables.** The orchestrator and
+chat companion model comes from configuration, read as
+`config.agents.chat_companion.model_id` in
+`lib/idp_common_pkg/idp_common/agents/orchestrator/config.py`, which resolves
+against the Configuration table named by `CONFIGURATION_TABLE_NAME`. Change it
+in the UI Configuration panel, not by setting a variable.
 
 
 ## Troubleshooting
@@ -735,7 +862,7 @@ Key configuration settings:
   - `/aws/lambda/agent_chat_resolver`
   - `/aws/lambda/agent_chat_processor`
 - **DynamoDB Console**: View messages and conversation history directly
-- **AppSync Console**: Monitor GraphQL API requests and subscriptions
+- **API Gateway Console**: Monitor REST API requests, and the dispatcher Lambda's log group for per-operation detail
 - **Agent Messages**: Real-time display of agent reasoning in web UI
 
 ### Performance Optimization
@@ -758,7 +885,7 @@ The Agent Companion Chat feature uses several AWS services that incur costs:
 - **Amazon Bedrock**: Model inference costs for agent processing (varies by model and token usage)
 - **AWS Lambda**: Function execution costs for resolver and processor functions
 - **Amazon DynamoDB**: Storage and request costs for messages and conversation history
-- **AWS AppSync**: GraphQL API request and subscription costs
+- **Amazon API Gateway**: REST API request costs for chat operations and status polls
 - **Amazon CloudWatch**: Log storage and monitoring costs
 - **Amazon Athena**: Query execution costs (when Analytics Agent is used)
 - **AWS Bedrock AgentCore**: Code interpreter session costs (when Analytics Agent generates visualizations)

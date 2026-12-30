@@ -14,6 +14,19 @@ Parameters:
     Type: String
     Description: 'Prefix for the S3 bucket name'
     Default: genaiic-sdlc-sourcecode
+
+  PipelineTriggerRoleName:
+    Type: String
+    Default: genaiic-sdlc-pipeline-trigger-role
+    Description: >-
+      Name of the role EventBridge uses to start the pipeline. IAM names are
+      global, so a copy of this stack in a second region needs its own, for
+      example genaiic-sdlc-pipeline-trigger-role-eu-central-1. The default is the
+      name the us-east-1 stack already carries, so that stack keeps its role.
+  FailureAgentRoleName:
+    Type: String
+    Description: 'Name of the read-only role the CI failure-analysis agent assumes. Created by scripts/sdlc/cfn/sdlc-iam-role.yml as <BuilderRoleName>-failure-agent; must match that stack.'
+    Default: genaiic-sdlc-role-failure-agent
   
   FileKey:
     Type: String
@@ -30,11 +43,277 @@ Parameters:
     Description: 'ARN of customer-managed KMS key for encrypting CodePipeline artifacts'
     Default: ''
 
+  VpcId:
+    Type: String
+    Description: '(Optional) VPC ID for CodeBuild to run in private network'
+    Default: ''
+
+  PrivateSubnetIds:
+    Type: CommaDelimitedList
+    Description: '(Optional) Private subnet IDs for CodeBuild VPC config'
+    Default: ''
+
+  CodeBuildSecurityGroupId:
+    Type: String
+    Description: '(Optional) Security group for CodeBuild VPC config'
+    Default: ''
+
+  FailureNotificationEmail:
+    Type: String
+    Description: >-
+      (Optional) Email address subscribed to CI failure notifications. The
+      deployment script publishes the AI failure root-cause summary to an SNS
+      topic on every failed run; the subscription must be confirmed once via
+      the email AWS sends. Additional subscribers can be added to the topic
+      manually.
+    Default: ''
+
+  CreateTestVpc:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'true'
+    Description: >-
+      Create a PERSISTENT test VPC (2 private subnets, NAT egress, a Lambda
+      security group, and an execute-api interface endpoint) owned by this
+      pipeline stack and reused by every CI run. The deployment-variant probes
+      that require a VPC (headless Jobs API, PRIVATE API Gateway hosting)
+      reference it instead of standing up a throwaway VPC per run - so no probe
+      creates/destroys VPCs, they all run in parallel, and the account's 5-VPC
+      quota is never exhausted. Its ids are handed to CodeBuild as
+      IDP_TEST_VPC_ID / IDP_TEST_PRIVATE_SUBNET_IDS / IDP_TEST_LAMBDA_SG_ID /
+      IDP_TEST_APIGW_VPCE_ID. Set 'false' to skip it (VPC-requiring probes then
+      skip themselves with a logged note). NOTE: a NAT gateway carries a small
+      standing cost (~US$32/mo + data) - this is the deliberate trade for
+      quota-safe, fully-parallel VPC probes.
+
+  BuildKitImage:
+    Type: String
+    Default: ''
+    Description: >-
+      BuildKit image the deployment's publish creates its idp-publish builder from,
+      as <ref>@sha256:<digest>. Empty uses the pin in images/base-images.lock.json,
+      which is on Docker Hub; point it at a copy in this account's ECR (or a
+      pull-through cache) to avoid Docker Hub's anonymous pull limits.
+  TestVpcCidr:
+    Type: String
+    Default: 10.30.0.0/16
+    Description: CIDR for the persistent CI test VPC (must not overlap other VPCs).
+
 Conditions:
   CreateKMSKey: !Equals [!Ref KMSKeyArn, '']
   CreateCodeBuildRole: !Equals [!Ref CodeBuildRoleArn, '']
+  DeployInVPC: !Not [!Equals [!Ref VpcId, '']]
+  HasNotificationEmail: !Not [!Equals [!Ref FailureNotificationEmail, '']]
+  MakeTestVpc: !Equals [!Ref CreateTestVpc, 'true']
 
 Resources:
+  # ==========================================================================
+  # Persistent CI test VPC (gated by CreateTestVpc, default true)
+  #
+  # Owned by THIS pipeline stack and reused by every CI run - the harness never
+  # creates or destroys a VPC. Deployment-variant probes that require a VPC
+  # (headless Jobs API, PRIVATE API Gateway hosting) reference these ids, passed
+  # to CodeBuild as env vars below. This is the same topology as the retired
+  # per-run scripts/sdlc/apigw-hosting-test-vpc.yaml (2 private subnets across
+  # AZs, NAT egress, a Lambda SG, one execute-api interface endpoint), but
+  # standing rather than throwaway, so:
+  #   * no VPC create/destroy churn or ENI-leak teardown failures per run,
+  #   * VPC probes run fully in parallel with everything else (no quota gating),
+  #   * concurrent pipelines share it read-only (probes reference, never mutate).
+  # Test fixture: no flow logs, permissive egress.
+  # ==========================================================================
+  TestVpc:
+    Type: AWS::EC2::VPC
+    Condition: MakeTestVpc
+    # checkov:skip=CKV_AWS_178: "VPC flow logs not required for a persistent CI test VPC."
+    Properties:
+      CidrBlock: !Ref TestVpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-test-vpc"
+
+  TestVpcPrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Condition: MakeTestVpc
+    Properties:
+      VpcId: !Ref TestVpc
+      CidrBlock: !Select [0, !Cidr [!Ref TestVpcCidr, 4, 8]]
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-test-private-1"
+
+  TestVpcPrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Condition: MakeTestVpc
+    Properties:
+      VpcId: !Ref TestVpc
+      CidrBlock: !Select [1, !Cidr [!Ref TestVpcCidr, 4, 8]]
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-test-private-2"
+
+  # Public subnet hosting the NAT gateway.
+  TestVpcPublicSubnet:
+    Type: AWS::EC2::Subnet
+    Condition: MakeTestVpc
+    Properties:
+      VpcId: !Ref TestVpc
+      CidrBlock: !Select [2, !Cidr [!Ref TestVpcCidr, 4, 8]]
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-test-public"
+
+  TestVpcInternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Condition: MakeTestVpc
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-test-igw"
+
+  TestVpcIGWAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Condition: MakeTestVpc
+    Properties:
+      VpcId: !Ref TestVpc
+      InternetGatewayId: !Ref TestVpcInternetGateway
+
+  TestVpcPublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Condition: MakeTestVpc
+    Properties:
+      VpcId: !Ref TestVpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-test-public-rt"
+
+  TestVpcPublicDefaultRoute:
+    Type: AWS::EC2::Route
+    Condition: MakeTestVpc
+    DependsOn: TestVpcIGWAttachment
+    Properties:
+      RouteTableId: !Ref TestVpcPublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref TestVpcInternetGateway
+
+  TestVpcPublicSubnetRTA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: MakeTestVpc
+    Properties:
+      SubnetId: !Ref TestVpcPublicSubnet
+      RouteTableId: !Ref TestVpcPublicRouteTable
+
+  TestVpcNATGatewayEIP:
+    Type: AWS::EC2::EIP
+    Condition: MakeTestVpc
+    Properties:
+      Domain: vpc
+
+  TestVpcNATGateway:
+    Type: AWS::EC2::NatGateway
+    Condition: MakeTestVpc
+    Properties:
+      AllocationId: !GetAtt TestVpcNATGatewayEIP.AllocationId
+      SubnetId: !Ref TestVpcPublicSubnet
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-test-nat"
+
+  TestVpcPrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Condition: MakeTestVpc
+    Properties:
+      VpcId: !Ref TestVpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-test-private-rt"
+
+  TestVpcPrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Condition: MakeTestVpc
+    Properties:
+      RouteTableId: !Ref TestVpcPrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref TestVpcNATGateway
+
+  TestVpcPrivateSubnet1RTA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: MakeTestVpc
+    Properties:
+      SubnetId: !Ref TestVpcPrivateSubnet1
+      RouteTableId: !Ref TestVpcPrivateRouteTable
+
+  TestVpcPrivateSubnet2RTA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: MakeTestVpc
+    Properties:
+      SubnetId: !Ref TestVpcPrivateSubnet2
+      RouteTableId: !Ref TestVpcPrivateRouteTable
+
+  # Security group for in-VPC IDP Lambdas. Allows all outbound (reaches AWS
+  # services via NAT); passed as the IDP stack's LambdaSecurityGroupId.
+  TestVpcLambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: MakeTestVpc
+    # checkov:skip=CKV_AWS_382: "Test VPC - permissive egress so Lambdas reach AWS services via NAT."
+    Properties:
+      GroupDescription: !Sub "${AWS::StackName} IDP Lambda SG (CI test VPC)"
+      VpcId: !Ref TestVpc
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: "Allow all outbound (AWS services via NAT)"
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-test-lambda-sg"
+
+  # Security group for the execute-api interface endpoint: allow 443 from the
+  # VPC CIDR so in-VPC clients (and the private REST API's callers) reach it.
+  TestVpcEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: MakeTestVpc
+    Properties:
+      GroupDescription: !Sub "${AWS::StackName} execute-api VPCE SG (CI test VPC)"
+      VpcId: !Ref TestVpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref TestVpcCidr
+          Description: "HTTPS from within the VPC"
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: "Allow all outbound"
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-test-vpce-sg"
+
+  # The single interface endpoint the PRIVATE REST API / headless Jobs API
+  # require. Private DNS makes "<api-id>.execute-api.<region>.amazonaws.com"
+  # resolve to this VPCE inside the VPC.
+  TestVpcExecuteApiEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: MakeTestVpc
+    Properties:
+      VpcId: !Ref TestVpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.execute-api"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - !Ref TestVpcPrivateSubnet1
+        - !Ref TestVpcPrivateSubnet2
+      SecurityGroupIds:
+        - !Ref TestVpcEndpointSecurityGroup
+
   PipelineKMSKey:
     Type: AWS::KMS::Key
     Condition: CreateKMSKey
@@ -47,13 +326,13 @@ Resources:
           - Sid: Enable IAM User Permissions
             Effect: Allow
             Principal:
-              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
             Action: 'kms:*'
             Resource: '*'
           - Sid: Allow CodePipeline Service
             Effect: Allow
             Principal:
-              Service: codepipeline.amazonaws.com
+              Service: !Sub 'codepipeline.${AWS::URLSuffix}'
             Action:
               - 'kms:Decrypt'
               - 'kms:GenerateDataKey'
@@ -61,7 +340,7 @@ Resources:
           - Sid: Allow CodeBuild Service
             Effect: Allow
             Principal:
-              Service: codebuild.amazonaws.com
+              Service: !Sub 'codebuild.${AWS::URLSuffix}'
             Action:
               - 'kms:Decrypt'
               - 'kms:GenerateDataKey'
@@ -82,7 +361,7 @@ Resources:
           Statement:
             - Effect: Allow
               Principal:
-                Service: codepipeline.amazonaws.com
+                Service: !Sub 'codepipeline.${AWS::URLSuffix}'
               Action: 'sts:AssumeRole'
         Policies:
           - PolicyName: CodePipelinePolicy
@@ -97,10 +376,10 @@ Resources:
                     - 's3:ListBucket'
                     - 's3:PutObject'
                   Resource:
-                    - !Sub 'arn:aws:s3:::${BucketNamePrefix}-${AWS::AccountId}-${AWS::Region}/*'
-                    - !Sub 'arn:aws:s3:::${ArtifactBucket}/*'
-                    - !Sub 'arn:aws:s3:::${BucketNamePrefix}-${AWS::AccountId}-${AWS::Region}'
-                    - !Sub 'arn:aws:s3:::${ArtifactBucket}'
+                    - !Sub 'arn:${AWS::Partition}:s3:::${BucketNamePrefix}-${AWS::AccountId}-${AWS::Region}/*'
+                    - !Sub 'arn:${AWS::Partition}:s3:::${ArtifactBucket}/*'
+                    - !Sub 'arn:${AWS::Partition}:s3:::${BucketNamePrefix}-${AWS::AccountId}-${AWS::Region}'
+                    - !Sub 'arn:${AWS::Partition}:s3:::${ArtifactBucket}'
                 - Effect: Allow
                   Action:
                     - 'codebuild:BatchGetBuilds'
@@ -122,15 +401,18 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
+          - id: F3
+            reason: "CodeBuild role requires broad permissions for dynamic deployment operations. Scoped to SDLC pipeline only. All operations logged in CloudTrail."
           - id: W11
             reason: "Some IAM List/Get operations and service-linked roles require wildcard resources"
     Properties:
+      MaxSessionDuration: 14400  # 4 hours - allows tests to run beyond default 60-minute token expiration
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
           - Effect: Allow
             Principal:
-              Service: codebuild.amazonaws.com
+              Service: !Sub 'codebuild.${AWS::URLSuffix}'
             Action: 'sts:AssumeRole'
       Policies:
         - PolicyName: CloudFormationAccess
@@ -141,13 +423,58 @@ Resources:
                 Action:
                   - cloudformation:*
                 Resource: 
-                  - !Sub 'arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/idp-*'
-                  - !Sub 'arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/idp-*/*'
-              # ValidateTemplate doesn't support resource-level permissions
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/idp-*'
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/idp-*/*'
+              # ValidateTemplate and ListStacks don't support resource-level
+              # permissions (list/global ops), so they need Resource '*'.
+              # ListStacks is used by the startup reapers
+              # (cleanup_stale_idp_stacks / _buckets / _apigw_test_vpcs) to find
+              # leaked stacks from interrupted prior runs; without it those
+              # reapers fail with AccessDenied (best-effort, but noisy) and can't
+              # converge leaked resources.
               - Effect: Allow
                 Action:
                   - cloudformation:ValidateTemplate
+                  - cloudformation:ListStacks
                 Resource: '*'
+              # `idp-cli upgrade check`, which the weekly CloudFormation-upgrade
+              # run (scripts/sdlc/cfn_upgrade_test.py) runs before and after its
+              # update, lists the importers of each export the release changes, so
+              # that it can name an extension stack that must be updated first.
+              # ListImports supports no resource-level permission; it returns stack
+              # names only. Without it the check reports that it could not list
+              # them and the run records that in its summary.
+              - Effect: Allow
+                Action:
+                  - cloudformation:ListImports
+                Resource: '*'
+              # A template that declares the SAM transform is processed through a
+              # change set, and CloudFormation authorises that change set against
+              # the transform's own AWS-owned ARN as well as the stack. The feature
+              # extensions the variant probes install keep the transform, so
+              # without this their create is refused in its first seconds and
+              # OnFailure=DELETE removes the stack (the piitok probe, 2026-12-18).
+              - Effect: Allow
+                Action:
+                  - cloudformation:CreateChangeSet
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31'
+        - PolicyName: HostValueReadAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # idp-feature-cli deploy reads the host's published value set,
+              # /idp/<host>/ContractVersion, with the installing identity before it
+              # creates the feature stack, and refuses an unreadable set rather
+              # than installing against the wrong source. The variant probes
+              # install extensions onto their own idp-* hosts, so this role is that
+              # identity (the piitok probe, 2026-12-22). Read only, and only under
+              # the hosts this pipeline deploys.
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/idp/idp-*'
         - PolicyName: LimitedIAMAccess
           PolicyDocument:
             Version: '2012-10-17'
@@ -163,29 +490,31 @@ Resources:
                 Action:
                   - iam:*
                 Resource:
-                  - !Sub 'arn:aws:iam::${AWS::AccountId}:role/idp-*'
-                  - !Sub 'arn:aws:iam::${AWS::AccountId}:policy/idp-*'
-                  - !Sub 'arn:aws:iam::${AWS::AccountId}:instance-profile/idp-*'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/idp-*'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/idp-*'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/idp-*'
               # PassRole for CloudFormation service role
               - Effect: Allow
                 Action:
                   - iam:PassRole
-                Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/idp-*'
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/idp-*'
                 Condition:
                   StringEquals:
                     iam:PassedToService: 
-                      - cloudformation.amazonaws.com
-                      - lambda.amazonaws.com
-                      - states.amazonaws.com
-                      - appsync.amazonaws.com
-                      - bedrock.amazonaws.com
+                      - !Sub 'cloudformation.${AWS::URLSuffix}'
+                      - !Sub 'lambda.${AWS::URLSuffix}'
+                      - !Sub 'states.${AWS::URLSuffix}'
+                      - !Sub 'bedrock.${AWS::URLSuffix}'
+                      # UpdateSchedule passes the knowledge base schedule's role
+                      # again (kb_ingestion.disable_schedules, below).
+                      - !Sub 'scheduler.${AWS::URLSuffix}'
               # Service-linked roles
               - Effect: Allow
                 Action:
                   - iam:CreateServiceLinkedRole
                   - iam:DeleteServiceLinkedRole
                   - iam:GetServiceLinkedRoleDeletionStatus
-                Resource: 'arn:aws:iam::*:role/aws-service-role/*'
+                Resource: !Sub 'arn:${AWS::Partition}:iam::*:role/aws-service-role/*'
         - PolicyName: S3Access
           PolicyDocument:
             Version: '2012-10-17'
@@ -195,15 +524,15 @@ Resources:
                 Action:
                   - s3:*
                 Resource:
-                  - !Sub 'arn:aws:s3:::genaiic-sdlc-sourcecode-${AWS::AccountId}-${AWS::Region}'
-                  - !Sub 'arn:aws:s3:::genaiic-sdlc-sourcecode-${AWS::AccountId}-${AWS::Region}/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::genaiic-sdlc-sourcecode-${AWS::AccountId}-${AWS::Region}'
+                  - !Sub 'arn:${AWS::Partition}:s3:::genaiic-sdlc-sourcecode-${AWS::AccountId}-${AWS::Region}/*'
               # IDP stack buckets
               - Effect: Allow
                 Action:
                   - s3:*
                 Resource:
-                  - 'arn:aws:s3:::idp-*'
-                  - 'arn:aws:s3:::idp-*/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::idp-*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::idp-*/*'
         - PolicyName: MonitoringAndCleanupAccess
           PolicyDocument:
             Version: '2012-10-17'
@@ -212,21 +541,147 @@ Resources:
               - Effect: Allow
                 Action:
                   - lambda:*
-                Resource: !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:idp-*'
+                Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:idp-*'
+              # Lambda ListFunctions - required for Test Studio to discover TestRunnerFunction
+              # Note: AWS does not support resource-level permissions for ListFunctions
+              - Effect: Allow
+                Action:
+                  - lambda:ListFunctions
+                Resource: '*'
+              # Glue: the teardown stops a stack's running crawler before the
+              # delete, since CloudFormation cannot delete a running crawler
+              # (teardown_sweeps.stop_crawlers). Read and stop only, on the
+              # crawlers of idp- stacks (named <stack>-document-sections-crawler).
+              - Effect: Allow
+                Action:
+                  - glue:GetCrawler
+                  - glue:StopCrawler
+                Resource: !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:crawler/idp-*'
+              # Scheduler: `idp-cli delete` disables the knowledge base's ingestion
+              # schedules before the delete, since Bedrock cannot delete a data
+              # source while a job runs (idp_sdk._core.kb_ingestion). Read and
+              # update only, on the schedules of idp- stacks.
+              - Effect: Allow
+                Action:
+                  - scheduler:GetSchedule
+                  - scheduler:UpdateSchedule
+                Resource: !Sub 'arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/idp-*'
               # DynamoDB
               - Effect: Allow
                 Action:
                   - dynamodb:*
                 Resource: 
-                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/idp-*'
-                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/idp-*/index/*'
+                  - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/idp-*'
+                  - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/idp-*/index/*'
+              # Account-wide listing for the Terraform test drivers' leftover sweep
+              # (Sweeper in scripts/sdlc/terraform_migration_test.py, which the
+              # upgrade driver's preflight also runs). ListTables and ListUserPools
+              # take no resource ARN, so they cannot be scoped to idp-*; they return
+              # names and ids only and grant no access to any table's or pool's data.
+              # The sweep filters the result to this run's own names.
+              - Effect: Allow
+                Action:
+                  - dynamodb:ListTables
+                  - cognito-idp:ListUserPools
+                Resource: '*'
+              # The same sweep's delete of a leftover pool (Sweeper.drop_pool):
+              # read it, remove its domain and deletion protection, delete it. Pool
+              # ARNs carry the pool id, not its name, so this cannot be narrowed to
+              # idp-* below userpool/*, the scope the RBAC test grant already uses;
+              # the sweep only deletes pools whose name it owns.
+              - Effect: Allow
+                Action:
+                  - cognito-idp:DescribeUserPool
+                  - cognito-idp:DeleteUserPoolDomain
+                  - cognito-idp:UpdateUserPool
+                  - cognito-idp:DeleteUserPool
+                Resource: !Sub 'arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*'
+              # The upgrade driver's before/after snapshot of a deployment's users
+              # and groups: read only. (The migration driver runs as the run's
+              # TFDeployRole, so its own Cognito reads are granted there.)
+              - Effect: Allow
+                Action:
+                  - cognito-idp:ListUsers
+                  - cognito-idp:ListUsersInGroup
+                Resource: !Sub 'arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*'
+              # The no-CloudFormation driver's CloudTrail check
+              # (scripts/sdlc/terraform_no_cloudformation_test.py, phase cloudtrail):
+              # reads the account's event history for CloudFormation and Cloud
+              # Control events since the run started. Read only. LookupEvents
+              # supports no resource-level permission, so Resource is "*"; it
+              # returns management-event records and no data from any resource.
+              - Effect: Allow
+                Action:
+                  - cloudtrail:LookupEvents
+                Resource: '*'
               # Step Functions
               - Effect: Allow
                 Action:
                   - states:*
-                Resource: 
-                  - !Sub 'arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:idp-*'
-                  - !Sub 'arn:aws:states:${AWS::Region}:${AWS::AccountId}:execution:idp-*:*'
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:idp-*'
+                  - !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:idp-*:*'
+              # The child executions of a DISTRIBUTED Map, which the failure
+              # snapshot (get_workflow_failure_details) and the load probe read to
+              # name a failed section's state and error. The service authorization
+              # reference lists both the mapRun and the stateMachine resource types
+              # for ListExecutions without saying which a mapRunArn request is
+              # checked against, so both are covered: the state machine by
+              # stateMachine:idp-* above, and its Map Runs here, which neither ARN
+              # above matches. A child's own ARN is
+              # execution:<state machine>/<label>:<id>, so GetExecutionHistory on
+              # it is already granted by execution:idp-*:* above.
+              - Effect: Allow
+                Action:
+                  - states:ListExecutions
+                Resource: !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:mapRun:idp-*-DocumentProcessingWorkflow/*'
+              # AppSync - cleanup of PRE-MIGRATION leftovers only.
+              # No current template creates an AppSync API: the UI now calls an
+              # API Gateway REST API (the APIRESOLVERSTACK nested stack), and zero
+              # AWS::AppSync::* resources exist anywhere in the repo. These three
+              # read/delete actions exist solely so the orphan reaper
+              # (cleanup_appsync_apis() in lib/idp_sdk/idp_sdk/_core/cleanup_orphaned.py)
+              # can still find and delete GraphQL APIs left behind by stacks created
+              # before the migration. Do not read this grant as evidence the pipeline
+              # deploys AppSync, and do not add create/update actions here.
+              - Effect: Allow
+                Action:
+                  - appsync:ListGraphqlApis
+                  - appsync:GetGraphqlApi
+                  - appsync:DeleteGraphqlApi
+                Resource: '*'
+              # CloudFront - required for cleanup
+              - Effect: Allow
+                Action:
+                  - cloudfront:ListDistributions
+                  - cloudfront:GetDistribution
+                  - cloudfront:DeleteDistribution
+                  - cloudfront:GetDistributionConfig
+                  - cloudfront:UpdateDistribution
+                  - cloudfront:ListResponseHeadersPolicies
+                  - cloudfront:GetResponseHeadersPolicy
+                  - cloudfront:DeleteResponseHeadersPolicy
+                Resource: '*'
+        - PolicyName: DeploymentVariantProbeReadAccess
+          # Read-only APIs the deployment-variant probe validators call to
+          # assert a variant's distinguishing feature deployed correctly:
+          #   * apigateway GET  - GLOBAL/PRIVATE endpoint type + headless Jobs API
+          #   * wafv2  Get/List - WAF-enabled probe (WebACL exists + associated)
+          # None support resource-level scoping for these read ops.
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - apigateway:GET
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - wafv2:GetWebACL
+                  - wafv2:GetWebACLForResource
+                  - wafv2:ListWebACLs
+                  - wafv2:ListResourcesForWebACL
+                Resource: '*'
         - PolicyName: STSAccess
           PolicyDocument:
             Version: '2012-10-17'
@@ -235,6 +690,39 @@ Resources:
                 Action:
                   - sts:GetCallerIdentity
                 Resource: '*'
+              # The failure-analysis agent (scripts/sdlc/failure_agent.py) runs
+              # on credentials from this assume, NOT on this role's own - this
+              # role is effectively admin, and the CI account is shared with
+              # concurrent pipelines, so an agent inheriting it could delete
+              # another run's in-flight stack. Scoped to the `*-failure-agent`
+              # suffix so it cannot be used to reach any other role. The target's
+              # trust policy is the other half of the pair (sdlc-iam-role.yml).
+              - Sid: AssumeFailureAnalysisAgentRole
+                Effect: Allow
+                Action:
+                  - sts:AssumeRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*-failure-agent'
+              # A Terraform integration run (IDP_IAC=terraform) creates its
+              # resources as a per-run role, not as this one: Terraform has no
+              # equivalent of passing CloudFormation a service role, and this role
+              # lacks most of what the deployment creates (Cloud Control among
+              # it). The role is a sibling of the CloudFormation service role in
+              # the run's `-iam` pre-stack, with that role's boundary-scoped
+              # permissions, trusting only this role (terraform_deploy_role_template
+              # in scripts/sdlc/codebuild_deployment.py).
+              #
+              # This contains nothing. This role already holds iam:* on
+              # role/idp-* (LimitedIAMAccess above), so it could already edit any
+              # such role's trust and assume it; MR-button runs execute the MR's
+              # code under it either way. What the grant changes is the path: an
+              # assume of the one role a run needs, instead of an
+              # UpdateAssumeRolePolicy first. Removing that iam:* is the change
+              # that would contain anything, and it is not made here.
+              - Sid: AssumePerRunTerraformDeployRole
+                Effect: Allow
+                Action:
+                  - sts:AssumeRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/idp-*-TFDeployRole'
         - PolicyName: CloudWatchLogsAccess
           PolicyDocument:
             Version: '2012-10-17'
@@ -242,7 +730,58 @@ Resources:
               - Effect: Allow
                 Action:
                   - logs:*
-                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/*'
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/*'
+        # Read-only, so the deployment summary can follow a nested stack's
+        # CodeBuild custom-resource failure down to the REAL cause. A failed
+        # Docker-image build reports only "CodeBuild failed with status: FAILED"
+        # to CloudFormation; the actual error (a pip network fault, a Docker
+        # layer error) lives solely in that build's own log stream, which the
+        # CloudWatchLogsAccess statement above already permits reading.
+        # See get_codebuild_failure_details in codebuild_deployment.py.
+        - PolicyName: CodeBuildReadAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - codebuild:ListBuildsForProject
+                  - codebuild:BatchGetBuilds
+                Resource: !Sub 'arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/*'
+        - PolicyName: CloudWatchMetricsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: GENAIDP
+        - !If
+          - DeployInVPC
+          - PolicyName: VPCNetworkAccess
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - ec2:CreateNetworkInterface
+                    - ec2:DescribeNetworkInterfaces
+                    - ec2:DeleteNetworkInterface
+                    - ec2:DescribeSubnets
+                    - ec2:DescribeSecurityGroups
+                    - ec2:DescribeVpcs
+                    - ec2:DescribeDhcpOptions
+                  Resource: '*'
+                - Effect: Allow
+                  Action:
+                    - ec2:CreateNetworkInterfacePermission
+                  Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*'
+                  Condition:
+                    StringEquals:
+                      ec2:AuthorizedService: !Sub "codebuild.${AWS::URLSuffix}"
+          - !Ref AWS::NoValue
 
   ArtifactBucket:
     Type: 'AWS::S3::Bucket'
@@ -251,31 +790,210 @@ Resources:
       cfn_nag:
         rules_to_suppress:
           - id: W51
-            reason: "CodePipeline manages access to this bucket; explicit bucket policy not required"
+            reason: "Bucket policy enforces SSL; CodePipeline manages additional access controls"
           - id: W35
             reason: "This is a temporary deployment artifact bucket; access logging not required"
           - id: W41
-            reason: "Using default SSE encryption which is applied automatically by S3"
+            reason: "Bucket uses KMS CMK encryption via PipelineKMSKey"
       security-matrix:
         rules_to_suppress:
           - id: S3-001
             reason: "This is a temporary deployment artifact bucket; access logging not required"
       cdk_nag:
         rules_to_suppress:
+          - id: AwsSolutions-S1
+            reason: "Temporary SDLC deployment artifact bucket; access logging intentionally omitted"
           - id: AwsSolutions-S2
             reason: "Internal SDLC artifact bucket with public access already blocked"
           - id: AwsSolutions-S5
             reason: "Internal SDLC artifact bucket not used with CloudFront"
           - id: AwsSolutions-S10
-            reason: "Internal SDLC artifact bucket - SSL enforced at CodePipeline level"
+            reason: "SSL enforced via ArtifactBucketPolicy"
+          - id: NIST.800.53.R5-S3BucketLoggingEnabled
+            reason: "Temporary SDLC deployment artifact bucket; access logging intentionally omitted"
     Properties:
       VersioningConfiguration:
         Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !If [CreateKMSKey, !GetAtt PipelineKMSKey.Arn, !Ref KMSKeyArn]
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
+
+  ArtifactBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ArtifactBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EnforceSSLOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt ArtifactBucket.Arn
+              - !Sub "${ArtifactBucket.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": false
+
+  FailureNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${PipelineName}-failures'
+      DisplayName: 'IDP CI failure notifications'
+      KmsMasterKeyId: alias/aws/sns
+
+  FailureNotificationSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasNotificationEmail
+    Properties:
+      TopicArn: !Ref FailureNotificationTopic
+      Protocol: email
+      Endpoint: !Ref FailureNotificationEmail
+
+  CodeBuildSNSPolicy:
+    Type: 'AWS::IAM::Policy'
+    Properties:
+      PolicyName: CodeBuildSNSPublish
+      Roles:
+        - !Ref CodeBuildRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - 'sns:Publish'
+            Resource: !Ref FailureNotificationTopic
+
+  # Cognito admin access for the dynamic API RBAC test step (Step 12 in
+  # codebuild_deployment.py): creates/deletes temporary test users, sets
+  # passwords, manages group membership, and temporarily toggles the UI app
+  # client's ADMIN_USER_PASSWORD_AUTH flow (restored afterwards). User pools
+  # created by idp-* stacks don't carry a predictable ARN prefix, so this is
+  # scoped by action rather than resource.
+  CodeBuildCognitoPolicy:
+    Type: 'AWS::IAM::Policy'
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W12
+            reason: "Cognito user pool ids are generated at stack deploy time; RBAC test needs admin ops on the just-deployed pool"
+    Properties:
+      PolicyName: CodeBuildCognitoRBACTest
+      Roles:
+        - !Ref CodeBuildRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - 'cognito-idp:AdminCreateUser'
+              - 'cognito-idp:AdminDeleteUser'
+              - 'cognito-idp:AdminSetUserPassword'
+              - 'cognito-idp:AdminAddUserToGroup'
+              - 'cognito-idp:AdminInitiateAuth'
+              # Reads the test user's Cognito `sub`. Without it the per-user scope
+              # row carries only the email leg, so the scope suite exercises half
+              # the key it is meant to exercise and says so as a WARN.
+              - 'cognito-idp:AdminGetUser'
+              # Revokes the test user's tokens for the logout check
+              # (SEC-2.4-LOGOUT-REVOCATION). Without it that check cannot be run,
+              # and a check that could not be run is not a pass - it fails the
+              # gate, which is the whole point of that rule.
+              - 'cognito-idp:AdminUserGlobalSignOut'
+              # Reads each test user's group membership back out of the pool
+              # (`_verify_group_memberships`). `admin-add-user-to-group` is a
+              # separate call from `admin-create-user`, so "created" and "in the
+              # intended group" are two facts, and the matrix names a role in
+              # every row it prints. Without this the whole suite cannot start.
+              - 'cognito-idp:AdminListGroupsForUser'
+              - 'cognito-idp:DescribeUserPoolClient'
+              - 'cognito-idp:UpdateUserPoolClient'
+            Resource: !Sub 'arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*'
+
+  # EC2/VPC access for the API Gateway + VPC hosting test (Step 4b in
+  # codebuild_deployment.py): it deploys a self-contained throwaway VPC
+  # (scripts/sdlc/apigw-hosting-test-vpc.yaml - VPC, subnets, IGW, NAT gateway +
+  # EIP, route tables, security groups, execute-api VPC endpoint) to validate
+  # PRIVATE API Gateway hosting, then tears it all down. Networking create/*
+  # actions cannot be resource-scoped (the resource does not exist yet), so
+  # these are scoped by action; Describe* is required by CloudFormation to poll
+  # resource state during create and delete.
+  CodeBuildEC2VPCPolicy:
+    Type: 'AWS::IAM::Policy'
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W12
+            # One reason per member, because the first clause is false for the
+            # last action: ec2:DeleteNetworkInterface targets ENIs this policy
+            # never created.
+            reason: "EC2 networking create/delete actions cannot be resource-scoped (resources are created by this policy); the test VPC is a throwaway stack torn down in the same build; ec2:DeleteNetworkInterface is the exception to the first clause -- it targets orphaned ENIs that Lambda's VPC attachment created, in a throwaway VPC whose id is not known at template time, so neither the ENI nor its VPC can be named here"
+    Properties:
+      PolicyName: CodeBuildEC2VPCTest
+      Roles:
+        - !Ref CodeBuildRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - 'ec2:CreateVpc'
+              - 'ec2:DeleteVpc'
+              - 'ec2:ModifyVpcAttribute'
+              - 'ec2:CreateSubnet'
+              - 'ec2:DeleteSubnet'
+              - 'ec2:ModifySubnetAttribute'
+              - 'ec2:CreateInternetGateway'
+              - 'ec2:DeleteInternetGateway'
+              - 'ec2:AttachInternetGateway'
+              - 'ec2:DetachInternetGateway'
+              - 'ec2:CreateNatGateway'
+              - 'ec2:DeleteNatGateway'
+              - 'ec2:AllocateAddress'
+              - 'ec2:ReleaseAddress'
+              - 'ec2:CreateRouteTable'
+              - 'ec2:DeleteRouteTable'
+              - 'ec2:CreateRoute'
+              - 'ec2:DeleteRoute'
+              - 'ec2:AssociateRouteTable'
+              - 'ec2:DisassociateRouteTable'
+              - 'ec2:CreateSecurityGroup'
+              - 'ec2:DeleteSecurityGroup'
+              - 'ec2:AuthorizeSecurityGroupIngress'
+              - 'ec2:AuthorizeSecurityGroupEgress'
+              - 'ec2:RevokeSecurityGroupIngress'
+              - 'ec2:RevokeSecurityGroupEgress'
+              - 'ec2:CreateVpcEndpoint'
+              - 'ec2:DeleteVpcEndpoints'
+              - 'ec2:ModifyVpcEndpoint'
+              - 'ec2:CreateTags'
+              - 'ec2:DeleteTags'
+              - 'ec2:Describe*'
+              # Sweeps the orphaned Lambda ENIs that hold the test VPC's subnets
+              # and security group (_force_delete_vpc_stack_enis in
+              # codebuild_deployment.py). Lambda reclaims its own ENIs using the
+              # function's execution role, so once the IDP stack and its -iam
+              # stack are gone nothing else can: the ENIs stay 'available'
+              # indefinitely, CloudFormation cannot delete the security group
+              # that depends on them, and the VPC stack stays DELETE_FAILED
+              # against a limit of five VPCs.
+              #
+              # The sweep that exists to break that was refused for eleven weeks
+              # because this action was granted only inside the
+              # !If [DeployInVPC] policy on CodeBuildRole above - a condition
+              # this account does not meet (VpcId is empty), so the grant was
+              # never created while reading as present in the template. It
+              # belongs here, where the policy is unconditional.
+              - 'ec2:DeleteNetworkInterface'
+            Resource: '*'
 
   IdkInstallCodeBuild:
     Type: 'AWS::CodeBuild::Project'
@@ -284,18 +1002,97 @@ Resources:
         rules_to_suppress:
           - id: W32
             reason: "Using default AWS managed KMS key for this deployment pipeline"
+      cdk_nag:
+        rules_to_suppress:
+          - id: AwsSolutions-CB4
+            reason: "SDLC deployment pipeline uses AWS-managed key; CMK adoption tracked in security backlog"
     Properties:
       Name: app-sdlc
       ServiceRole: !If [CreateCodeBuildRole, !GetAtt CodeBuildRole.Arn, !Ref CodeBuildRoleArn]
+      # 240: the weekly Terraform-migration run needs it
+      # (TERRAFORM_MIGRATION_MIN_TIMEOUT_MINUTES in codebuild_deployment.py, which
+      # refuses a shorter build before publish): two deployments, two one-hour
+      # DynamoDB time-to-live waits and both teardowns. The weekly variant-probe run
+      # needs at least 180, with PROBE_JOIN_DEADLINE_SECONDS (150 min) 30 minutes
+      # below it. Every other run finishes well inside it; for those it is a
+      # backstop, not a budget.
+      TimeoutInMinutes: 240
+      VpcConfig:
+        !If
+          - DeployInVPC
+          - VpcId: !Ref VpcId
+            Subnets: !Ref PrivateSubnetIds
+            SecurityGroupIds:
+              - !Ref CodeBuildSecurityGroupId
+          - !Ref AWS::NoValue
       Artifacts:
         Type: CODEPIPELINE
       Environment:
         Type: LINUX_CONTAINER
         ComputeType: BUILD_GENERAL1_LARGE
         Image: aws/codebuild/standard:7.0
+        # Required so the ZAP DAST probe can `docker run` the official OWASP ZAP
+        # image (ghcr.io/zaproxy/zaproxy) against its own throwaway stack. The
+        # publish/SAM container builds already assume a Docker daemon; this makes
+        # it explicit. See validate_zap_dast in scripts/sdlc/codebuild_deployment.py.
+        PrivilegedMode: true
         EnvironmentVariables:
           - Name: SOURCE_BUCKET
             Value: !Sub '${BucketNamePrefix}-${AWS::AccountId}-${AWS::Region}'
+          - Name: IDP_FAILURE_SNS_TOPIC
+            Value: !Ref FailureNotificationTopic
+          # Persistent CI test VPC ids consumed by the VPC-requiring probes
+          # (headless, PRIVATE APIGW). Empty when CreateTestVpc=false - the
+          # harness then skips those probes with a logged note.
+          - Name: IDP_TEST_VPC_ID
+            Value: !If [MakeTestVpc, !Ref TestVpc, '']
+          - Name: IDP_TEST_PRIVATE_SUBNET_IDS
+            Value: !If
+              - MakeTestVpc
+              - !Sub "${TestVpcPrivateSubnet1},${TestVpcPrivateSubnet2}"
+              - ''
+          - Name: IDP_TEST_LAMBDA_SG_ID
+            Value: !If [MakeTestVpc, !Ref TestVpcLambdaSecurityGroup, '']
+          - Name: IDP_TEST_APIGW_VPCE_ID
+            Value: !If [MakeTestVpc, !Ref TestVpcExecuteApiEndpoint, '']
+          # Agentic root-cause analysis on a failed run
+          # (scripts/sdlc/failure_agent.py). Advisory only: it never decides
+          # pass/fail, and when it cannot finish the harness falls back to the
+          # single-shot Bedrock summary. Set IDP_FAILURE_AGENT=0 to disable
+          # without a code change.
+          - Name: IDP_FAILURE_AGENT
+            Value: '1'
+          # The BuildKit image the publish's docker-container builder runs (see the
+          # BuildKitImage parameter). Empty: the pinned one from Docker Hub.
+          - Name: BUILDKIT_IMAGE
+            Value: !Ref BuildKitImage
+          # Read-only credentials the agent runs on. Built by convention from
+          # the IAM stack's role name rather than imported, because that stack
+          # (scripts/sdlc/cfn/sdlc-iam-role.yml) exports nothing and is deployed
+          # independently of this one. If the variable is unset or the assume
+          # fails, the agent is skipped and the single-shot summary is used: it
+          # never runs on this role's credentials.
+          - Name: IDP_FAILURE_AGENT_ROLE_ARN
+            Value: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${FailureAgentRoleName}'
+          # Keep a failed stack alive for inspection instead of tearing it down
+          # immediately. A snapshot only holds what it was written to collect; a
+          # live stack still has its Step Functions histories, tracking table
+          # and Lambda log groups, all of which teardown destroys within
+          # minutes. Set to '0' to restore unconditional teardown.
+          #
+          # Bounded by IAM role headroom rather than by cost: one IDP stack
+          # carries ~122 roles against an account quota of 5000, and role
+          # exhaustion fails EVERY deploy in the account. Hence both a TTL and a
+          # ceiling on how many may be held at once - on reaching the ceiling a
+          # failing run tears down as it always did and logs which markers hold
+          # the slots. The startup reaper (cleanup_stale_idp_stacks) takes a
+          # retained stack as soon as its marker expires.
+          - Name: IDP_KEEP_FAILED_STACK
+            Value: '1'
+          - Name: IDP_KEEP_FAILED_STACK_HOURS
+            Value: '12'
+          - Name: IDP_MAX_RETAINED_STACKS
+            Value: '6'
       Source:
         Type: CODEPIPELINE
         BuildSpec: |
@@ -305,11 +1102,27 @@ Resources:
               runtime-versions:
                 python: 3.12
               commands:
-                - n 22 && node --version || { echo "Node setup failed"; exit 1; }
-                - npm install -g npm@11 || { echo "npm upgrade failed"; exit 1; }
+                - n 26.13.1 && node --version && npm --version || { echo "Node setup failed"; exit 1; }
+                - pip install uv || { echo "uv installation failed"; exit 1; }
                 - export IDP_ADMIN_EMAIL=$(aws s3api head-object --bucket ${SOURCE_BUCKET} --key deploy/code.zip --query 'Metadata."gitlab-user-email"' --output text 2>/dev/null || echo "")
+                # Deployment-variant probes, carried on the same S3 metadata channel
+                # as the admin email above and set only by the WEEKLY variant-probe
+                # schedule (see variant_probes_requested in
+                # scripts/sdlc/integration_test_deployment.py for the rule, and why
+                # it is not set on this project's environment). Note the
+                # `None` normalisation: `--output text` prints the literal string
+                # `None` for an absent key rather than an empty string, and `|| echo`
+                # cannot catch it because the command SUCCEEDED -- so a bare read
+                # would hand codebuild_deployment.py the string "None".
+                - export IDP_RUN_PROBES=$(aws s3api head-object --bucket ${SOURCE_BUCKET} --key deploy/code.zip --query 'Metadata."idp-run-probes"' --output text 2>/dev/null || echo "false")
+                - '[ "$IDP_RUN_PROBES" = "true" ] || export IDP_RUN_PROBES=false'
+                # Quoted: an unquoted `- echo "...: ..."` is a YAML mapping, and
+                # CodeBuild then rejects the whole buildspec at DOWNLOAD_SOURCE.
+                - 'echo "Deployment-variant probes: $IDP_RUN_PROBES"'
                 - make setup || { echo "IDP Common and IDP CLI installation failed"; exit 1; }
-                - pip install rich || echo "Rich installation failed, using fallback formatting"
+                - pip install rich scikit-learn || echo "Additional package installation failed, using fallbacks"
+                - export PATH="$PWD/.venv/bin:$PATH"
+                - which idp-cli || { echo "idp-cli not found in PATH"; exit 1; }
             build:
               commands:
                 - python3 scripts/sdlc/codebuild_deployment.py
@@ -363,6 +1176,11 @@ Resources:
 
   CodeBuildRoleS3Policy:
     Type: 'AWS::IAM::Policy'
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W12
+            reason: "s3:ListAllMyBuckets is an account-level operation with no resource to scope to; the stale-bucket reaper cannot enumerate the account without it"
     Properties:
       PolicyName: CodeBuildS3Access
       Roles: 
@@ -376,14 +1194,55 @@ Resources:
               - 's3:GetObjectVersion'
               - 's3:PutObject'
             Resource: 
-              - !Sub 'arn:aws:s3:::${BucketNamePrefix}-${AWS::AccountId}-${AWS::Region}/*'
-              - !Sub 'arn:aws:s3:::${ArtifactBucket}/*'
+              - !Sub 'arn:${AWS::Partition}:s3:::${BucketNamePrefix}-${AWS::AccountId}-${AWS::Region}/*'
+              - !Sub 'arn:${AWS::Partition}:s3:::${ArtifactBucket}/*'
           - Effect: Allow
             Action:
               - 's3:ListBucket'
-            Resource: 
-              - !Sub 'arn:aws:s3:::${BucketNamePrefix}-${AWS::AccountId}-${AWS::Region}'
-              - !Sub 'arn:aws:s3:::${ArtifactBucket}'
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:s3:::${BucketNamePrefix}-${AWS::AccountId}-${AWS::Region}'
+              - !Sub 'arn:${AWS::Partition}:s3:::${ArtifactBucket}'
+          # Warning: ListAllMyBuckets requires Resource '*' - it is an account-level
+          # operation with no resource to scope to, so the bucket-scoped grants
+          # above (and even an `s3:*` on a bucket ARN) cannot cover it. Without
+          # it `cleanup_stale_idp_buckets` fails on its first call every run and
+          # silently reaps nothing: the reaper logged one AccessDenied line and
+          # carried on, so the only visible symptom was `idp-` buckets
+          # accumulating for months. The reaper has to list the account to work
+          # at all - the buckets it exists to find are exactly those whose stack
+          # is already gone, so there is nothing else to enumerate them from.
+          #
+          # Listing bucket NAMES is all this grants; reading or deleting their
+          # contents still needs the bucket-scoped grants, which name only the
+          # source and artifact buckets. The reaper's own delete path operates
+          # on `idp-*` test buckets and is granted elsewhere.
+          - Effect: Allow
+            Action:
+              - 's3:ListAllMyBuckets'
+            Resource: '*'
+          # The three prefixes the harness owns and prunes itself: retention
+          # markers (deleted when their stack is reaped, so a dead marker cannot
+          # hold a retention slot), expired diagnostics bundles, and the records
+          # of Lambda ENIs a teardown handed to a later run (deleted once every
+          # recorded interface is gone).
+          #
+          # Warning: Whether this is the effective permission depends on a parameter.
+          # The `S3Access` policy on this same role grants `s3:*` on the
+          # hardcoded `genaiic-sdlc-sourcecode-<account>-<region>`, which AT THE
+          # DEFAULT `BucketNamePrefix` is this same bucket - so on a default
+          # deployment delete is permitted there regardless of what this says,
+          # and these three prefixes are not a confinement. Override
+          # `BucketNamePrefix` and they become the only delete grant, i.e. a
+          # real one. Either way this is the only place recording WHICH objects
+          # the harness deletes, and it is what the delete path would rely on if
+          # `S3Access` were ever narrowed from `s3:*`.
+          - Effect: Allow
+            Action:
+              - 's3:DeleteObject'
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:s3:::${BucketNamePrefix}-${AWS::AccountId}-${AWS::Region}/ci-retained/*'
+              - !Sub 'arn:${AWS::Partition}:s3:::${BucketNamePrefix}-${AWS::AccountId}-${AWS::Region}/ci-diagnostics/*'
+              - !Sub 'arn:${AWS::Partition}:s3:::${BucketNamePrefix}-${AWS::AccountId}-${AWS::Region}/ci-lambda-enis/*'
 
   CodeBuildLogsPolicy:
     Type: 'AWS::IAM::Policy'
@@ -419,8 +1278,59 @@ Resources:
           - Effect: Allow
             Action:
               - 'bedrock:InvokeModel'
-            Resource: 
-              - !Sub 'arn:aws:bedrock:*::foundation-model/anthropic.claude-3-5-sonnet-20240620-v1:0'
+              - 'bedrock:InvokeModelWithResponseStream'
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:bedrock:*::foundation-model/*'
+              - !Sub 'arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/*'
+          - Effect: Allow
+            Action:
+              - 'bedrock:ListBlueprints'
+              - 'bedrock:ListDataAutomationProjects'
+            Resource: '*'
+          - Effect: Allow
+            Action:
+              - 'bedrock:CreateBlueprint'
+              - 'bedrock:CreateBlueprintVersion'
+              - 'bedrock:UpdateBlueprint'
+              - 'bedrock:DeleteBlueprint'
+              - 'bedrock:GetBlueprint'
+              - 'bedrock:CreateDataAutomationProject'
+              - 'bedrock:UpdateDataAutomationProject'
+              - 'bedrock:GetDataAutomationProject'
+              - 'bedrock:DeleteDataAutomationProject'
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:blueprint/*'
+              - !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:data-automation-project/*'
+          # Amazon Textract Insights, for the integration steps that sync a
+          # Blueprint mode profile to a Textract Insights project and probe whether
+          # the service answers in the CI Region (steps 18 and 19). The same
+          # project and blueprint lifecycle as the Bedrock Data Automation grant
+          # above, scoped to this account and Region; ListBlueprints and
+          # ListProjects are collection operations with no resource to scope to.
+          - Effect: Allow
+            Action:
+              - 'textract:ListBlueprints'
+              - 'textract:ListProjects'
+            Resource: '*'
+          - Effect: Allow
+            Action:
+              - 'textract:CreateBlueprint'
+              - 'textract:CreateBlueprintVersion'
+              - 'textract:UpdateBlueprint'
+              - 'textract:DeleteBlueprint'
+              - 'textract:GetBlueprint'
+              - 'textract:CreateProject'
+              - 'textract:UpdateProject'
+              - 'textract:GetProject'
+              - 'textract:DeleteProject'
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:textract:${AWS::Region}:${AWS::AccountId}:blueprint/*'
+              - !Sub 'arn:${AWS::Partition}:textract:${AWS::Region}:${AWS::AccountId}:project/*'
+          - Effect: Allow
+            Action:
+              - 'bedrock:ListIngestionJobs'
+              - 'bedrock:StopIngestionJob'
+            Resource: '*'
 
   CodeBuildKMSPolicy:
     Type: 'AWS::IAM::Policy'
@@ -465,7 +1375,7 @@ Resources:
               - !Ref FileKey
       State: ENABLED
       Targets:
-        - Arn: !Sub 'arn:aws:codepipeline:${AWS::Region}:${AWS::AccountId}:${PipelineName}'
+        - Arn: !Sub 'arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:${PipelineName}'
           Id: PipelineTrigger
           RoleArn: !GetAtt PipelineTriggerRole.Arn
 
@@ -473,13 +1383,13 @@ Resources:
   PipelineTriggerRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: genaiic-sdlc-pipeline-trigger-role
+      RoleName: !Ref PipelineTriggerRoleName
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
           - Effect: Allow
             Principal:
-              Service: events.amazonaws.com
+              Service: !Sub 'events.${AWS::URLSuffix}'
             Action: sts:AssumeRole
       Policies:
         - PolicyName: TriggerPipelinePolicy
@@ -489,4 +1399,4 @@ Resources:
               - Effect: Allow
                 Action:
                   - codepipeline:StartPipelineExecution
-                Resource: !Sub 'arn:aws:codepipeline:${AWS::Region}:${AWS::AccountId}:${PipelineName}'
+                Resource: !Sub 'arn:${AWS::Partition}:codepipeline:${AWS::Region}:${AWS::AccountId}:${PipelineName}'

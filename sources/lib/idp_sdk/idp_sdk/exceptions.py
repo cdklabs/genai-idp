@@ -79,6 +79,43 @@ class IDPResourceNotFoundError(IDPError):
     pass
 
 
+class ReprocessRefusedError(IDPError):
+    """
+    Raised when the server refuses a whole reprocess request.
+
+    A document that cannot be processed again is not an error: it comes back as
+    that document's result, with a reason. This is raised when the request
+    itself is refused and nothing was queued.
+
+    Examples:
+        - A prefix mapping refuses the configuration profile that was asked for
+        - The request names a step or a profile revision that does not exist
+
+    ``reason`` is the name of the error the server raised.
+    """
+
+    def __init__(self, message: str, reason: str = ""):
+        self.reason = reason
+        super().__init__(message)
+
+
+class ChatSessionRefusedError(IDPError):
+    """
+    Raised when a chat request names a session it may not continue.
+
+    A session that includes the Code Intelligence Agent or External MCP agents
+    can be continued only by the client that started it, in the same process,
+    with the same opt-ins. Nothing is sent to any agent when this is raised.
+
+    Examples:
+        - The request opts in to an agent and names a session this client did
+          not start
+        - The request names a session this client started with different opt-ins
+    """
+
+    pass
+
+
 class IDPTimeoutError(IDPError):
     """
     Raised when an operation times out.

@@ -22,7 +22,7 @@ The OCR Benchmark dataset contains diverse document types with ground truth JSON
 
 ## Benchmark Results
 
-Evaluated on the full 293-document dataset using IDP Accelerator v0.5.0 (pattern-2, pipeline mode). Evaluation methods are identical across all configs for apples-to-apples comparison.
+Evaluated on the full 293-document dataset using IDP Accelerator v0.5.0 in pipeline mode. Evaluation methods are identical across all configs for apples-to-apples comparison.
 
 | Metric | Previous Config | This Config (Nova 2 Lite) | With Sonnet 4.6 |
 |--------|----------------|---------------------------|------------------|
@@ -51,11 +51,76 @@ Evaluated on the full 293-document dataset using IDP Accelerator v0.5.0 (pattern
 - **Extraction**: Nova 2 Lite (`us.amazon.nova-2-lite-v1:0`)
 - **OCR**: Textract (Layout feature)
 
-To use Sonnet 4.6 for extraction, change `extraction.model` to `us.anthropic.claude-sonnet-4-6-20250929-v1:0`.
+To use Sonnet 4.6 for extraction, change `extraction.model` to
+`us.anthropic.claude-sonnet-4-6` (or `us.anthropic.claude-sonnet-4-6:1m` for the
+extended-context variant). These are the ids the stack parameter's enum and
+`config_library/pricing.yaml` carry; a dated `-v1:0` suffix is not one of them and
+config validation rejects it with `extraction.model has invalid model ID`.
+
+## Configuration Variants In This Directory
+
+`config.yaml` is the preset. It is the only file the `ocr-benchmark` value of the
+**Configuration Preset** stack parameter resolves to, and the only one the web UI's
+*Import from library* offers. The others are benchmark arms, installed by naming them
+explicitly — `idp-cli config-upload -f <path>`, `idp-cli deploy --custom-config
+<path>`, or a **Custom Configuration Path** S3 URI.
+
+| File | Purpose |
+|---|---|
+| `config.yaml` | The selectable preset, and the most current of these files |
+| `ocr_config.yaml` | Base-model arm of the fine-tuning A/B |
+| `fine_tuned_config.yaml` | Fine-tuned arm of the A/B |
+| `ocr_fine_tuned_config.yaml` | Byte-identical duplicate of `fine_tuned_config.yaml` |
+
+### Running the fine-tuned arm
+
+`fine_tuned_config.yaml` exists to measure a **fine-tuned** Nova 2 Lite against the
+base model, on both `classification.combined.llm.model` and `extraction.model`. A fine-tuned model
+is reached through a Bedrock `custom-model-deployment` ARN, which is account-scoped: it
+resolves only in the account that owns the deployment, and from anywhere else Bedrock
+answers `AccessDeniedException` — *"the provided resource ARN is from a different
+account"* — so the stage fails outright rather than degrading. The file therefore
+cannot ship a working one.
+
+Both `model` values ship as `us.amazon.nova-2-lite-v1:0`, the base model the fine-tune
+was derived from, so the file runs as-is and is priced and limit-checked correctly.
+
+⚠️ **As shipped, the two arms of this A/B are the same configuration, so running both
+produces the same numbers and a delta of zero.** That is not a result about
+fine-tuning — it is the consequence of the fine-tuned arm having no deployment to
+point at until you supply one. `fine_tuned_config.yaml` and `ocr_config.yaml` now
+differ only in comments and the position of one key. Substitute your own deployment
+before reading any comparison between them.
+
+To run the fine-tuned arm:
+
+1. Fine-tune `amazon.nova-2-lite-v1:0` on your own data.
+2. Create a custom model deployment for the result and note its ARN.
+3. Replace both `model` values in your copy with that ARN. Each line is marked with a
+   comment showing the shape:
+   `arn:aws:bedrock:<region>:<your-account-id>:custom-model-deployment/<deployment-id>`.
+4. Add a `bedrock/<that ARN>` entry to your pricing configuration if you want cost
+   reporting for the run — a model with no pricing entry records a NULL cost rather
+   than a wrong one, so the run's spend is reported as incomplete.
+
+### What a substituted ARN does to the output budget
+
+Extraction has no `max_tokens` setting — it always requests the model's maximum
+output, resolved from `config_library/model_config_limits.yaml`. That lookup matches
+on the model id, so `us.amazon.nova-2-lite-v1:0` resolves to Nova 2 Lite's
+64,000-token output limit and 1,000,000-token input window.
+
+A `custom-model-deployment` ARN matches no pattern in that file, so the lookup falls
+back to its conservative unmatched defaults — a smaller output budget and input
+window than the base model actually has. Nothing fails and nothing is logged as an
+error, but a fine-tuned arm sized off those defaults is not sized the same way as the
+base arm it is being compared against. If the comparison is about long outputs, add a
+pattern for your deployment id to `model_config_limits.yaml` so both arms resolve the
+same limits.
 
 ## Processing Mode
 
-**Default Mode**: Pipeline (use_bda: false). Set use_bda: true for BDA mode.
+**Default Mode**: Pipeline (use_aws_blueprints: false). Set use_aws_blueprints: true for Blueprint mode.
 
 ## Validation Level
 

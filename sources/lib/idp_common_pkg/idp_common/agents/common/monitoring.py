@@ -10,26 +10,18 @@ import logging
 from datetime import datetime
 from typing import Any, Dict, List
 
-from strands.hooks import HookProvider, HookRegistry
-from strands.hooks.events import (
+from strands.hooks import (
     AfterInvocationEvent,
+    AfterModelCallEvent,
+    AfterToolCallEvent,
     AgentInitializedEvent,
     BeforeInvocationEvent,
+    BeforeModelCallEvent,
+    BeforeToolCallEvent,
+    HookProvider,
+    HookRegistry,
     MessageAddedEvent,
 )
-
-# Try to import experimental events if available
-try:
-    from strands.experimental.hooks import (
-        AfterModelInvocationEvent,
-        AfterToolInvocationEvent,
-        BeforeModelInvocationEvent,
-        BeforeToolInvocationEvent,
-    )
-
-    EXPERIMENTAL_EVENTS_AVAILABLE = True
-except ImportError:
-    EXPERIMENTAL_EVENTS_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
 
@@ -89,25 +81,11 @@ class AgentMonitor(HookProvider):
         registry.add_callback(AfterInvocationEvent, self.on_after_invocation)
         registry.add_callback(MessageAddedEvent, self.on_message_added)
 
-        # Experimental events (if available)
-        if EXPERIMENTAL_EVENTS_AVAILABLE:
-            print("\n\n REGISTERING EXPERIMENTAL HOOKS \n\n")
-            registry.add_callback(
-                BeforeToolInvocationEvent, self.on_before_tool_invocation
-            )
-            registry.add_callback(
-                AfterToolInvocationEvent, self.on_after_tool_invocation
-            )
-            registry.add_callback(
-                BeforeModelInvocationEvent, self.on_before_model_invocation
-            )
-            registry.add_callback(
-                AfterModelInvocationEvent, self.on_after_model_invocation
-            )
-        else:
-            self.monitor_logger.warning(
-                "Experimental events not available - tool and model monitoring disabled"
-            )
+        # Tool and model call events
+        registry.add_callback(BeforeToolCallEvent, self.on_before_tool_invocation)
+        registry.add_callback(AfterToolCallEvent, self.on_after_tool_invocation)
+        registry.add_callback(BeforeModelCallEvent, self.on_before_model_invocation)
+        registry.add_callback(AfterModelCallEvent, self.on_after_model_invocation)
 
     def on_agent_initialized(self, event: AgentInitializedEvent) -> None:
         """Handle agent initialization event."""
@@ -158,37 +136,41 @@ class AgentMonitor(HookProvider):
 
         self.message_history.append(message_info)
 
-        # Log the message event
+        # Log the message event. The content carries the user's question, the
+        # model's answer and tool results drawn from documents, so INFO names the
+        # role only and the content is logged at DEBUG.
         role = message_info["role"]
-        # content_preview = (
-        #     message_info["content"][:100] + "..."
-        #     if len(message_info["content"]) > 100
-        #     else message_info["content"]
-        # )
-        content_preview = message_info["content"]
-
-        self.monitor_logger.info(f"💬 Message added: [{role}] {content_preview}")
+        self.monitor_logger.info(f"💬 Message added: [{role}]")
+        self.monitor_logger.debug(f"Message content: {message_info['content']}")
 
         if self.enable_detailed_logging:
             self.monitor_logger.debug(f"Full message details: {message}")
 
     def on_before_tool_invocation(self, event) -> None:
         """Handle before tool invocation event."""
-        if not EXPERIMENTAL_EVENTS_AVAILABLE:
-            return
-
         tool_name = event.tool_use.get("name", "unknown")
         tool_input = event.tool_use.get("input", {})
 
-        self.monitor_logger.info(f"🔧 Invoking tool: {tool_name} --> {event}")
+        # The event holds the tool input, which can carry document content.
+        self.monitor_logger.info(f"🔧 Invoking tool: {tool_name}")
+        self.monitor_logger.debug(f"Tool invocation event: {event}")
         if self.enable_detailed_logging:
-            self.monitor_logger.debug(f"Tool input: {json.dumps(tool_input, indent=2)}")
+            # default=str so a tool input holding a value json cannot encode is
+            # rendered rather than raising TypeError out of the hook. This callback runs
+            # on the agent's tool-call path and produces only a debug line, so there is
+            # nothing here worth failing a tool call for.
+            #
+            # The f-string is evaluated as an argument, so the serialisation happens
+            # before logger.debug is called and therefore runs at **any** log level —
+            # the exception did not depend on DEBUG being enabled, and the line it was
+            # raised for was usually discarded. Of the three unguarded paths fixed with
+            # this change, this one had the widest exposure for that reason.
+            self.monitor_logger.debug(
+                f"Tool input: {json.dumps(tool_input, indent=2, default=str)}"
+            )
 
     def on_after_tool_invocation(self, event) -> None:
         """Handle after tool invocation event."""
-        if not EXPERIMENTAL_EVENTS_AVAILABLE:
-            return
-
         self.execution_stats["tool_invocations"] += 1
 
         tool_name = event.tool_use.get("name", "unknown")
@@ -202,25 +184,21 @@ class AgentMonitor(HookProvider):
 
         self.tool_history.append(tool_info)
 
-        self.monitor_logger.info(f"✅ Tool completed: {tool_name} -> {result_preview}")
+        # The result preview can quote document content: DEBUG only.
+        self.monitor_logger.info(f"✅ Tool completed: {tool_name}")
+        self.monitor_logger.debug(f"Tool result preview: {result_preview}")
 
         if self.enable_detailed_logging:
             self.monitor_logger.debug(f"Full tool result: {event.result}")
 
     def on_before_model_invocation(self, event) -> None:
         """Handle before model invocation event."""
-        if not EXPERIMENTAL_EVENTS_AVAILABLE:
-            return
-
         self.monitor_logger.info("🧠 Invoking language model")
         if self.enable_detailed_logging:
             self.monitor_logger.debug(f"Model invocation details: {event}")
 
     def on_after_model_invocation(self, event) -> None:
         """Handle after model invocation event."""
-        if not EXPERIMENTAL_EVENTS_AVAILABLE:
-            return
-
         self.execution_stats["model_invocations"] += 1
 
         model_info = {
@@ -502,20 +480,10 @@ class ThrottlingMonitor(HookProvider):
 
     def register_hooks(self, registry: HookRegistry, **kwargs: Any) -> None:
         """Register throttling monitoring callbacks."""
-        if EXPERIMENTAL_EVENTS_AVAILABLE:
-            registry.add_callback(
-                AfterModelInvocationEvent, self.on_after_model_invocation
-            )
-        else:
-            self.monitor_logger.warning(
-                "Experimental events not available - throttling monitoring disabled"
-            )
+        registry.add_callback(AfterModelCallEvent, self.on_after_model_invocation)
 
     def on_after_model_invocation(self, event) -> None:
         """Handle after model invocation event to detect throttling."""
-        if not EXPERIMENTAL_EVENTS_AVAILABLE:
-            return
-
         # Check for throttling exceptions
         if event.exception:
             self._handle_model_exception(event.exception)

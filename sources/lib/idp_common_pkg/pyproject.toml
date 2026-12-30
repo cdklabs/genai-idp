@@ -1,9 +1,24 @@
 [build-system]
-requires = ["setuptools", "wheel"]
+# Floor matches the `test` extra below: 84.1.0 fixes GHSA-xmj3-9gf7-h52w and
+# GHSA-grgh-hr87-3jpw (path traversal in legacy wheel install and archive
+# extraction), and is above 78.1.1, where CVE-2025-47273 (PackageIndex path
+# traversal) is fixed. This was the only one of the
+# five first-party distributions with an unfloored build requirement, so a build
+# here could resolve an arbitrarily old setuptools while the same file pinned a
+# floor for the test path.
+requires = ["setuptools>=84.1.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["."]
+# Only the library itself. Without an include, discovery takes every top-level
+# package in this directory: tests/, because it has an __init__.py, and
+# manual_tests/, because pyproject's namespaces = true default counts a PEP 420
+# directory. Every function image that installs idp_common then got both, and
+# removing an __init__.py would not have kept tests/ out; the include does.
+# scripts/tests/test_package_discovery.py::test_no_built_wheel_carries_test_code
+# builds each first-party wheel and fails if one holds a test package.
+include = ["idp_common", "idp_common.*"]
 exclude = [
   "build",
   "build.*",
@@ -16,20 +31,39 @@ exclude = [
 
 # Include YAML and MD files for system defaults configuration
 [tool.setuptools.package-data]
-"idp_common.config.system_defaults" = ["*.yaml", "*.md"]
+# prompts/: one file per default prompt, which the base-*.yaml files reference
+# with {_file: ...} (GitHub #1652). MANIFEST.in includes them too, and either
+# entry alone ships them; both are kept so removing one does not drop the
+# prompts. tests/unit/config/test_default_prompt_files.py builds a wheel to check.
+"idp_common.config.system_defaults" = ["*.yaml", "*.md", "prompts/**/*.txt"]
+"idp_common.discovery.prompts" = ["*.jinja2"]
+"idp_common.review_queues" = ["status_object.schema.json"]
+"idp_common.rule_validation.z3.config" = ["*.yaml"]
+# The web UI labels the chat agents name, per UI language
+# (scripts/generate_agent_ui_labels.py writes it).
+"idp_common.ui_language" = ["labels.json"]
 
 [project]
 name = "idp_common"
-version = "0.5.2"
+version = "0.7.1"
 description = "Common utilities for GenAI IDP Accelerator patterns"
 authors = [{ name = "AWS", email = "noreply@amazon.com" }]
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.12,<3.14"
 dependencies = [
-  "boto3==1.42.0",      # Core dependency for AWS services
+  "boto3>=1.44.8,<2.0.0",       # Core dependency for AWS services (>=1.44.8 for the Amazon Textract Insights operations; bedrock-agentcore>=1.18.1 needs >=1.43.31)
   "jsonschema>=4.25.1",
   "pydantic>=2.12.0",
   "deepdiff>=6.0.0",
   "PyYAML>=6.0.0",      # Required for YAML configuration parsing
+  # Floor pin for a transitive dependency, not a direct import. anyio arrives
+  # via httpx/mcp/starlette under ``strands-agents`` (the ``agents``,
+  # ``multi_document_discovery``, ``code_intel`` and ``all`` extras) and via
+  # ``jupyter-server`` under ``dev``. GHSA-82r6-8w77-94w6 (anyio <=4.14.1:
+  # ``TLSStream`` encodes host names with IDNA 2003, so a look-alike name can
+  # be accepted against a certificate for a different host) is fixed in 4.14.2.
+  # The floor lives here rather than in each of those five extras so no
+  # resolution path can miss it.
+  "anyio>=4.14.2",
 ]
 readme = "README.md"
 classifiers = [
@@ -43,79 +77,182 @@ classifiers = [
 # Core utilities only - minimal dependencies
 core = []
 
+# The custom-resource handler contract (idp_common.cfn) - boto3 is a base dependency
+cfn = []
+
+# Inbox notifications (idp_common.notifications) - boto3 is a base dependency
+notifications = []
+
+# HITL review queues (idp_common.review_queues)
+# pydantic and boto3 are base dependencies
+review_queues = []
+
+# Decision models (idp_common.decision_model) - pydantic and boto3 are base
+# dependencies; Pillow scales page images to the size the model reads.
+decision_model = [
+  "Pillow==13.0.0",
+]
+
+# Run plans (idp_common.run_plan): where a run starts and which steps it skips.
+# pydantic and boto3 are base dependencies
+run_plan = []
+
+# Decision tables (idp_common.decision_tables): models, unary tests and the
+# engine. pydantic is a base dependency. Reading and writing DMN XML is the
+# separate `dmn` extra, so a Lambda that only evaluates tables installs no parser.
+decision_tables = []
+
+# Document history (idp_common.document_history): server-written history entries
+# beside the tracking row. pydantic and boto3 are base dependencies.
+document_history = []
+
+# Workflows (idp_common.workflows): definition and rule-set formats, the DMN model
+# guard and decision-step semantics. The guard parses DMN with defusedxml; decisions
+# are evaluated by the workflows stack's KIE engine Lambda, reached through boto3.
+workflows = [
+  "defusedxml==0.7.1",
+  "PyJWT[crypto]>=2.10.1",  # idp_common.cognito_id_token (the Workflow API verifies the caller's ID token)
+]
+
+# DMN XML import and export (idp_common.decision_tables.dmn). defusedxml parses
+# the uploaded file with DTDs and entities refused.
+dmn = [
+  "defusedxml==0.7.1",
+]
+
 # Development only dependencies
 dev = [
   "python-dotenv (>=1.1.0,<2.0.0)",
   "ipykernel (>=6.29.5,<7.0.0)",
   "jupyter (>=1.1.1,<2.0.0)",
+  # Floor pin to lift the ``jupyter`` meta-package's transitive resolution past
+  # GHSA-c3mw-737p-c7g2 (jupyter-server <=2.20.0: 5xx request logging leaks
+  # token-bearing Referer headers). Fixed in 2.21.0. Never touches a Lambda —
+  # this dep exists so ``notebooks/`` runs locally — but the ``dep-audit``
+  # gate audits every pinned dep regardless of runtime path.
+  "jupyter-server>=2.21.0",
 ]
 
 # Image handling dependencies
-image = ["Pillow==11.2.1"]
+image = [
+  "Pillow==13.0.0",
+  "pypdfium2>=5.5.0",  # PDF page extraction for discovery multi-section support
+]
 
 # OCR module dependencies
 ocr = [
-  "Pillow==11.2.1",
+  "Pillow==13.0.0",
   "pypdfium2>=5.5.0",
   "amazon-textract-textractor[pandas]==1.9.2",
-  "numpy==1.26.4",
+  "numpy==2.5.4",
   "pandas==2.2.3",
   "openpyxl==3.1.5",
+  "xlrd==2.0.2",
   "python-docx==1.2.0",
 ]
 
 # Classification module dependencies
 classification = [
-  "Pillow==11.2.1", # For image handling
+  "Pillow==13.0.0", # For image handling
 ]
 
 # Extraction module dependencies
 extraction = [
-  "Pillow==11.2.1",  # For image handling
+  "Pillow==13.0.0",  # For image handling
 ]
 
 # Assessment module dependencies
 assessment = [
-  "Pillow==11.2.1",               # For image handling
-  "aws-lambda-powertools>=3.2.0", # Structured logging and observability
+  "Pillow==13.0.0",               # For image handling
+  "aws-lambda-powertools>=3.35.0", # Structured logging and observability
 ]
 
 # Evaluation module dependencies
 evaluation = [
-  "stickler-eval==0.1.4",
+  # Note: the `[llm]` extra (strands-based LLM comparator) is intentionally
+  # NOT installed — IDP provides its own Bedrock-backed comparator via
+  # ``idp_common.evaluation.llm_comparator.LLMComparator``, which rides
+  # ``idp_common.bedrock`` (retry/throttling, cost metering, GovCloud endpoints,
+  # robust JSON response parsing) that upstream's strands-based comparator does
+  # not replicate.
+  #
+  # ``[docsplit]`` IS required — we import ``stickler.doc_split.*``
+  # (DocSplitClassificationMetrics, evaluate_packet, compute_graded_packet_metrics)
+  # in ``stickler_backend/doc_split.py``. Stickler 1.0 moved pandas — which
+  # ``doc_split`` needs — from a runtime dep to this optional extra
+  # (upstream release note #284). Without ``[docsplit]``, the
+  # EvaluationFunction Lambda fails at import time with
+  # ``stickler.doc_split requires pandas``.
+  "stickler-eval[docsplit]==1.1.0",
+  # munkres is Stickler's Hungarian-matching dependency, declared there only as
+  # ``munkres>=1.1.4``. Pinned to 1.1.4, the last release by the original
+  # maintainer: 2.0.0 (2026-10-06) and 3.0.0 (2026-10-18) are a rewrite with a
+  # native extension, published by a different uploader and not yet vetted, and
+  # 3.0.0 changed import-time behaviour enough to break a nightly. Revisit after
+  # reviewing the new upstream.
+  "munkres==1.1.4",
   "genson==1.3.0",  # For automatic JSON Schema generation from data
-  "munkres>=1.1.4", # For Hungarian algorithm (legacy, may be removed)
-  "numpy==1.26.4",  # For numeric operations
+  # Numpy pin relaxed: stickler-eval declares ``numpy>=1.26,<3``; an exact 1.26.4
+  # pin invited resolver conflicts on upgrade. Kept above 1.26 so the eval
+  # extras still install into environments that need matching numpy on other
+  # extras.
+  "numpy>=1.26,<3",
   # Explicitly prevent ruamel-yaml C extensions (they require compilation in Lambda)
   "ruamel-yaml>=0.17.0,<0.19.0; python_version>='3.10'",  # Pure Python YAML, no C extensions
 ]
 
 # Rule validation module dependencies
 rule_validation = [
-  # No additional dependencies needed - uses only base dependencies
+  "z3-solver==4.15.4.0",
 ]
 
 # Reporting module dependencies
+# pyarrow 26 has no numpy dependency, but refuses to import when numpy 1.x is
+# installed beside it, so every extra that brings numpy pins a 2.x release.
 reporting = [
-  "pyarrow==20.0.0", # For Parquet conversion
+  "pyarrow==26.0.1", # For Parquet conversion
 ]
 
 # Appsync module dependencies
-appsync = ["requests==2.32.4"]
+appsync = ["requests<3.0.0,>=2.32.3"]
 
 # Agents module dependencies
 agents = [
-  "strands-agents==1.14.0; python_version>='3.10'",
-  "strands-agents-tools==0.2.13; python_version>='3.10'",
-  "bedrock-agentcore>=0.1.1; python_version>='3.10'",    # Specifically for the code interpreter tool
+  "strands-agents==1.48.0; python_version>='3.10'",
+  "bedrock-agentcore>=1.18.1,<2.0.0; python_version>='3.10'",    # Code interpreter tool; >=1.18.1 for GHSA-j6g5-3hh3-pgw8
+  "jsonschema>=4.0.0",
+  "PyJWT[crypto]>=2.10.1",     # idp_common.cognito_id_token (the chat streaming endpoint verifies the caller's ID token)
+  "sqlglot==30.37.0",          # idp_common.agents.analytics.query_scope (parses the Analytics agent's SQL to apply the caller's scope)
 ]
+
+# Multi-document discovery dependencies (clustering + agent analysis)
+multi_document_discovery = [
+  "scikit-learn>=1.5.0",       # KMeans clustering and silhouette analysis
+  "scipy>=1.14.0",             # KDTree for nearest-neighbor search
+  "numpy==2.5.4",             # Embedding matrices and vector operations
+  "Pillow==13.0.0",            # Image processing for document rendering
+  "pypdfium2>=5.5.0",          # PDF page rendering
+  "jinja2>=3.1.0",             # Prompt template rendering
+  "strands-agents==1.48.0; python_version>='3.10'",  # Agentic schema generation
+]
+
+# Synthesis / cold-start bootstrap dependencies. Schema authoring + config /
+# test-set creation only need jsonschema; the document GENERATOR is a separate,
+# heavier install in its own container (see below) so the base capability stays light.
+synthesis = [
+  "jsonschema>=4.0.0",
+]
+
+# The synthetic-document generator (SEED, the ``seed-data`` package) is not an
+# extra: it needs numpy 2.x and a Pillow older than the one pinned here, so it is
+# installed only in its own container (feature-platform/idp-data-generator/
+# Dockerfile). The engine adapter imports it lazily and degrades when it is absent.
 
 # Code intelligence module dependencies
 code_intel = [
-    "requests==2.32.4",
-    "strands-agents==1.14.0",
-    "strands-agents-tools==0.2.13",
-    "bedrock-agentcore>=0.1.1",
+    "requests==2.33.0",
+    "strands-agents==1.48.0",
+    "bedrock-agentcore>=1.18.1,<2.0.0",  # floor: see the [agents] extra
     "PyYAML>=6.0.0",
     "pathspec>=0.11.0",
     "chardet>=5.0.0"
@@ -124,68 +261,153 @@ code_intel = [
 # Document service factory dependencies (includes both appsync and dynamodb support)
 # This includes all dependencies needed for both backends
 docs_service = [
-  "requests==2.32.4", # Required for appsync module (dynamodb only needs boto3 which is core)
+  "requests==2.33.0", # Required for appsync module (dynamodb only needs boto3 which is core)
   "aws-xray-sdk>=2.14.0", # Required for X-Ray tracing
 ]
 
 # Testing dependencies
 test = [
-  "pytest>=7.4.0",
+  "pytest>=9.0.3",
   "pytest-cov>=4.1.0",
   "pytest-xdist>=3.3.1",            # For parallel test execution
+  # Optional dependencies the SUITE asserts the present-path behaviour of. Declared
+  # here rather than guarded with importorskip, because a skipped test reads as green:
+  # `conftest.py`'s _stub_if_absent carries the history of 42 agentic tests that skipped
+  # permanently, in every environment including CI, and looked covered the whole time.
+  #
+  # Each of these failed in GitLab CI while passing in GitHub CI, because the two install
+  # different extras: GitHub does `[all,dev,test]` (make install-first-party) and GitLab
+  # does `[test,evaluation]`. Anything a test needs therefore has to be in `[test]`, not
+  # merely in `[all]`.
+  "psutil>=5.9",                    # OCR memory sampler: production treats it as optional
+                                    # (import inside try/except), so the tests that assert
+                                    # the sampling path need it present to assert anything.
+  "amazon-textract-textractor[pandas]==1.9.2",  # Real response parser, pinned to match
+                                    # [ocr]. Without it the parser is a MagicMock and a
+                                    # `"Sample line one" in result` assertion compares
+                                    # against a mock repr rather than parsed text.
   "requests (>=2.32.3,<3.0.0)",
-  "pyarrow==20.0.0",
+  "pyarrow==26.0.1",
   "PyYAML==6.0.2",
   "openpyxl==3.1.5",
+  "xlrd==2.0.2",
   "python-docx==1.2.0",
-  "moto[s3]==5.1.8",                # For mocking AWS services in tests
-  "Pillow==11.2.1",                 # Required for image processing in assessment tests
+  "moto[s3,cloudformation]==5.1.8", # For mocking AWS services in tests (cloudformation extra needed by feature-platform launch-url tests)
+  "Pillow==13.0.0",                 # Required for image processing in assessment tests
   "rich>=13.0.0",                   # Required for publish tests
+  "graphql-core>=3.3.2,<4",         # Real GraphQL parser: oracle for the API-validation-spec parser-correctness test
   "idp_common[agentic-extraction]", # Required for agentic_idp tests
   # "s3fs==2023.12.2",  # Required for criteria validation tests - disabled till we fix package dependencies
   "moto>=5.1.8",
   "pytest-asyncio>=1.1.0",
   "typer>=0.19.2",
-  "ruff>=0.14.0",
+  # Keep in sync with the ruff pin in .gitlab-ci.yml. Cap below 0.16: ruff 0.16
+  # formats Python code blocks in Markdown files, which fails `ruff format
+  # --check` on ~49 README/skill-file snippets during CodeBuild publish.
+  "ruff>=0.14.0,<0.16",
   "deepdiff>=6.0.0",                    # Required for BDA blueprint service tests
-  "datamodel-code-generator>=0.25.0",   # Required for schema/pydantic generator tests
+  "datamodel-code-generator>=0.84.0",   # Required for schema/pydantic generator tests
   "mypy-boto3-bedrock-runtime>=1.39.0", # Required for bedrock_utils tests
   # Evaluation module dependencies (from evaluation group)
-  "stickler-eval==0.1.4",
+  "stickler-eval[docsplit]==1.1.0",
+  "munkres==1.1.4",  # see the evaluation extra
   "genson==1.3.0",
-  "munkres>=1.1.4",
-  "numpy==1.26.4",
+  "numpy>=2.0,<3",  # pyarrow 26, below, refuses to import beside numpy 1.x
   "build==1.3.0",
+  # scripts/tests/test_package_discovery.py imports setuptools directly (its
+  # package finders and read_configuration) to check the packaging policy. No
+  # first-party pyproject declared it outside build-system.requires, which pip
+  # provisions only for the build backend, so the suite silently depended on an
+  # ambient install. Floor is the security floor, the same as build-system.requires
+  # above; the APIs used are much older than that.
+  "setuptools>=84.1.0",
+  # scripts/tests/test_xray_annotations.py calls the real
+  # aws_xray_sdk Segment offline to assert which annotation keys and values the
+  # SDK keeps rather than silently drops. Already declared in the `docs_service`
+  # extra, but that one is not in `all`, so the test suite would have skipped the
+  # behavioural layer in CI (which installs `[all,dev,test]`). Same floor as
+  # docs_service; no new third-party surface.
+  "aws-xray-sdk>=2.14.0",
+  "z3-solver==4.15.4.0",                  # Required for Z3 engine validation tests (pinned - newer versions require building from source)
+  # Discovery/clustering tests need scikit-learn (KMeans + silhouette) and
+  # scipy (KDTree for nearest-neighbor). They ride along in the
+  # ``multi_document_discovery`` extra, but the test extra needs them too:
+  # the discovery unit tests (``tests/unit/discovery/*``) don't install that
+  # extra and used to inherit both packages transitively through
+  # ``stickler-eval==0.5.0``. Stickler 1.0 dropped scikit-learn as a
+  # runtime dep and scoped scipy to its ``semantic`` extra (upstream release
+  # note #284), so CI's fresh install no longer picks them up transitively
+  # and those tests started failing with ``ModuleNotFoundError``. Declaring
+  # them here makes the dependency explicit rather than accidental.
+  "scikit-learn>=1.5.0",
+  "scipy>=1.14.0",
+  # tests/unit/agents/analytics/test_sandbox_code_checks.py walks the module
+  # attributes of every library the analytics agent may import, and fails rather
+  # than skips when one is missing; these two are the charting libraries it names.
+  "matplotlib==3.11.2",
+  "seaborn==0.13.2",
+  # benchmarks/tests/test_typed_scoring.py exec's the corpus generators in
+  # benchmarks/corpus/generators/, which render their PDFs with reportlab. That
+  # root is registered in scripts/run_all_tests.py, so `make test` needs the
+  # dependency declared here — it was only mentioned in the run-benchmarks skill
+  # as a manual `pip install`, which made those tests fail on any environment
+  # that had not run the benchmark harness by hand.
+  "reportlab>=5.1.3",
+  # The other half of that: benchmarks/tests/test_corpus_pagination_truth.py reads
+  # the pagination back out of the RENDERED page, because the defect it covers is a
+  # generator writing a ground truth its own pages contradict and only the page can
+  # settle that. It reads with pypdfium2 — the extractor bank_statement.py already
+  # uses, and already declared in five other extras here — rather than introducing
+  # a second PDF reader. Undeclared, every page-reading case in that file skips, and
+  # a skipped case is indistinguishable from a passing one in a CI log.
+  "pypdfium2>=5.5.0",
 ]
 
-# Full package with all dependencies
+# Full package with all dependencies. The extras that declare no dependency of
+# their own (core, notifications, review_queues, run_plan, decision_tables,
+# document_history) add
+# nothing here.
 all = [
-  "stickler-eval==0.1.4",
+  "stickler-eval[docsplit]==1.1.0",
+  "munkres==1.1.4",  # see the evaluation extra
   "genson==1.3.0",
-  "Pillow==11.2.1",
+  "Pillow==13.0.0",
   "pypdfium2>=5.5.0",
   "amazon-textract-textractor[pandas]==1.9.2",
-  "munkres>=1.1.4",
-  "numpy==1.26.4",
+  "numpy==2.5.4",
   "pandas==2.2.3",
-  "requests==2.32.4",
-  "pyarrow==20.0.0",
+  # Discovery/clustering module deps — before Stickler 1.0 these were pulled
+  # transitively via ``stickler-eval==0.5.0``; 1.0 dropped scikit-learn as a
+  # runtime dep, scoped scipy to its ``semantic`` extra, and removed jinja2
+  # entirely, so ``idp_common[all]`` would otherwise stop being sufficient
+  # to run ``idp_common.discovery.clustering_service`` and
+  # ``discovery_agent`` (the latter has a module-level ``from jinja2 import
+  # Environment, FileSystemLoader``).
+  "scikit-learn>=1.5.0",
+  "scipy>=1.14.0",
+  "jinja2>=3.1.0",
+  "requests==2.33.0",
+  "pyarrow==26.0.1",
   "openpyxl==3.1.5",
+  "xlrd==2.0.2",
   "python-docx==1.2.0",
-  "strands-agents==1.14.0; python_version>='3.10'",
-  "strands-agents-tools==0.2.13; python_version>='3.10'",
-  "bedrock-agentcore>=0.1.1; python_version>='3.10'",
+  "strands-agents==1.48.0; python_version>='3.10'",
+  "bedrock-agentcore>=1.18.1,<2.0.0; python_version>='3.10'",  # floor: see the [agents] extra
+  "jsonschema>=4.0.0",
+  "PyJWT[crypto]>=2.10.1",  # see the [agents] extra
+  "sqlglot==30.37.0",       # see the [agents] extra
+  "defusedxml==0.7.1",      # see the [dmn] extra
   # "s3fs==2023.12.2" - - disabled till we fix package dependencies
 ]
 agentic-extraction = [
   "jsonpatch==1.33",
-  "strands-agents==1.14.0 ; python_full_version >= '3.10'",
+  "strands-agents==1.48.0 ; python_full_version >= '3.10'",
   "pandas>=2.2.3",
   "pypdfium2>=5.5.0",  # Apache-2.0 OR BSD-3-Clause licensed (replaces AGPL-licensed PyMuPDF)
   "email-validator>=2.3.0",
   "tabulate>=0.9.0",
-  "aws-lambda-powertools>=3.2.0",                          # Structured logging and observability
-  "datamodel-code-generator>=0.25.0",                      # Generate Pydantic models from JSON Schema
+  "aws-lambda-powertools>=3.35.0",                          # Structured logging and observability
+  "datamodel-code-generator>=0.84.0",                      # Generate Pydantic models from JSON Schema
   "mypy-boto3-bedrock-runtime>=1.39.0",                    # Type stubs for bedrock_utils.py
 ]
 
@@ -193,3 +415,17 @@ agentic-extraction = [
 "Homepage" = "https://github.com/aws-samples/sample-genai-idp"
 
 [dependency-groups]
+# Locked here, used elsewhere: third-party packages that only the OTHER first-party
+# packages under lib/ require, so nothing in this project's own dependencies would
+# put them in uv.lock. CI and `make setup` install all five packages constrained to
+# this one lock (`make lock-constraints` exports every group), and a constraint
+# pins only what the lock records — so without this group these resolved from the
+# index on the day of every install (#1729). A group, not an extra: it is never
+# part of this package's published metadata, so installing idp_common is unchanged.
+# Keep each specifier the same as the requirement it mirrors;
+# scripts/tests/test_ci_gate_parity.py fails if a first-party package requires a
+# third-party distribution the lock does not record.
+first-party-siblings = [
+  "pytest-mock>=3.11.0",  # lib/idp_sdk [dev], lib/idp_cli_pkg [test]
+  "semver>=3.1.3",        # lib/idp_feature_sdk
+]

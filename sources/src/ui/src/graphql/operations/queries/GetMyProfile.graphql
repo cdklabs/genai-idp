@@ -6,5 +6,9 @@ query GetMyProfile {
     status
     createdAt
     allowedConfigVersions
+    allowedTestSets
+    scopeTenant
+    eligibleTenants
+    configScopeDenied
   }
 }

@@ -7,19 +7,33 @@ Search Tracking Table module for IDP CLI.
 Provides functionality to search the DynamoDB tracking table by PK and ObjectStatus.
 """
 
+import json
 import logging
 import statistics
 from datetime import datetime
-from typing import Optional
+from typing import Any, Dict, Optional
 
 import boto3
 from botocore.config import Config
-from idp_sdk.core.stack_info import StackInfo
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
+from idp_sdk import IDPClient
+
 logger = logging.getLogger(__name__)
+#: Result tables and statistics, which are what `display_*` exists to show.
 console = Console()
+#: Progress lines a search prints while it runs. They go to stderr because the
+#: caller may be putting a payload on stdout: `idp-cli status --batch-id b
+#: --format json` printed both lines ahead of its JSON, so `| jq` failed at char 0.
+err_console = Console(stderr=True)
+#: USD per GB-second for the timing statistics' cost estimate: the arm64 us-east-1
+#: Lambda rate, because every function in this solution is arm64 since 0.7.0. The
+#: CLI does not read the stack's pricing table, so this is a copy of
+#: `lambda/duration` in config_library/pricing.yaml, and
+#: tests/test_tracking_table_searcher.py checks that the two agree.
+LAMBDA_GB_SECOND_PRICE = 0.0000133334
 
 
 class TrackingTableSearcher:
@@ -35,9 +49,9 @@ class TrackingTableSearcher:
         self.stack_name = stack_name
         self.region = region
 
-        # Get stack resources
-        stack_info = StackInfo(stack_name, region)
-        self.resources = stack_info.get_resources()
+        # Get stack resources via IDPClient
+        client = IDPClient(stack_name=stack_name, region=region)
+        self.resources = client.stack.get_resources()
 
         # Initialize DynamoDB client
         session = boto3.Session(region_name=region)
@@ -45,14 +59,19 @@ class TrackingTableSearcher:
         self.dynamodb = session.client("dynamodb", config=config)
 
         # Get table name
-        self.table_name = self.resources.get("DocumentsTable")
+        self.table_name = self.resources.documents_table
 
-    def search_by_pk_and_status(self, pk: str, object_status: str) -> dict:
+    def search_by_pk_and_status(
+        self, pk: str, object_status: Optional[str] = None
+    ) -> dict:
         """Search for documents by PK substring and ObjectStatus.
 
         Args:
             pk: Primary key substring to search for (uses contains match)
-            object_status: Object status to filter by (e.g., COMPLETED, FAILED, QUEUED)
+            object_status: Object status to filter by (e.g., COMPLETED, FAILED,
+                QUEUED). ``None`` selects every record that carries a status,
+                whatever it is; records with no ``ObjectStatus`` (a document's
+                ``run#`` records) are never selected.
 
         Returns:
             Dict with search results
@@ -64,18 +83,22 @@ class TrackingTableSearcher:
             }
 
         try:
-            console.print(
-                f"[yellow]Searching tracking table for PK containing '{pk}' and ObjectStatus='{object_status}'...[/yellow]"
+            status_label = object_status or "ALL"
+            err_console.print(
+                f"[yellow]Searching tracking table for PK containing '{escape(str(pk))}' and ObjectStatus='{escape(str(status_label))}'...[/yellow]"
             )
 
             # Build scan parameters with filter expression using contains()
+            values: Dict[str, Any] = {":pk": {"S": pk}}
+            if object_status:
+                status_condition = "ObjectStatus = :status"
+                values[":status"] = {"S": object_status}
+            else:
+                status_condition = "attribute_exists(ObjectStatus)"
             scan_kwargs = {
                 "TableName": self.table_name,
-                "FilterExpression": "contains(PK, :pk) AND ObjectStatus = :status",
-                "ExpressionAttributeValues": {
-                    ":pk": {"S": pk},
-                    ":status": {"S": object_status},
-                },
+                "FilterExpression": f"contains(PK, :pk) AND {status_condition}",
+                "ExpressionAttributeValues": values,
             }
 
             # Paginate through all matching documents
@@ -95,14 +118,16 @@ class TrackingTableSearcher:
                     break
 
             count = len(matching_items)
-            console.print(f"[green]✓ Found {count} matching documents[/green]")
+            err_console.print(
+                f"[green]✓ Found {escape(str(count))} matching documents[/green]"
+            )
 
             return {
                 "success": True,
                 "count": count,
                 "items": matching_items,
                 "pk": pk,
-                "object_status": object_status,
+                "object_status": status_label,
             }
 
         except Exception as e:
@@ -117,7 +142,7 @@ class TrackingTableSearcher:
             show_details: Whether to show detailed item information
         """
         if not results.get("success"):
-            console.print(f"[red]✗ Error: {results.get('error')}[/red]")
+            console.print(f"[red]✗ Error: {escape(str(results.get('error')))}[/red]")
             return
 
         count = results.get("count", 0)
@@ -126,9 +151,9 @@ class TrackingTableSearcher:
 
         console.print()
         console.print("[bold]Search Results:[/bold]")
-        console.print(f"  PK: [cyan]{pk}[/cyan]")
-        console.print(f"  ObjectStatus: [cyan]{object_status}[/cyan]")
-        console.print(f"  Count: [green]{count}[/green]")
+        console.print(f"  PK: [cyan]{escape(str(pk))}[/cyan]")
+        console.print(f"  ObjectStatus: [cyan]{escape(str(object_status))}[/cyan]")
+        console.print(f"  Count: [green]{escape(str(count))}[/green]")
 
         if show_details and count > 0:
             items = results.get("items", [])
@@ -145,13 +170,15 @@ class TrackingTableSearcher:
                 status = item.get("ObjectStatus", {}).get("S", "N/A")
                 pk_value = item.get("PK", {}).get("S", "N/A")
 
-                table.add_row(object_key, status, pk_value)
+                table.add_row(
+                    escape(str(object_key)), escape(str(status)), escape(str(pk_value))
+                )
 
             console.print(table)
 
             if count > 50:
                 console.print(
-                    f"\n[yellow]Note: Showing first 50 of {count} results[/yellow]"
+                    f"\n[yellow]Note: Showing first 50 of {escape(str(count))} results[/yellow]"
                 )
 
     def calculate_timing_statistics(
@@ -221,41 +248,66 @@ class TrackingTableSearcher:
                 else:
                     missing_data_count += 1
 
-                # Extract metering data if requested
-                if include_metering:
-                    metering_raw = item.get("Metering")
-                    if metering_raw:
-                        # Metering can be stored as JSON string or native DynamoDB map
-                        import json
-
-                        if metering_raw.get("S"):
-                            # JSON string format
-                            try:
-                                metering = json.loads(metering_raw["S"])
-                            except json.JSONDecodeError:
-                                metering = {}
-                        elif metering_raw.get("M"):
-                            # DynamoDB Map format - need to parse nested structure
-                            metering = self._parse_dynamodb_map(metering_raw["M"])
-                        else:
-                            metering = {}
-
-                        # Extract Lambda duration for each stage
-                        for stage in metering_data.keys():
-                            duration_key = f"{stage}/lambda/duration"
-                            if duration_key in metering:
-                                gb_seconds = metering[duration_key].get("gb_seconds", 0)
-                                if gb_seconds > 0:
-                                    metering_data[stage].append(
-                                        (gb_seconds, object_key)
-                                    )
-
-                        if any(metering_data.values()):
-                            metering_count += 1
-
             except Exception as e:
                 logger.debug(f"Error parsing timestamps for item: {e}")
                 missing_data_count += 1
+                continue
+
+            # Extract metering data if requested.
+            #
+            # Deliberately outside the timestamp `try` above. A malformed metering
+            # reading used to raise into that handler, which incremented
+            # `missing_data_count` for an item whose timestamps had parsed fine and
+            # had already incremented `valid_count` — so one document was reported as
+            # both valid and missing, and the two numbers no longer added up to the
+            # search count. A reading this function cannot read says nothing about
+            # whether the document's timestamps were there.
+            if include_metering:
+                metering = self._metering_readings(item)
+
+                # Whether *this* item contributed a reading. The count used to be
+                # `if any(metering_data.values())`, which asks about the accumulator
+                # rather than about this item: once any earlier item had put a
+                # reading in, every later item carrying a `Metering` attribute was
+                # counted even when it contributed nothing — and it was
+                # order-dependent, so the same set of documents gave a different
+                # count depending on which came first.
+                contributed = False
+
+                for stage in metering_data.keys():
+                    reading = metering.get(f"{stage}/lambda/duration")
+                    if not isinstance(reading, dict):
+                        if reading is not None:
+                            # A bare number where an object belongs. Reported rather
+                            # than dropped at debug level, because this is a reading
+                            # the run paid for and nothing else will mention it.
+                            logger.warning(
+                                "Ignoring malformed %s metering reading for %s: "
+                                "expected an object with gb_seconds, got %r",
+                                stage,
+                                object_key,
+                                reading,
+                            )
+                        continue
+
+                    gb_seconds = reading.get("gb_seconds", 0)
+                    if isinstance(gb_seconds, bool) or not isinstance(
+                        gb_seconds, (int, float)
+                    ):
+                        logger.warning(
+                            "Ignoring non-numeric %s gb_seconds for %s: %r",
+                            stage,
+                            object_key,
+                            gb_seconds,
+                        )
+                        continue
+
+                    if gb_seconds > 0:
+                        metering_data[stage].append((gb_seconds, object_key))
+                        contributed = True
+
+                if contributed:
+                    metering_count += 1
 
         if not processing_data:
             return {
@@ -307,6 +359,42 @@ class TrackingTableSearcher:
 
         return stats
 
+    def _metering_readings(self, item: dict) -> dict:
+        """The `Metering` attribute of one tracking-table item, as a plain dict.
+
+        Two storage shapes are in the same table — a JSON string under `S` on items
+        the pipeline wrote one way and a native DynamoDB map under `M` on the other —
+        and a reader that handles only one silently reports no metering for half the
+        table.
+
+        Returns an empty dict for anything it cannot read, and never raises: a
+        malformed metering blob is a lost reading, not a reason to stop counting the
+        document's timestamps or to abandon the rest of the batch.
+
+        Args:
+            item: One item in DynamoDB attribute-value form.
+
+        Returns:
+            The parsed readings, or `{}`.
+        """
+        metering_raw = item.get("Metering")
+        if not isinstance(metering_raw, dict):
+            return {}
+
+        try:
+            if metering_raw.get("S"):
+                # `json.loads` will happily return a number or a list for a blob that
+                # is valid JSON but not an object, and the caller does `.get` on this.
+                parsed = json.loads(metering_raw["S"])
+                return parsed if isinstance(parsed, dict) else {}
+            if metering_raw.get("M"):
+                return self._parse_dynamodb_map(metering_raw["M"])
+        except Exception as e:
+            logger.warning(f"Could not read the Metering attribute of an item: {e}")
+            return {}
+
+        return {}
+
     def _parse_dynamodb_map(self, dynamodb_map: dict) -> dict:
         """Parse DynamoDB Map format to Python dict.
 
@@ -355,16 +443,18 @@ class TrackingTableSearcher:
             stats: Statistics dictionary from calculate_timing_statistics
         """
         if not stats.get("success"):
-            console.print(f"[red]✗ Error: {stats.get('error')}[/red]")
+            console.print(f"[red]✗ Error: {escape(str(stats.get('error')))}[/red]")
             return
 
         console.print()
         console.print("[bold]Timing Statistics:[/bold]")
-        console.print(f"  Valid documents: [green]{stats['valid_count']}[/green]")
+        console.print(
+            f"  Valid documents: [green]{escape(str(stats['valid_count']))}[/green]"
+        )
 
         if stats.get("missing_data_count", 0) > 0:
             console.print(
-                f"  Missing data: [yellow]{stats['missing_data_count']}[/yellow]"
+                f"  Missing data: [yellow]{escape(str(stats['missing_data_count']))}[/yellow]"
             )
 
         # Helper function to format seconds to human-readable
@@ -391,13 +481,21 @@ class TrackingTableSearcher:
             table.add_column("Value", style="yellow")
             table.add_column("ObjectKey", style="dim")
 
-            table.add_row("Average", format_duration(pt["average"]), "")
-            table.add_row("Median", format_duration(pt["median"]), "")
-            table.add_row("Minimum", format_duration(pt["min"]), pt.get("min_key", ""))
-            table.add_row("Maximum", format_duration(pt["max"]), pt.get("max_key", ""))
+            table.add_row("Average", escape(str(format_duration(pt["average"]))), "")
+            table.add_row("Median", escape(str(format_duration(pt["median"]))), "")
+            table.add_row(
+                "Minimum",
+                escape(str(format_duration(pt["min"]))),
+                escape(str(pt.get("min_key", ""))),
+            )
+            table.add_row(
+                "Maximum",
+                escape(str(format_duration(pt["max"]))),
+                escape(str(pt.get("max_key", ""))),
+            )
             if pt["stdev"] > 0:
-                table.add_row("Std Dev", format_duration(pt["stdev"]), "")
-            table.add_row("Total", format_duration(pt["total"]), "")
+                table.add_row("Std Dev", escape(str(format_duration(pt["stdev"]))), "")
+            table.add_row("Total", escape(str(format_duration(pt["total"]))), "")
 
             console.print(table)
 
@@ -414,13 +512,21 @@ class TrackingTableSearcher:
             table.add_column("Value", style="yellow")
             table.add_column("ObjectKey", style="dim")
 
-            table.add_row("Average", format_duration(qt["average"]), "")
-            table.add_row("Median", format_duration(qt["median"]), "")
-            table.add_row("Minimum", format_duration(qt["min"]), qt.get("min_key", ""))
-            table.add_row("Maximum", format_duration(qt["max"]), qt.get("max_key", ""))
+            table.add_row("Average", escape(str(format_duration(qt["average"]))), "")
+            table.add_row("Median", escape(str(format_duration(qt["median"]))), "")
+            table.add_row(
+                "Minimum",
+                escape(str(format_duration(qt["min"]))),
+                escape(str(qt.get("min_key", ""))),
+            )
+            table.add_row(
+                "Maximum",
+                escape(str(format_duration(qt["max"]))),
+                escape(str(qt.get("max_key", ""))),
+            )
             if qt["stdev"] > 0:
-                table.add_row("Std Dev", format_duration(qt["stdev"]), "")
-            table.add_row("Total", format_duration(qt["total"]), "")
+                table.add_row("Std Dev", escape(str(format_duration(qt["stdev"]))), "")
+            table.add_row("Total", escape(str(format_duration(qt["total"]))), "")
 
             console.print(table)
 
@@ -437,13 +543,21 @@ class TrackingTableSearcher:
             table.add_column("Value", style="yellow")
             table.add_column("ObjectKey", style="dim")
 
-            table.add_row("Average", format_duration(tt["average"]), "")
-            table.add_row("Median", format_duration(tt["median"]), "")
-            table.add_row("Minimum", format_duration(tt["min"]), tt.get("min_key", ""))
-            table.add_row("Maximum", format_duration(tt["max"]), tt.get("max_key", ""))
+            table.add_row("Average", escape(str(format_duration(tt["average"]))), "")
+            table.add_row("Median", escape(str(format_duration(tt["median"]))), "")
+            table.add_row(
+                "Minimum",
+                escape(str(format_duration(tt["min"]))),
+                escape(str(tt.get("min_key", ""))),
+            )
+            table.add_row(
+                "Maximum",
+                escape(str(format_duration(tt["max"]))),
+                escape(str(tt.get("max_key", ""))),
+            )
             if tt["stdev"] > 0:
-                table.add_row("Std Dev", format_duration(tt["stdev"]), "")
-            table.add_row("Total", format_duration(tt["total"]), "")
+                table.add_row("Std Dev", escape(str(format_duration(tt["stdev"]))), "")
+            table.add_row("Total", escape(str(format_duration(tt["total"]))), "")
 
             console.print(table)
 
@@ -454,12 +568,12 @@ class TrackingTableSearcher:
                 "[bold green]Lambda Metering (GB-seconds by Stage):[/bold green]"
             )
             console.print(
-                f"  Documents with metering: [green]{stats.get('metering_count', 0)}[/green]"
+                f"  Documents with metering: [green]{escape(str(stats.get('metering_count', 0)))}[/green]"
             )
 
             for stage, stage_stats in stats["metering"].items():
                 console.print()
-                console.print(f"[bold yellow]{stage}:[/bold yellow]")
+                console.print(f"[bold yellow]{escape(str(stage))}:[/bold yellow]")
 
                 table = Table(show_header=True, header_style="bold magenta")
                 table.add_column("Metric", style="cyan")
@@ -471,12 +585,12 @@ class TrackingTableSearcher:
                 table.add_row(
                     "Minimum",
                     f"{stage_stats['min']:.2f}",
-                    stage_stats.get("min_key", ""),
+                    escape(str(stage_stats.get("min_key", ""))),
                 )
                 table.add_row(
                     "Maximum",
                     f"{stage_stats['max']:.2f}",
-                    stage_stats.get("max_key", ""),
+                    escape(str(stage_stats.get("max_key", ""))),
                 )
                 if stage_stats["stdev"] > 0:
                     table.add_row("Std Dev", f"{stage_stats['stdev']:.2f}", "")
@@ -484,10 +598,8 @@ class TrackingTableSearcher:
 
                 console.print(table)
 
-                # Add cost estimate (AWS Lambda pricing: $0.0000166667 per GB-second)
-                cost_per_gb_second = 0.0000166667
-                total_cost = stage_stats["total"] * cost_per_gb_second
-                avg_cost = stage_stats["average"] * cost_per_gb_second
+                total_cost = stage_stats["total"] * LAMBDA_GB_SECOND_PRICE
+                avg_cost = stage_stats["average"] * LAMBDA_GB_SECOND_PRICE
                 console.print(
                     f"  [dim]Estimated cost: ${total_cost:.4f} total, ${avg_cost:.6f} avg per document[/dim]"
                 )

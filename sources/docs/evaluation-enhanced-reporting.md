@@ -1,14 +1,20 @@
 ---
-title: "Enhanced Evaluation Reporting (sticker-eval v0.1.4+)"
+title: "Enhanced Evaluation Reporting"
+description: "Advanced evaluation reports with field-level comparisons"
 ---
 
-# Enhanced Evaluation Reporting (sticker-eval v0.1.4+)
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+SPDX-License-Identifier: MIT-0
 
-This document describes the enhanced evaluation reporting features available in IDP v0.4.9+ using sticker-eval v0.1.4.
+# Enhanced Evaluation Reporting
+
+This document describes the enhanced evaluation reporting features surfaced
+by the evaluation module (running on `stickler-eval==1.1.0`).
 
 ## Overview
 
-The evaluation module now leverages sticker-eval v0.1.4's fine-grain field comparison feature (from [GitHub Issue #48](https://github.com/awslabs/stickler/issues/48) and [PR #51](https://github.com/awslabs/stickler/pull/51)) to provide:
+The evaluation module surfaces stickler-eval's fine-grain field comparison
+feature (introduced upstream in [GitHub Issue #48](https://github.com/awslabs/stickler/issues/48) / [PR #51](https://github.com/awslabs/stickler/pull/51)) to provide:
 
 1. **Detailed nested object match information** alongside aggregate scores
 2. **Interactive controls** to filter and explore evaluation results
@@ -51,29 +57,32 @@ For complex attributes (nested objects, arrays), the evaluation now captures det
 
 ### 2. Interactive Markdown Reports
 
-The markdown reports now include interactive HTML controls:
+The report itself is plain Markdown with a little embedded HTML and **no script of any
+kind**. The interactivity comes from the Web UI's report viewer, which renders the
+Markdown and then manipulates the rendered DOM. That split matters in two directions: a
+report downloaded and opened in a plain Markdown renderer still reads correctly but has
+no buttons, and the viewer's controls work on any report the evaluation service produced
+without the report having to cooperate.
 
-#### 🔍 Show Only Unmatched
-Filter the attribute table to show only rows where matches failed, providing a compact view highlighting problematic fields.
+Two toolbar buttons appear above an evaluation report in the viewer:
 
-```html
-<button onclick="toggleUnmatchedOnly()">🔍 Show Only Unmatched</button>
-```
+| Button | What it does |
+|---|---|
+| **Unmatched Items** | Hides every row the report tagged `class="matched-row"`, leaving only the failures — a compact view of the problematic fields. Press again to restore. |
+| **Expand Details** | Opens (or closes) every `<details>` block in the report at once, so all nested field comparisons are visible without clicking each one. |
 
-#### ➕➖ Expand/Collapse All Details
-Expand or collapse all nested field comparison details at once.
-
-```html
-<button onclick="expandAllDetails()">➕ Expand All Details</button>
-<button onclick="collapseAllDetails()">➖ Collapse All Details</button>
-```
+Inline event handlers would not work here even if the report emitted them: the viewer
+renders through a sanitizing Markdown pipeline (`rehype-raw` plus `rehype-sanitize`
+against an allow-list schema) that deliberately permits no `on*` attributes. Report
+generation therefore emits structure and class names, and leaves behaviour to the UI.
 
 #### 📋 Expandable Nested Details
-Each attribute with nested comparisons has an expandable section:
+Each attribute with nested comparisons is wrapped in a `<details>` element, so it is
+collapsed by default and expands on click — and is what the **Expand Details** button
+operates on:
 
 ```html
-<details>
-  <summary>🔍 View 6 Nested Field Comparisons</summary>
+<details><summary style="padding: 8px;"><strong>🔍 View 6 Nested Field Comparisons</strong></summary>
   <!-- Detailed comparison table -->
 </details>
 ```
@@ -164,25 +173,16 @@ for section in result_doc.evaluation_result.section_results:
 
 ## Viewing Interactive Reports
 
-### GitHub
-GitHub's markdown renderer supports HTML, so the interactive controls will work when viewing the report in:
-- Pull requests
-- Issue comments
-- Repository files
+The **Unmatched Items** and **Expand Details** buttons belong to the Web UI's report
+viewer (see [Interactive Markdown Reports](#2-interactive-markdown-reports)), so they
+are available only there. The report file carries no script, so no other viewer —
+GitHub, an editor preview, a notebook — shows the buttons.
 
-### VS Code
-Install a markdown extension that supports HTML:
-- **Markdown Preview Enhanced** (recommended)
-- **Markdown All in One**
+Outside the Web UI the report still reads correctly as Markdown. Where the renderer
+allows embedded HTML, as GitHub's does, each `<details>` block collapses and expands
+on click, so the nested comparisons can be opened one at a time. To read a report in a
+notebook:
 
-### Web Browser
-Open the `.md` file directly in a browser:
-```bash
-open test_evaluation_report.md
-```
-
-### Jupyter Notebooks
-Use `IPython.display.Markdown`:
 ```python
 from IPython.display import Markdown, display
 
@@ -192,7 +192,7 @@ with open('evaluation/report.md', 'r') as f:
 
 ## Configuration
 
-No additional configuration required! The enhancement automatically activates when using sticker-eval v0.1.4+.
+No additional configuration is required: the pinned `stickler-eval` release provides the field comparison details, so the reports include them by default.
 
 The feature is enabled in `lib/idp_common_pkg/idp_common/evaluation/service.py`:
 
@@ -272,23 +272,13 @@ The enhancement is fully backward compatible:
 
 ## Examples
 
-See `test_evaluation_enhancements.py` for complete working examples demonstrating:
-- Nested object comparisons
-- Array item comparisons
-- Aggregate score calculations
-- Interactive report generation
+Working examples of enhanced-reporting shapes live in the golden-fixture
+regression suite at
+`lib/idp_common_pkg/tests/unit/evaluation/test_golden_fixture_stickler.py`
+and its fixtures under `.../fixtures/` (in particular
+`nested_invoice.input.json`, which exercises arrays with nested field
+comparison details). Run:
 
-Run the test:
 ```bash
-python test_evaluation_enhancements.py
+cd lib/idp_common_pkg && python -m pytest tests/unit/evaluation/test_golden_fixture_stickler.py -v
 ```
-
-This generates `test_evaluation_report.md` demonstrating all features.
-
-## Future Enhancements
-
-Potential future improvements:
-- Export to CSV with nested details flattened
-- Comparison history tracking across runs
-- Threshold recommendations based on field mismatch patterns
-- Visual diff viewer for nested structures

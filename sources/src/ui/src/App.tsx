@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 import { useState } from 'react';
-import { HashRouter } from 'react-router-dom';
+import { HashRouter } from 'react-router';
 import { Authenticator, ThemeProvider, useAuthenticator } from '@aws-amplify/ui-react';
 import { ConsoleLogger } from 'aws-amplify/utils';
 import '@aws-amplify/ui-react/styles.css';
@@ -9,8 +9,10 @@ import '@aws-amplify/ui-react/styles.css';
 import { AppContext, type AppActiveTestRun } from './contexts/app';
 import { AnalyticsProvider } from './contexts/analytics';
 import { AgentChatProvider } from './contexts/agentChat';
+import { GuidedTourProvider } from './contexts/guidedTour';
 import useAwsConfig from './hooks/use-aws-config';
 import useCurrentSessionCreds from './hooks/use-current-session-creds';
+import { LocaleProvider } from './i18n/LocaleProvider';
 
 import Routes from './routes/Routes';
 
@@ -21,8 +23,9 @@ const logger = new ConsoleLogger('App', import.meta.env.DEV ? 'DEBUG' : 'WARN');
 const AppContent = (): React.JSX.Element => {
   const awsConfig = useAwsConfig();
   const { authStatus: authState, user } = useAuthenticator((context) => [context.authStatus, context.user]);
-  const { currentSession, currentCredentials } = useCurrentSessionCreds({});
+  const { currentSession, currentCredentials, credentialsStatus, retryCredentials } = useCurrentSessionCreds({});
   const [errorMessage, setErrorMessage] = useState<string | undefined>();
+  const [successMessage, setSuccessMessage] = useState<string | undefined>();
   const [navigationOpen, setNavigationOpen] = useState<boolean>(true);
   const [activeTestRuns, setActiveTestRuns] = useState<AppActiveTestRun[]>([]);
 
@@ -34,14 +37,17 @@ const AppContent = (): React.JSX.Element => {
     setActiveTestRuns((prev) => prev.filter((run) => run.testRunId !== testRunId));
   };
 
-  // eslint-disable-next-line react/jsx-no-constructed-context-values
   const appContextValue = {
     authState,
     awsConfig,
     errorMessage,
+    successMessage,
     currentCredentials,
     currentSession,
+    credentialsStatus,
+    retryCredentials,
     setErrorMessage,
+    setSuccessMessage,
     user,
     navigationOpen,
     setNavigationOpen,
@@ -57,7 +63,9 @@ const AppContent = (): React.JSX.Element => {
         <AnalyticsProvider>
           <AgentChatProvider>
             <HashRouter>
-              <Routes />
+              <GuidedTourProvider>
+                <Routes />
+              </GuidedTourProvider>
             </HashRouter>
           </AgentChatProvider>
         </AnalyticsProvider>
@@ -68,11 +76,13 @@ const AppContent = (): React.JSX.Element => {
 
 const App = (): React.JSX.Element => {
   return (
-    <ThemeProvider>
-      <Authenticator.Provider>
-        <AppContent />
-      </Authenticator.Provider>
-    </ThemeProvider>
+    <LocaleProvider>
+      <ThemeProvider>
+        <Authenticator.Provider>
+          <AppContent />
+        </Authenticator.Provider>
+      </ThemeProvider>
+    </LocaleProvider>
   );
 };
 

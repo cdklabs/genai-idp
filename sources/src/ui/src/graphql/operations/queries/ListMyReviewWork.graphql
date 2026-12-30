@@ -1,0 +1,84 @@
+query ListMyReviewWork($limit: Int, $nextToken: String) {
+  listMyReviewWork(limit: $limit, nextToken: $nextToken) {
+    items {
+      objectKey
+      subject
+      case {
+        caseId
+        workflowId
+        workflowName
+        workflowRevision
+        stepId
+        stepTitle
+        seq
+        correlationId
+        title
+        reason
+        dueAt
+        timeoutAt
+        test
+        documents {
+          objectKey
+          label
+        }
+      }
+      caseTitle
+      cycleId
+      profile
+      queue
+      priority
+      state
+      reviewStatus
+      enqueuedAt
+      reasons {
+        kind
+        sectionId
+        field
+        label
+        score
+        threshold
+      }
+      reasonCount
+      sections
+      ownerEmail
+      claimedAt
+      leaseExpiresAt
+      isMine
+      hasDraft
+      draftUpdatedAt
+      draftUpdatedBy
+      escalated
+      reviewResult
+      reviewReason
+      reviewReasonLabel
+      reviewTarget
+      version
+      sentToReview {
+        reason
+        note
+        requestedBy
+        requestedAt
+      }
+      queueName
+      routedBy {
+        tableId
+        ruleId
+        ruleLabel
+        placedQueue
+        fallbackReason
+        inputs
+        reason
+        reasonSource
+        policyFailures {
+          ruleId
+          policy
+          name
+          reason
+          pages
+        }
+        policyFailureCount
+      }
+    }
+    nextToken
+  }
+}

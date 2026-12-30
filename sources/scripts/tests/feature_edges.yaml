@@ -1,0 +1,1460 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+#
+# Cross-feature integration map. Checked by scripts/tests/test_feature_edges.py,
+# whose docstring explains every field and every check. In short:
+#
+#   participants  host features an edge can name; an extension is named by the
+#                 featureId its feature.yaml or the marketplace catalog declares
+#   contracts     the kinds of coupling an edge can declare
+#   edges         one entry per integration between two or more participants:
+#     between     the participants
+#     summary     what the integration is, in a sentence or two
+#     contract    what couples them: [{kind, detail}]
+#     sides       per participant, the paths that hold its half of the contract;
+#                 every participant whose source is in this repository has one
+#     sites       coupling sites the test derives from source; each derived site
+#                 belongs to exactly one edge
+#     docs        published sections that describe the integration
+#     tests       test files that exercise it
+#     stories     first-time-user stories (scripts/ux_stories.toml) that cover it
+#     flows       MR UX flows (scripts/ux_flows.yaml) that cover it
+#     ux_gap      why no story or flow exercises an edge a user can see
+#                 (test_feature_edge_ux_coverage.py; only on an uncovered UI edge)
+#
+# An edge with no `sites` is one the derivation cannot see; its `sides` are what
+# keeps it honest, since each path has to keep resolving. Sites are derived only for
+# featureId mentions, host-library imports, feature-tag grants, pipeline hooks and
+# host API operations; every other contract kind here is declared by hand, so an
+# edge of that kind exists only because someone wrote it. The map holds the places
+# two features meet. The host stack exports every extension imports are the
+# platform's contract rather than one feature's, and test_cfn_export_ownership.py
+# pins them per extension.
+#
+# Reviewing a change that touches a path under an edge's `sides`: read the other
+# participants' sides and check that the contract still holds on both.
+#
+# The nightly edge sweep, scripts/sdlc/edge_sweep.py, does that unattended: it
+# selects the edges the day's merges to develop touched, by these `sides` and
+# `grant` sites, and runs one advisory review of each following
+# .claude/skills/edge-sweep/SKILL.md (edge_sweep in .gitlab-ci.yml).
+
+participants:
+  quick-start:
+    name: Quick Start
+    docs: docs/quick-start.md
+  synthesis-library:
+    name: Synthesis library (idp_common.synthesis)
+    docs: docs/quick-start.md
+  test-studio:
+    name: Test Studio
+    docs: docs/test-studio.md
+  sdk-batch-status:
+    name: SDK and CLI batch status (idp_sdk batch.get_status)
+    docs: docs/idp-sdk.md
+  configuration:
+    name: Configuration profiles
+    docs: docs/configuration.md
+  discovery:
+    name: Discovery
+    docs: docs/discovery.md
+  processing-pipeline:
+    name: Processing pipeline
+    docs: docs/architecture.md
+  review-queues:
+    name: Review queues
+    docs: docs/review-queues.md
+  guided-tour:
+    name: Welcome page and guided tour
+    docs: docs/web-ui.md
+  navigation:
+    name: Side navigation
+    docs: docs/web-ui.md
+  feature-sdk:
+    name: Feature SDK and CLI
+    docs: docs/feature-platform-developer-guide.md
+  release-checks:
+    name: Release and CI checks
+    docs: scripts/sdlc/docs/CI_TEST_COVERAGE.md
+  profile-scoping:
+    name: Configuration-profile scoping
+    docs: docs/rbac.md
+  reporting:
+    name: Reporting SQL layer (data mart)
+    docs: docs/reporting-sql-layer.md
+  user-management:
+    name: User Management
+    docs: docs/rbac.md
+  agent-analysis:
+    name: Agent Analysis (Analytics agent)
+    docs: docs/agent-analysis.md
+  custom-resource-contract:
+    name: Custom-resource handler contract (idp_common.cfn)
+    docs: lib/idp_common_pkg/idp_common/cfn/README.md
+  host-upgrade:
+    name: Host update pre-flight and extension re-apply (idp_sdk host_value_drift)
+    docs: docs/feature-platform-developer-guide.md
+  extension-terraform-runner:
+    name: Extension Terraform runner's state (kept on a Terraform host that had the runner, removed in 0.7.1)
+    docs: docs/feature-platform.md
+  orphan-sweep:
+    name: Deleted-stack log-group cleanup (idp-cli remove-deleted-stack-resources and delete)
+    docs: docs/idp-cli.md
+  error-analyzer:
+    name: Error Analyzer agent
+    docs: docs/error-analyzer.md
+  feature-platform-host:
+    name: Feature Platform nested stack (installed-features registry)
+    docs: docs/feature-platform.md
+  case-workflows:
+    name: Case workflows nested stack
+    docs: docs/workflows-design.md
+
+contracts:
+  registry-lookup: >-
+    Finds an installed feature in the installed-features registry by its featureId,
+    and reads a field that feature registered.
+  queue-message: Sends a message whose body another feature's consumer parses.
+  http-api: Calls another feature's HTTP API, or invokes the function behind it directly.
+  host-api: An extension's UI calls a host API operation through the host client.
+  library-import: An extension's code imports a host library module.
+  pipeline-hook: The host invokes a Lambda a feature registers for a hook point.
+  iam-grant: A host role is granted access to resources by feature tag or name.
+  prompt: An agent's prompt or tool description names another feature.
+  metadata-value: One side stamps a value that the other side matches on.
+  naming-convention: One side finds the other by a resource name.
+  shared-ui: One feature's pages render another feature's components.
+  shared-record: One side writes records that the other side reads.
+  shared-rule: Each side implements the same rule, and they must agree.
+  api-permission: >-
+    One feature's page calls another feature's API operation, so the operation's
+    groups must admit every role that can reach the page.
+  host-parameter: The host publishes a parameter that an extension reads at run time.
+  example: Help text names another feature as an example.
+  tooling: A release or CI script installs or drives the feature.
+
+edges:
+  quick-start-requests-test-sets:
+    between: [quick-start, idp-data-generator]
+    summary: >-
+      Quick Start finds the Test Set Generator in the installed-features registry by
+      its featureId and sends a generation job to the queue the generator registers
+      as generationQueueArn. The bootstrap processor parses the job body.
+    contract:
+      - kind: registry-lookup
+        detail: featureId idp-data-generator, field generationQueueArn
+      - kind: queue-message
+        detail: >-
+          the generation job body the bootstrap processor reads, including the
+          writer (Admin or not, and the caller's configuration scope) that the
+          processor holds the profile it writes or reads a class from to
+      - kind: iam-grant
+        detail: sqs:SendMessage on any queue tagged idp:feature-id
+      - kind: prompt
+        detail: the agent's prompt names the generator's featureId
+    sides:
+      quick-start:
+        - lib/idp_common_pkg/idp_common/agents/quick_start/**
+      idp-data-generator:
+        - feature-platform/idp-data-generator/bootstrap-processor/**
+        - feature-platform/idp-data-generator/ui-deployer/handler.py
+    sites:
+      - mention:lib/idp_common_pkg/idp_common/agents/quick_start/agent.py:idp-data-generator
+      - mention:lib/idp_common_pkg/idp_common/agents/quick_start/tools/bootstrap_tools.py:idp-data-generator
+      - grant:template.yaml:AgentChatProcessorFunction:sqs:SendMessage
+      - grant:template.yaml:ChatStreamProcessorFunction:sqs:SendMessage
+    docs:
+      - docs/quick-start.md#synthetic-document-generation-optional
+      - docs/extensions/idp-data-generator.md#how-it-works
+    tests:
+      - lib/idp_common_pkg/tests/unit/synthesis/test_quick_start_tools.py
+
+  quick-start-recommends-auto-optimizer:
+    between: [quick-start, idp-auto-optimizer]
+    summary: >-
+      Quick Start's prompt and its list_available_extensions tool description name
+      the Auto Optimizer's featureId and tell the agent to recommend it when it is
+      installed. The Auto Optimizer is closed source, so its side here is its
+      catalog entry.
+    contract:
+      - kind: prompt
+        detail: featureId idp-auto-optimizer in the system prompt and a tool description
+    sides:
+      quick-start:
+        - lib/idp_common_pkg/idp_common/agents/quick_start/agent.py
+        - lib/idp_common_pkg/idp_common/agents/quick_start/tools/bootstrap_tools.py
+      idp-auto-optimizer:
+        - config_library/extensions-marketplace.yaml
+    sites:
+      - mention:lib/idp_common_pkg/idp_common/agents/quick_start/agent.py:idp-auto-optimizer
+      - mention:lib/idp_common_pkg/idp_common/agents/quick_start/tools/bootstrap_tools.py:idp-auto-optimizer
+    docs:
+      - docs/extensions/auto-optimizer.md#how-it-works
+
+  generator-runs-synthesis-library:
+    between: [idp-data-generator, synthesis-library]
+    summary: >-
+      The generator's bootstrap processor and agent runtime import the host's
+      synthesis library, the same schema resolution and generation code Quick Start
+      runs, so a change there changes the generator too.
+    contract:
+      - kind: library-import
+        detail: idp_common.synthesis (bootstrap, engine, schema_bridge, packet_io)
+    sides:
+      synthesis-library:
+        - lib/idp_common_pkg/idp_common/synthesis/**
+      idp-data-generator:
+        - feature-platform/idp-data-generator/bootstrap-processor/**
+        - feature-platform/idp-data-generator/agent-source/**
+    sites:
+      - import:idp-data-generator:idp_common.synthesis
+    docs:
+      - docs/extensions/idp-data-generator.md#how-it-works
+    tests:
+      - lib/idp_common_pkg/tests/unit/synthesis/test_bootstrap.py
+      - lib/idp_common_pkg/tests/unit/synthesis/test_engine.py
+
+  generator-writes-profiles:
+    between: [idp-data-generator, configuration]
+    summary: >-
+      The bootstrap processor writes the generated document class into a
+      configuration profile through the host's ConfigurationManager. For a caller
+      who is not an Admin it applies the host's profile-write rule first
+      (idp_common.config.profile_writer over profile_write_check), with the writer
+      the feature API or Quick Start put on the job; the feature API applies the
+      same rule to a profile it can name when the request arrives.
+    contract:
+      - kind: library-import
+        detail: idp_common.config.configuration_manager
+      - kind: library-import
+        detail: idp_common.config.profile_writer
+      - kind: shared-rule
+        detail: who may write which profile (profile_write_refusal, then the caller's scope)
+    sides:
+      configuration:
+        - lib/idp_common_pkg/idp_common/config/configuration_manager.py
+        - lib/idp_common_pkg/idp_common/config/profile_writer.py
+      idp-data-generator:
+        - feature-platform/idp-data-generator/bootstrap-processor/**
+        - feature-platform/idp-data-generator/feature-api/handler.py
+    sites:
+      - import:idp-data-generator:idp_common.config
+    docs:
+      - docs/extensions/idp-data-generator.md#who-can-write-which-profile
+    tests:
+      - feature-platform/idp-data-generator/feature-api/tests/test_profile_write_rule.py
+      - lib/idp_common_pkg/tests/unit/config/test_profile_writer.py
+
+  host-ui-calls-generator-api:
+    between: [test-studio, configuration, idp-data-generator]
+    summary: >-
+      Test Studio's synthetic-data flow finds the generator by its featureId and
+      calls its HTTP API at the featureApiEndpoint it registered. The configuration
+      builder uses the same lookup to offer generation when the generator is
+      installed, and links to Test Studio to start it. The generator reserves the
+      destination test set as a tracking-table record, which Test Studio lists while
+      it generates.
+    contract:
+      - kind: registry-lookup
+        detail: featureId idp-data-generator, field featureApiEndpoint
+      - kind: http-api
+        detail: /generate, /generate-from-config, /jobs, /suggest-scenario, /estimate-cost
+      - kind: shared-record
+        detail: a GENERATING test-set record in the tracking table
+      - kind: api-permission
+        detail: >-
+          The generator API admits Admin and Author to /generate,
+          /generate-from-config, /suggest-scenario and /estimate-cost, and Admin,
+          Author and Annotator to /jobs and /config; the host offers every way into
+          the generate form (the wizard tile, a test set's Add documents item, the
+          Document Schema tab's button and the deep link it opens) only when
+          canWrite holds.
+    sides:
+      test-studio:
+        - src/ui/src/hooks/use-synthetic-data-generator.ts
+        - src/ui/src/components/test-studio/useGenerateSyntheticForm.tsx
+        - src/ui/src/components/test-studio/CreateTestSetWizard.tsx
+        - src/ui/src/components/test-studio/GenerateSyntheticDataModal.tsx
+        - src/ui/src/components/test-studio/TestSets.tsx
+        - src/ui/src/components/test-studio/TestSetDetail.tsx
+        - nested/api-resolvers/src/lambda/test_set_resolver/index.py
+      configuration:
+        - src/ui/src/components/configuration-layout/ConfigBuilder.tsx
+      idp-data-generator:
+        - feature-platform/idp-data-generator/feature-api/**
+    sites:
+      - mention:src/ui/src/hooks/use-synthetic-data-generator.ts:idp-data-generator
+    docs:
+      - docs/test-studio.md#generating-synthetic-test-sets
+      - docs/extensions/idp-data-generator.md#where-to-use-it
+    tests:
+      - feature-platform/idp-data-generator/feature-api/tests/test_test_set_reservation.py
+      - feature-platform/idp-data-generator/feature-api/tests/test_handler.py
+      - src/ui/src/components/test-studio/__tests__/useGenerateSyntheticForm.destination.test.tsx
+      - src/ui/src/components/test-studio/__tests__/CreateTestSetWizard.generateRole.test.tsx
+      - src/ui/src/components/test-studio/__tests__/TestSetDetail.generateRole.test.ts
+      - src/ui/src/components/test-studio/__tests__/TestSets.generateDeepLink.test.tsx
+      - src/ui/src/components/configuration-layout/__tests__/ConfigBuilder.generateRole.test.tsx
+    ux_gap: >-
+      No story or flow generates a test set. Flow RR.1 lists ConfigBuilder.tsx, which
+      offers Generate test set to Admins and Authors when the generator is installed,
+      but it walks the routing rules and never opens Test Studio's generate dialog.
+
+  auto-optimizer-runs-test-sets:
+    between: [idp-auto-optimizer, test-studio, configuration]
+    summary: >-
+      The Auto Optimizer takes a labeled test set, runs it against configuration
+      profiles it writes, and reads the results, through the host's tracking and
+      configuration tables. It is closed source: the host exports it imports are
+      recorded in test_cfn_export_ownership.py, and its side here is that record
+      and its catalog entry.
+    contract:
+      - kind: shared-record
+        detail: test-set and run records in the tracking table, and configuration profiles
+    sides:
+      idp-auto-optimizer:
+        - config_library/extensions-marketplace.yaml
+        - scripts/tests/test_cfn_export_ownership.py
+      test-studio:
+        - nested/api-resolvers/src/lambda/test_set_resolver/index.py
+      configuration:
+        - lib/idp_common_pkg/idp_common/config/configuration_manager.py
+    docs:
+      - docs/extensions/auto-optimizer.md#starting-an-optimization-run
+
+  anonymizer-copies-skip-prefix-mappings:
+    between: [pii-anonymizer, configuration]
+    summary: >-
+      The PII anonymizer stamps each redacted copy with submission-source
+      pii-anonymizer, and the host's prefix mappings leave an object with an
+      internal submission source alone.
+    contract:
+      - kind: metadata-value
+        detail: the submission-source object metadata value
+    sides:
+      configuration:
+        - lib/idp_common_pkg/idp_common/config/prefix_mappings.py
+      pii-anonymizer:
+        - feature-platform/pii-anonymizer/hook/handler.py
+    sites:
+      - mention:lib/idp_common_pkg/idp_common/config/prefix_mappings.py:pii-anonymizer
+    tests:
+      - scripts/tests/test_internal_submission_sources.py
+
+  anonymizer-pairs-profiles:
+    between: [pii-anonymizer, configuration]
+    summary: >-
+      The anonymizer's Config Pairing wizard lists, reads, saves and activates
+      configuration profiles through the host API.
+    contract:
+      - kind: host-api
+        detail: getConfigVersions, getConfigVersion, updateConfiguration, setActiveVersion
+    sides:
+      pii-anonymizer:
+        - feature-platform/pii-anonymizer/feature-ui/src/**
+      configuration:
+        - nested/api-resolvers/src/lambda/configuration_resolver/**
+    sites:
+      - hostop:pii-anonymizer:getConfigVersion
+      - hostop:pii-anonymizer:getConfigVersions
+      - hostop:pii-anonymizer:setActiveVersion
+      - hostop:pii-anonymizer:updateConfiguration
+    docs:
+      - docs/extensions/pii-anonymizer.md#enabling-it--the-config-pairing-wizard
+    ux_gap: >-
+      No story or flow pairs profiles through the anonymizer's Config Pairing wizard.
+      set-up-placeholder-processing opens the wizard only for its Tokenize and restore
+      mode, which builds one profile and no pair, and the MR UX flows do not cover the
+      extension's pages.
+
+  health-review-uses-discovery:
+    between: [sample-health-insurance-review, discovery, configuration]
+    summary: >-
+      The health insurance review sample uploads documents to Discovery, lists the
+      discovery jobs, and reads the profile they write, through the host API.
+    contract:
+      - kind: host-api
+        detail: uploadDiscoveryDocument, listDiscoveryJobs, getConfigVersion
+    sides:
+      sample-health-insurance-review:
+        - feature-platform/sample-health-insurance-review/feature-ui/src/**
+      discovery:
+        - nested/api-resolvers/src/lambda/discovery_upload_resolver/**
+      configuration:
+        - nested/api-resolvers/src/lambda/configuration_resolver/**
+    sites:
+      - hostop:sample-health-insurance-review:getConfigVersion
+      - hostop:sample-health-insurance-review:listDiscoveryJobs
+      - hostop:sample-health-insurance-review:uploadDiscoveryDocument
+    docs:
+      - docs/extensions/sample-health-insurance-review.md#how-it-works
+    ux_gap: >-
+      No story or flow opens the health insurance review sample's pages, which upload
+      to Discovery and read the profile it writes.
+
+  anonymizer-reads-profile-scope:
+    between: [pii-anonymizer, profile-scoping]
+    summary: >-
+      The anonymizer's feature API gates the PII mapping on the caller's
+      allowedConfigVersions, read from the host's users table by the host's own
+      lookup (idp_common.config_scope.find_scope_row): the Cognito sub first, through
+      its pointer item, then every email row, chosen by rank, and failing closed. It
+      restates the claim and matching rules, which must agree with the host's, or a
+      pointer can widen a scope rather than only tighten it. It reads the
+      caller's groups with the host's claim parser (idp_common.cognito_groups),
+      so every claim form reads as it does on the host. It reads
+      the host's tenant isolation mode and grant source at run time from the
+      parameters the host publishes, so that a change to either applies without
+      redeploying the extension.
+    contract:
+      - kind: shared-record
+        detail: the users-table scope row and its SUB# pointer item
+      - kind: shared-rule
+        detail: how a reader resolves and normalises allowedConfigVersions
+      - kind: library-import
+        detail: idp_common.config_scope (find_scope_row)
+      - kind: library-import
+        detail: idp_common.cognito_groups (groups_from_claim)
+      - kind: host-parameter
+        detail: the /<stack>/tenant-isolation-mode and /<stack>/tenant-grant-source parameters
+    sides:
+      pii-anonymizer:
+        - feature-platform/pii-anonymizer/feature-api/handler.py
+      profile-scoping:
+        - lib/idp_common_pkg/idp_common/config_scope.py
+        - lib/idp_common_pkg/idp_common/cognito_groups.py
+        - feature-platform/main-stack-extensions/template.yaml
+        - src/lambda/user_management/index.py
+        - src/lambda/chat_with_document_processor/index.py
+        - src/lambda/chat_stream_processor/vendored/chat_with_document_processor.py
+    sites:
+      - import:pii-anonymizer:idp_common.config_scope
+      - import:pii-anonymizer:idp_common.cognito_groups
+    docs:
+      - docs/rbac.md#resolving-whose-scope--two-keys-and-the-lookup-fails-closed
+      - docs/rbac.md#group-names
+      - docs/extensions/pii-anonymizer.md#rbac--how-access-works
+    tests:
+      - scripts/tests/test_scope_lookup_fail_closed.py
+      - scripts/tests/test_cognito_groups_vendored.py
+
+  generator-reads-profile-scope:
+    between: [idp-data-generator, profile-scoping]
+    summary: >-
+      The generator's feature API resolves the configuration scope of a caller who
+      is not an Admin from the host's users table by the host's own lookup
+      (idp_common.config_scope.find_scope_row), failing closed, and reads the
+      host's tenant isolation mode and grant source at run time from the
+      parameters the host publishes, as the anonymizer's feature API does.
+    contract:
+      - kind: shared-record
+        detail: the users-table scope row and its SUB# pointer item
+      - kind: library-import
+        detail: idp_common.config_scope (find_scope_row, normalize_scope)
+      - kind: library-import
+        detail: idp_common.cognito_groups (groups_from_claim)
+      - kind: host-parameter
+        detail: the /<stack>/tenant-isolation-mode and /<stack>/tenant-grant-source parameters
+    sides:
+      idp-data-generator:
+        - feature-platform/idp-data-generator/feature-api/handler.py
+      profile-scoping:
+        - lib/idp_common_pkg/idp_common/config_scope.py
+        - lib/idp_common_pkg/idp_common/cognito_groups.py
+        - feature-platform/main-stack-extensions/template.yaml
+    sites:
+      - import:idp-data-generator:idp_common.config_scope
+      - import:idp-data-generator:idp_common.cognito_groups
+    docs:
+      - docs/rbac.md#resolving-whose-scope--two-keys-and-the-lookup-fails-closed
+    tests:
+      - feature-platform/idp-data-generator/feature-api/tests/test_profile_write_rule.py
+      - scripts/tests/test_scope_lookup_fail_closed.py
+
+  bulk-skip-lists-profiles:
+    between: [review-queues, configuration]
+    summary: >-
+      Skip All Reviews by profile offers the profiles the caller may choose from by
+      calling the configuration API's getConfigVersions. Reviewers open the dialog,
+      so that operation admits Reviewer (and Annotator) as well as Admin, Author and
+      Viewer, filtered to the caller's configuration scope; narrowing its groups
+      again would show a Reviewer "No configuration profiles in your scope".
+    contract:
+      - kind: api-permission
+        detail: getConfigVersions, called from the bulk skip dialog that Reviewers open
+    sides:
+      review-queues:
+        - src/ui/src/components/review-bulk/BulkSkipModal.tsx
+        - nested/api-resolvers/src/lambda/bulk_review_resolver/index.py
+      configuration:
+        - src/ui/src/hooks/use-configuration-versions.ts
+        - nested/api-resolvers/src/lambda/configuration_resolver/index.py
+        - scripts/api_rbac_expectations.yaml
+    docs:
+      - docs/human-review.md#skip-all-reviews-for-many-documents
+    flows:
+      - "4.2"
+
+  user-management-provisions-annotators:
+    between: [user-management, review-queues]
+    summary: >-
+      User Management creates Annotators and sets their profile scope and test sets.
+      Review queues let an Annotator work a production queue that lists them, with no
+      test set, so the rules User Management applies to an Annotator have to match
+      what the queues need.
+    contract:
+      - kind: shared-rule
+        detail: what an Annotator needs to work (queue eligibility, test sets, profile scope)
+    sides:
+      user-management:
+        - src/ui/src/components/user-management/UserManagementLayout.tsx
+        - src/lambda/user_management/index.py
+      review-queues:
+        - lib/idp_common_pkg/idp_common/review_queues/queue_defs.py
+        - lib/idp_common_pkg/idp_common/review_queues/directory.py
+    docs:
+      - docs/review-queues.md#turning-review-queues-on
+      - docs/rbac.md#user-management
+
+  review-queues-apply-profile-scope:
+    between: [review-queues, profile-scoping]
+    summary: >-
+      Every review queue operation checks each item's profile against the caller's
+      allowedConfigVersions, resolved with the host's scope rule. Listings, counts,
+      page tokens, claims and assignments all have to agree with it, including for
+      the person an item is assigned to.
+    contract:
+      - kind: shared-rule
+        detail: how the caller's scope is resolved and applied to each item
+      - kind: shared-record
+        detail: the users-table scope row the resolvers read
+    sides:
+      review-queues:
+        - lib/idp_common_pkg/idp_common/review_queues/service.py
+        - nested/api-resolvers/src/lambda/review_queues_resolver/index.py
+        - nested/api-resolvers/src/lambda/bulk_review_resolver/index.py
+      profile-scoping:
+        - lib/idp_common_pkg/idp_common/config_scope.py
+    docs:
+      - docs/rbac.md#configuration-profile-scoping-use-case-isolation
+    tests:
+      - scripts/tests/test_scope_lookup_fail_closed.py
+
+  value-protection:
+    between: [review-queues, pii-anonymizer]
+    summary: >-
+      The section editor's "Show real values" view and the value-protection
+      resolver call the provider a profile names in its value_protection section
+      (the PII tokenizer), through a grant on functions tagged idp:feature-id, to
+      reveal tokens and to turn a reviewer's edits back into tokens. The tokenizer
+      also sets a page's review_image_uri to the tokenized page image it writes in
+      text-only mode, and the review screens, thumbnails, page text editor, page
+      grouping boards and document export show that image in place of ImageUri,
+      which the pipeline and its models go on reading.
+    contract:
+      - kind: iam-grant
+        detail: lambda:InvokeFunction on functions tagged idp:feature-id
+      - kind: host-api
+        detail: the reveal and tokenize actions and their responses
+      - kind: shared-record
+        detail: review_image_uri on a document page, stored as ReviewImageUri on the tracking record
+    sides:
+      review-queues:
+        - nested/api-resolvers/src/lambda/value_protection_resolver/**
+        - src/ui/src/components/edit-screen/protected-values.tsx
+        - src/ui/src/components/common/page-image-uri.ts
+        - src/ui/src/components/common/PageImageViewer.tsx
+        - src/ui/src/hooks/use-page-thumbnails.ts
+        - src/ui/src/components/document-panel/document-export.ts
+        - lib/idp_common_pkg/idp_common/dynamodb/service.py
+      pii-anonymizer:
+        - feature-platform/pii-anonymizer/tokenizer/pii_tokenize/review.py
+        - feature-platform/pii-anonymizer/tokenizer/handler.py
+        - feature-platform/pii-anonymizer/tokenizer/pii_tokenize/service.py
+        - feature-platform/pii-anonymizer/tokenizer/pii_tokenize/masking.py
+    sites:
+      - grant:nested/api-resolvers/template.yaml:ValueProtectionResolverFunction:lambda:InvokeFunction
+    docs:
+      - docs/extensions/pii-anonymizer.md#reviewing-with-real-values
+      - docs/extensions/pii-anonymizer.md#page-images
+    tests:
+      - nested/api-resolvers/src/lambda/value_protection_resolver/test_index.py
+      - feature-platform/pii-anonymizer/tokenizer/tests/test_review.py
+      - feature-platform/pii-anonymizer/tokenizer/tests/test_service.py
+      - lib/idp_common_pkg/tests/unit/dynamodb/test_page_list_storage.py
+      - src/ui/src/components/common/__tests__/page-image-uri.test.ts
+    stories:
+      - see-real-values
+
+  pipeline-hooks:
+    between: [processing-pipeline, pii-anonymizer, sample-health-insurance-review]
+    summary: >-
+      The pipeline-hooks dispatcher invokes the Lambda each feature registers for a
+      hook point, through a grant on functions tagged idp:feature-id. Every hook
+      feature implements the same event and response.
+    contract:
+      - kind: pipeline-hook
+        detail: the hook event and the response the dispatcher applies
+      - kind: iam-grant
+        detail: lambda:InvokeFunction on functions tagged idp:feature-id
+    sides:
+      processing-pipeline:
+        - patterns/unified/src/pipeline_hooks_function/**
+      pii-anonymizer:
+        - feature-platform/pii-anonymizer/feature.yaml
+        - feature-platform/pii-anonymizer/hook/**
+        - feature-platform/pii-anonymizer/tokenizer/**
+      sample-health-insurance-review:
+        - feature-platform/sample-health-insurance-review/feature.yaml
+    sites:
+      - grant:patterns/unified/template.yaml:PipelineHooksDispatcherFunctionRole:lambda:InvokeFunction
+      - hook:pii-anonymizer:preprocessing
+      - hook:pii-anonymizer:postOcr
+      - hook:pii-anonymizer:postprocessing
+      - hook:sample-health-insurance-review:postRuleValidation
+    docs:
+      - docs/feature-platform-developer-guide.md#optional-pipeline-hooks
+    tests:
+      - lib/idp_common_pkg/tests/unit/lambdas/test_pipeline_hooks_dispatcher.py
+      - patterns/unified/tests/test_hook_point_reachability.py
+
+  ocr-page-artifacts-pii-anonymizer:
+    between: [processing-pipeline, pii-anonymizer]
+    summary: >-
+      The OCR step writes each page's artifacts to the Output bucket under the
+      document's input key, and the PII tokenizer rewrites them there and, when it
+      fails, deletes every version under that path, so it must know where they are.
+    contract:
+      - kind: shared-record
+        detail: >-
+          the <input key>/pages/<page id>/ Output-bucket key layout of rawText.json,
+          textConfidence.json, pageData.json, result.json, metering.json and the
+          page image, all of which the failed-run cleanup deletes, and
+          the page fields that name them (raw_text_uri, text_confidence_uri,
+          ocr_page_data_uri, parsed_text_uri, image_uri)
+      - kind: shared-rule
+        detail: >-
+          the document's start_time as the boundary between this run's object
+          versions and earlier runs' versions, which run manifests pin for
+          download_version; the failed-run cleanup keeps the earlier ones
+    sides:
+      processing-pipeline:
+        - lib/idp_common_pkg/idp_common/ocr/service.py
+        - lib/idp_common_pkg/idp_common/document_versions.py
+        - src/lambda/workflow_tracker/index.py
+      pii-anonymizer:
+        - feature-platform/pii-anonymizer/tokenizer/pii_tokenize/service.py
+    docs:
+      - docs/extensions/pii-anonymizer.md#what-runs-where
+    tests:
+      - feature-platform/pii-anonymizer/tokenizer/tests/test_service.py
+
+  decider-invoked-by-name:
+    between: [processing-pipeline, decision-model-decider]
+    summary: >-
+      The host invokes the decision model by function name. The decider deploys a
+      function whose name starts with GENAIIDP-, the prefix the host's grant and
+      invoker accept.
+    contract:
+      - kind: naming-convention
+        detail: the GENAIIDP- function name prefix
+      - kind: iam-grant
+        detail: lambda:InvokeFunction on GENAIIDP-* functions
+    sides:
+      processing-pipeline:
+        - lib/idp_common_pkg/idp_common/decision_model/**
+      decision-model-decider:
+        - feature-platform/decision-model-decider/template.yaml
+    docs:
+      - docs/extensions/decision-model-decider.md#use-it
+    tests:
+      - scripts/tests/test_decision_model_invoke_grants.py
+
+  cli-shares-the-runners-extension-state:
+    between: [feature-sdk, extension-terraform-runner]
+    summary: >-
+      idp-feature-cli deploy --terraform --terraform-state runner keeps an
+      extension's state where the host's extension Terraform runner (removed in
+      0.7.1) kept it, tags its resources and records the applied module as the
+      runner did, so it updates or uninstalls what the runner installed. A host
+      that had the runner keeps publishing the runner's bucket and boundary for it,
+      and the generated configuration uses the same location. The SDK and two
+      Lambdas each refuse a release with no Terraform module by the same rule.
+    contract:
+      - kind: shared-record
+        detail: the state at extensions/<host>-feature-<id>/terraform.tfstate and the
+          installed-module.zip record beside it (sha256, version and featurebucket
+          metadata), written by the runner and now read and written by the CLI
+      - kind: metadata-value
+        detail: the idp:extension-runner=<host> tag the runner put on every
+          resource and the CLI and the generated configuration keep on them
+      - kind: host-parameter
+        detail: /idp/<host>/ExtensionTerraformStateBucketName, which a host
+          that had the runner publishes and the CLI reads
+      - kind: host-parameter
+        detail: /idp/<host>/ExtensionTerraformPermissionsBoundaryArn, the boundary the
+          runner put on every extension role, which the CLI applies under runner
+          state and the configuration Lambda passes to the generated configuration
+          and its command
+      - kind: shared-rule
+        detail: a catalog entry with no ssm in hostValueSources has no Terraform
+          module (terraform_unavailable_reason, and _terraform_unavailable in the
+          catalog and launch-URL Lambdas), whose sentence the web UI recognises to
+          show it in the UI's language (pinned by
+          test_the_web_ui_recognises_the_unavailable_reason_it_translates), as it
+          recognises load_verified_module's sentence for a missing module pointer
+          (pinned by test_the_web_ui_recognises_the_missing_pointer_reason_it_translates)
+    sides:
+      feature-sdk:
+        - lib/idp_sdk/idp_sdk/operations/terraform.py
+        - lib/idp_sdk/idp_sdk/_core/extension_terraform.py
+        - lib/idp_sdk/idp_sdk/_core/extension_terraform_host.py
+        - lib/idp_feature_sdk/idp_feature_sdk/cli.py
+      extension-terraform-runner:
+        - feature-platform/main-stack-extensions/lambdas/extension_terraform/index.py
+        - feature-platform/main-stack-extensions/template.yaml
+        - feature-platform/main-stack-extensions/lambdas/list_catalog_features/index.py
+        - feature-platform/main-stack-extensions/lambdas/get_feature_launch_url/index.py
+    docs:
+      - docs/feature-platform.md#one-state-per-extension
+      - docs/feature-platform-developer-guide.md#terraform-hosts---terraform
+    tests:
+      - lib/idp_sdk/tests/unit/test_extension_terraform.py
+      - lib/idp_sdk/tests/unit/test_extension_terraform_host.py
+      - feature-platform/main-stack-extensions/tests/test_extension_terraform.py
+      - scripts/tests/test_extension_runner_retirement.py
+      - scripts/tests/test_feature_stack_host_contract.py
+
+  release-check-installs-decider:
+    between: [release-checks, decision-model-decider, docs-by-status]
+    summary: >-
+      Release and scheduled CI scripts install an extension and read the stack it
+      creates by name. The decision-model window check installs the decider from
+      its extension directory. The weekly CloudFormation upgrade run installs the
+      newest release's sample extension (docs-by-status), updates it to the
+      build's and calls its counts API; the weekly Terraform no-CloudFormation run
+      deploys, updates and destroys it as a Terraform module, with local state
+      and with --terraform-state runner; and the build names its extension stack when
+      deciding whether the upgrade run's IAM pre-stack may go.
+    contract:
+      - kind: tooling
+        detail: the extension directory and the <stack>-feature-decision-model-decider stack name
+      - kind: tooling
+        detail: the docs-by-status featureId, its <stack>-feature-docs-by-status stack name and its GET /counts API
+    sides:
+      release-checks:
+        - scripts/sdlc/decision_model_window_check.py
+        - scripts/sdlc/cfn_upgrade_test.py
+        - scripts/sdlc/terraform_no_cloudformation_test.py
+        - scripts/sdlc/codebuild_deployment.py
+      decision-model-decider:
+        - feature-platform/decision-model-decider/**
+      docs-by-status:
+        - feature-platform/sample-feature/**
+    sites:
+      - mention:scripts/sdlc/decision_model_window_check.py:decision-model-decider
+      - mention:scripts/sdlc/cfn_upgrade_test.py:docs-by-status
+      - mention:scripts/sdlc/terraform_no_cloudformation_test.py:docs-by-status
+      - mention:scripts/sdlc/codebuild_deployment.py:docs-by-status
+    tests:
+      - scripts/sdlc/tests/test_cfn_upgrade_test.py
+      - scripts/sdlc/tests/test_terraform_no_cloudformation_test.py
+
+  release-check-installs-pii-anonymizer:
+    between: [release-checks, pii-anonymizer]
+    summary: >-
+      The PII tokenize live check installs the extension from its directory, reads
+      the stack it creates by name and that stack's tokenizer, restricted-bucket
+      and installed-version outputs, builds a tokenize profile with the hook
+      entries and tokenizer args the extension documents, and reads restored
+      results at the restricted bucket's key layout.
+    contract:
+      - kind: tooling
+        detail: >-
+          the extension directory, the <stack>-feature-pii-anonymizer stack name,
+          its PiiTokenizerFunctionArn, RestrictedBucketName and InstalledVersion
+          outputs, the RestrictedBucket and RestrictedBucketAccessLogs logical ids
+      - kind: shared-record
+        detail: >-
+          the tokenize profile's hook entries and tokenizer args, and the
+          detokenized/<document>/sections/<section>/result.json key layout
+    sides:
+      release-checks:
+        - scripts/pii_tokenize_live_check.py
+      pii-anonymizer:
+        - feature-platform/pii-anonymizer/template.yaml
+        - feature-platform/pii-anonymizer/tokenizer/pii_tokenize/settings.py
+        - feature-platform/pii-anonymizer/tokenizer/pii_tokenize/service.py
+        - feature-platform/pii-anonymizer/feature.yaml
+    docs:
+      - docs/extensions/pii-anonymizer.md#setting-up-a-profile
+    tests:
+      - scripts/tests/test_pii_tokenize_live_check.py
+    sites:
+      - mention:scripts/pii_tokenize_live_check.py:pii-anonymizer
+
+  scaffold-renames-template-id:
+    between: [feature-sdk, my-feature]
+    summary: >-
+      The SDK's scaffold copies the feature template and replaces its placeholder
+      featureId, so the placeholder in the template's files and the string the
+      scaffold replaces have to agree.
+    contract:
+      - kind: naming-convention
+        detail: the my-feature placeholder featureId
+    sides:
+      feature-sdk:
+        - lib/idp_feature_sdk/idp_feature_sdk/scaffold.py
+      my-feature:
+        - feature-platform/feature-template/**
+    sites:
+      - mention:lib/idp_feature_sdk/idp_feature_sdk/scaffold.py:my-feature
+    tests:
+      - lib/idp_feature_sdk/tests/test_scaffold.py
+
+  sdk-help-names-sample-feature:
+    between: [feature-sdk, docs-by-status]
+    summary: >-
+      The SDK CLI's help text gives the sample feature's featureId as the example
+      of a valid one.
+    contract:
+      - kind: example
+        detail: the --feature-id help text
+    sides:
+      feature-sdk:
+        - lib/idp_feature_sdk/idp_feature_sdk/cli.py
+      docs-by-status:
+        - feature-platform/sample-feature/feature.yaml
+    sites:
+      - mention:lib/idp_feature_sdk/idp_feature_sdk/cli.py:docs-by-status
+
+  quick-start-attaches-through-discovery:
+    between: [quick-start, discovery]
+    summary: >-
+      Attaching files in Quick Start runs Discovery on them: one file through the
+      single-document upload, several files or a .zip through the multi-document
+      upload, which the Discovery page uses too.
+    contract:
+      - kind: host-api
+        detail: uploadDiscoveryDocument, uploadMultiDocDiscoveryZip and their presigned uploads
+    sides:
+      quick-start:
+        - src/ui/src/components/agent-chat/useQuickStartUpload.ts
+        - src/ui/src/components/agent-chat/quickStartDiscoveryTarget.ts
+      discovery:
+        - src/ui/src/api/discovery-zip-upload.ts
+        - src/ui/src/components/discovery/MultiDocDiscoveryPanel.tsx
+        - nested/api-resolvers/src/lambda/discovery_upload_resolver/**
+    docs:
+      - docs/quick-start.md#a-typical-conversation
+    tests:
+      - src/ui/src/components/agent-chat/__tests__/useQuickStartUpload.test.ts
+      - src/ui/src/components/agent-chat/__tests__/quickStartDiscoveryTarget.test.ts
+    stories:
+      - draft-setup-from-a-description
+    flows:
+      - QS.1
+
+  reporting-prices-installed-extensions:
+    between: [feature-sdk, reporting]
+    summary: >-
+      The hourly rollup prices an installed extension's Lambdas. It finds them by
+      the stack name the feature CLI computes by default, and labels their cost
+      by TWO paths that can disagree: Lambda compute from the idp:feature-id tag
+      the extension's own template stamps, giving feature:<id>, and Athena and
+      Bedrock spend from the Component dimension the extension's own code emits,
+      which is whatever label that code chose. So an extension's total is not
+      WHERE component LIKE 'feature:%' alone - that captures its compute only.
+      On a Terraform deployment the feature stacks are queried under the
+      CloudFormation key while the host's own functions are queried under
+      idp:stack-name, so both halves hold there. An extension installed under a
+      stack name that does not start with <host>-feature- is not found.
+    contract:
+      - kind: naming-convention
+        detail: the <host>-feature-<id> stack name idp-feature-cli defaults to
+      - kind: metadata-value
+        detail: the idp:feature-id tag a feature template applies to its resources
+      - kind: metadata-value
+        detail: the Component dimension an extension emits on its own cost metrics,
+          which outranks the tag for the Athena and Bedrock columns
+    sides:
+      feature-sdk:
+        - lib/idp_feature_sdk/idp_feature_sdk/cli.py
+      reporting:
+        - src/lambda/data_mart_rollup/index.py
+    docs:
+      - docs/reporting-sql-layer.md#103-tagging-convention--controls
+    tests:
+      - scripts/tests/test_rollup_feature_stack_discovery.py
+
+  test-studio-documents-skip-review-routing:
+    between: [test-studio, processing-pipeline, review-queues]
+    summary: >-
+      Review routing never places a Test Studio document in a production review
+      queue, and it recognises one from two markers on the document it is handed.
+      Each processing mode builds that document differently: Pipeline mode keeps
+      the markers from intake, and the Blueprint mode results step rebuilds the
+      document from the job output and copies them from the tracking row. A step
+      that rebuilds the document without them leaves routing with its run-folder
+      check alone (#3029).
+    contract:
+      - kind: shared-record
+        detail: >-
+          Document.submission_source (test-studio) and Document.test_set_id, read
+          by review_queues.routing.is_test_studio_document
+    sides:
+      test-studio:
+        - src/lambda/queue_sender/index.py
+      processing-pipeline:
+        - patterns/unified/src/bda_processresults_function/index.py
+      review-queues:
+        - lib/idp_common_pkg/idp_common/review_queues/routing.py
+        - lib/idp_common_pkg/idp_common/review_queues/routing_step.py
+    docs:
+      - docs/review-routing.md#when-a-document-is-held
+      - docs/review-queues.md#limits-and-behaviour-to-know
+    tests:
+      - lib/idp_common_pkg/tests/unit/lambdas/test_bda_processresults_feature_off_parity.py
+
+  test-studio-annotation-uses-review-queues:
+    between: [test-studio, review-queues]
+    summary: >-
+      Test Studio's annotation workspace is a review queue: it renders the review
+      queues' assignment, progress and queue-definition components, and Annotators
+      work it under the same rules.
+    contract:
+      - kind: shared-ui
+        detail: AssignModal, QueueAnnotatorsTable, QueueProgress, QueueDefinitionModal, reviewer-assignment
+    sides:
+      test-studio:
+        - src/ui/src/components/test-studio/AnnotationWorkspace.tsx
+      review-queues:
+        - src/ui/src/components/review-queues/**
+    docs:
+      - docs/test-studio.md#team-annotation-the-scoped-queue
+      - docs/review-queues.md#annotator-guide
+    stories:
+      - find-my-review-work
+      - reviewer-cannot-label-test-sets
+    flows:
+      - "4.1"
+      - "5.1"
+
+  tour-follows-navigation:
+    between: [guided-tour, navigation, quick-start]
+    summary: >-
+      The guided tour has a step for each page the user's side navigation shows,
+      and for an Admin it ends on the Quick Start button, which Finish opens.
+    contract:
+      - kind: shared-ui
+        detail: the navigation hotspots the tour steps point at, and the Quick Start widget
+    sides:
+      guided-tour:
+        - src/ui/src/contexts/guidedTour.tsx
+        - src/ui/src/contexts/tourHotspots.tsx
+      navigation:
+        - src/ui/src/components/genaiidp-layout/navigation.tsx
+      quick-start:
+        - src/ui/src/components/agent-chat/QuickStartWidget.tsx
+    docs:
+      - docs/web-ui.md#welcome-page-and-guided-tour
+    tests:
+      - src/ui/src/contexts/__tests__/guidedTour.navigation.test.tsx
+      - src/ui/src/contexts/__tests__/guidedTour.hotspots.test.tsx
+      - src/ui/src/contexts/__tests__/guidedTour.quickStart.test.tsx
+    stories:
+      - take-the-guided-tour
+    flows:
+      - QS.1
+
+  agents-name-screens-in-the-ui-language:
+    between: [quick-start, navigation]
+    summary: >-
+      For a French (Canada) or Korean turn, Quick Start and the Agent Chat
+      orchestrator are given the label the UI shows for each screen, menu item and
+      setting their prompts name, and the catalog name of each extension, from
+      idp_common/ui_language/labels.json. scripts/generate_agent_ui_labels.py writes
+      that file from the UI's message catalogs and from the translations in each
+      catalogued extension's feature.yaml and in extensions-marketplace.yaml, so
+      renaming or retranslating one of those labels, or changing an extension's
+      catalog name or translations, needs the script run again, and a renamed
+      English label needs the prompt changed too.
+    contract:
+      - kind: prompt
+        detail: >-
+          the agents' prompts name screens and extensions in English, and the
+          language block maps each to the label the UI shows in that language
+    sides:
+      quick-start:
+        - lib/idp_common_pkg/idp_common/agents/quick_start/agent.py
+        - lib/idp_common_pkg/idp_common/agents/orchestrator/agent.py
+        - lib/idp_common_pkg/idp_common/ui_language/**
+        - scripts/generate_agent_ui_labels.py
+      navigation:
+        - src/ui/src/i18n/*.json
+        - src/ui/src/i18n/locales.ts
+        - feature-platform/*/feature.yaml
+        - config_library/extensions-marketplace.yaml
+        - config_library/extensions-oss.yaml
+    docs:
+      - docs/quick-start.md#in-french-canada-or-korean
+    tests:
+      - scripts/tests/test_agent_ui_labels.py
+      - lib/idp_common_pkg/tests/unit/agents/test_ui_language_prompts.py
+    stories:
+      - draft-setup-from-a-description
+
+  analytics-agents-answer-in-the-ui-language:
+    between: [agent-analysis, navigation]
+    summary: >-
+      The Document Analytics page and the Troubleshoot dialog send the UI's language
+      with submitAgentQuery, and for a French (Canada) or Korean request the
+      Analytics and Error Analyzer agents (directly, or as Agent Chat's sub-agents)
+      add tool_agent_language_instruction, which translates only the text the user
+      reads. Which languages count is the set of translated UI locales recorded in
+      idp_common/ui_language/labels.json, so a change to that set changes what these
+      agents accept, while the two dialogs send whatever locale the UI is in and need
+      no change, and a change to the result format or the error
+      analyzer's output format has to keep the instruction's split between translated
+      labels and English keys and identifiers true.
+    contract:
+      - kind: prompt
+        detail: >-
+          the agents keep tool arguments, SQL and Python identifiers and result-format
+          keys in English and write labels, titles and prose in the UI language
+    sides:
+      agent-analysis:
+        - lib/idp_common_pkg/idp_common/agents/analytics/agent.py
+        - lib/idp_common_pkg/idp_common/agents/error_analyzer/agent.py
+        - src/lambda/agent_processor/index.py
+        - nested/api-resolvers/src/lambda/agent_request_handler/index.py
+      navigation:
+        - lib/idp_common_pkg/idp_common/ui_language/**
+    docs:
+      - docs/agent-analysis.md#in-french-canada-or-korean
+    tests:
+      - lib/idp_common_pkg/tests/unit/agents/test_ui_language_prompts.py
+      - lib/idp_common_pkg/tests/unit/lambdas/test_agent_processor_ui_language.py
+
+  section-search-vectors-follow-documents:
+    between: [processing-pipeline, agent-analysis, profile-scoping, test-studio]
+    summary: >-
+      The classification step writes one section vector per section with the
+      document's object key, hash, profile, class, pages, embedding identity and
+      expiry, and the Analytics agent's search_document_sections tool reads that
+      metadata back: it filters on the embedding identity and expires_at, filters
+      the query on a literal-only profile scope, matches a pattern scope against
+      each hit's config_version with the host's scope rule, and passes every hit's
+      document_id through authorize_document, which applies the document's own
+      profile and the Test Studio run rule. A renamed key, or a profile written
+      differently by the writer, silently changes what a scoped caller sees.
+    contract:
+      - kind: shared-record
+        detail: the section vector metadata (document_id, doc, config_version, class,
+          embedding, expires_at) the writer stores and the tool filters and checks
+      - kind: shared-rule
+        detail: how the caller's scope is matched against a profile (config_scope)
+          and which documents a Test Studio run submitted (authorize_document)
+    sides:
+      processing-pipeline:
+        - lib/idp_common_pkg/idp_common/section_vectors/__init__.py
+        - patterns/unified/src/classification_function/index.py
+      agent-analysis:
+        - lib/idp_common_pkg/idp_common/agents/analytics/tools/section_search_tool.py
+        - lib/idp_common_pkg/idp_common/agents/common/caller_context.py
+      profile-scoping:
+        - lib/idp_common_pkg/idp_common/config_scope.py
+      test-studio:
+        - lib/idp_common_pkg/idp_common/testrun_documents.py
+    docs:
+      - docs/section-search.md#who-sees-what
+    tests:
+      - lib/idp_common_pkg/tests/unit/agents/analytics/test_section_search_tool.py
+      - lib/idp_common_pkg/tests/unit/section_vectors/test_section_vectors.py
+
+  analytics-queries-apply-profile-scope:
+    between: [agent-analysis, profile-scoping]
+    summary: >-
+      The Analytics agent's Athena tool limits every query to the reporting rows of
+      the profiles in the caller's allowedConfigVersions, resolved with the host's
+      scope rule and matched as the document APIs match it: exact names and */?
+      patterns, never a row with no profile, and a refusal when the scope cannot be
+      read.
+    contract:
+      - kind: shared-rule
+        detail: how the caller's scope is resolved and how a profile is matched against it
+      - kind: shared-record
+        detail: the users-table scope row the caller's limits are read from
+    sides:
+      agent-analysis:
+        - lib/idp_common_pkg/idp_common/agents/analytics/query_scope.py
+        - lib/idp_common_pkg/idp_common/agents/common/caller_context.py
+      profile-scoping:
+        - lib/idp_common_pkg/idp_common/config_scope.py
+    docs:
+      - docs/rbac.md#analytics-queries-return-only-the-callers-rows
+    tests:
+      - lib/idp_common_pkg/tests/unit/agents/analytics/test_query_scope.py
+
+  analytics-queries-read-reporting-tables:
+    between: [agent-analysis, reporting]
+    summary: >-
+      The Analytics agent's query limiter names every reporting table and, per
+      table, the column holding the document's profile (config_version, or profile
+      on document_reviews) and the column holding its key (document_id). A table
+      the reporting layer adds or a column it renames must be reflected there, or
+      the table is refused to every limited caller. The rollups total many
+      documents per row, so they are refused to a caller without Test Studio.
+    contract:
+      - kind: shared-record
+        detail: the reporting tables' names and their profile and document-key columns
+      - kind: shared-rule
+        detail: >-
+          how a class's section table is named, including the suffixed name a class
+          gets when another class holds its default one (object_names
+          resolve_section_table_name, used by the writer and the schema prompt)
+    sides:
+      agent-analysis:
+        - lib/idp_common_pkg/idp_common/agents/analytics/query_scope.py
+        - lib/idp_common_pkg/idp_common/agents/analytics/schema_provider.py
+      reporting:
+        - lib/idp_common_pkg/idp_common/reporting/save_reporting_data.py
+        - lib/idp_common_pkg/idp_common/reporting/object_names.py
+        - src/lambda/data_mart_rollup/index.py
+    docs:
+      - docs/rbac.md#analytics-queries-return-only-the-callers-rows
+      - docs/reporting-sql-layer.md#consumer-contract
+    tests:
+      - lib/idp_common_pkg/tests/unit/agents/analytics/test_query_scope.py
+      - lib/idp_common_pkg/tests/unit/agents/analytics/test_section_table_names.py
+
+  test-run-deletion-removes-reporting-rows:
+    between: [test-studio, reporting]
+    summary: >-
+      Deleting a Test Studio run deletes the reporting objects the reporting writer
+      wrote for the run's documents, found by the file names the writer gives each
+      document, its owner metadata, the date= partition layout and the Athena
+      result folders; idp-cli clean-test-run-reporting finds the rows of runs
+      deleted earlier the same way. A change to any of those in the writer leaves a
+      deleted run's rows in place, reported as unverified or not found at all.
+    contract:
+      - kind: naming-convention
+        detail: >-
+          the encoded document id that begins every reporting file name, followed by
+          _ or .parquet (object_names encode_name_component and legacy_document_name),
+          and the date= partition folders
+      - kind: metadata-value
+        detail: the owner metadata key the writer stamps (object_names OWNER_METADATA_KEY)
+      - kind: shared-record
+        detail: the document_id column read to confirm an object under an earlier name
+    sides:
+      test-studio:
+        - nested/api-resolvers/src/lambda/delete_tests/index.py
+        - lib/idp_sdk/idp_sdk/_core/test_studio_processor.py
+      reporting:
+        - lib/idp_common_pkg/idp_common/reporting/document_objects.py
+        - lib/idp_common_pkg/idp_common/reporting/object_names.py
+        - lib/idp_common_pkg/idp_common/reporting/save_reporting_data.py
+    docs:
+      - docs/test-studio.md#deleting-test-runs
+    tests:
+      - lib/idp_common_pkg/tests/unit/reporting/test_document_objects.py
+      - lib/idp_common_pkg/tests/unit/test_delete_tests.py
+      - lib/idp_cli_pkg/tests/test_clean_test_run_reporting.py
+
+  analytics-queries-hide-test-studio-runs:
+    between: [agent-analysis, test-studio]
+    summary: >-
+      For a caller without Test Studio the Analytics agent leaves out the rows of
+      every document a Test Studio run submitted. It reads the runs and the
+      test-run documents from the tracking table's TypeDateIndex (ItemType testrun
+      and test-document), so every row the shared test-run rule hides by its
+      markers (TestSetId, SubmissionSource) has to be written to the test-document
+      partition, and a document under a run's folder is recognised by the run's
+      testrun# record.
+    contract:
+      - kind: shared-rule
+        detail: which documents a Test Studio run submitted (testrun_documents)
+      - kind: shared-record
+        detail: the testrun# records and the ItemType of each tracking-table document row
+    sides:
+      agent-analysis:
+        - lib/idp_common_pkg/idp_common/agents/analytics/query_scope.py
+        - lib/idp_common_pkg/idp_common/agents/common/caller_context.py
+      test-studio:
+        - lib/idp_common_pkg/idp_common/testrun_documents.py
+        - lib/idp_common_pkg/idp_common/dynamodb/service.py
+        - nested/api-resolvers/src/lambda/test_runner/index.py
+        - src/lambda/test_file_copier/index.py
+    docs:
+      - docs/rbac.md#analytics-queries-return-only-the-callers-rows
+      - docs/rbac.md#test-studio-run-documents
+    tests:
+      - lib/idp_common_pkg/tests/unit/agents/analytics/test_query_scope.py
+      - lib/idp_common_pkg/tests/unit/test_submission_provenance.py
+
+  review-queues-hide-test-studio-runs:
+    between: [review-queues, test-studio]
+    summary: >-
+      Review routing never places a document a Test Studio run submitted in a
+      review queue, and for a caller without Test Studio the review-queue
+      listings, Claim next and every operation that names a document leave such a
+      document out. Both recognise it by the shared test-run rule: TestSetId,
+      SubmissionSource, or a first key folder that names a run with a testrun#
+      record the test runner writes before it copies the run's documents.
+    contract:
+      - kind: shared-rule
+        detail: which documents a Test Studio run submitted (testrun_documents, document_scope)
+      - kind: shared-record
+        detail: the testrun# records in the tracking table
+    sides:
+      review-queues:
+        - lib/idp_common_pkg/idp_common/review_queues/routing.py
+        - lib/idp_common_pkg/idp_common/review_queues/routing_step.py
+        - lib/idp_common_pkg/idp_common/review_queues/service.py
+        - nested/api-resolvers/src/lambda/review_queues_resolver/index.py
+      test-studio:
+        - lib/idp_common_pkg/idp_common/testrun_documents.py
+        - lib/idp_common_pkg/idp_common/document_scope.py
+        - nested/api-resolvers/src/lambda/test_runner/index.py
+    docs:
+      - docs/rbac.md#test-studio-run-documents
+      - docs/review-routing.md#when-a-document-is-held
+    tests:
+      - lib/idp_common_pkg/tests/unit/review_queues/test_test_run_documents_in_review.py
+      - lib/idp_common_pkg/tests/unit/review_queues/test_routing_step.py
+      - patterns/unified/tests/test_routing_reads_run_records.py
+
+  sdk-batch-status-reads-test-runs:
+    between: [sdk-batch-status, test-studio]
+    summary: >-
+      The SDK's batch status, and through it idp-cli process --test-set --monitor
+      and idp-cli status --batch-id, reads a test run by its id from the run's
+      testrun# record: its Files become the documents <run id>/<file> the file
+      copier writes to the input bucket, and its Status, against the shared set of
+      terminal run statuses, decides whether a document not copied yet is queued.
+    contract:
+      - kind: shared-record
+        detail: the testrun# metadata record (run_record_key) and its Files,
+          FilesCount, Status, CreatedAt and Error attributes
+      - kind: shared-rule
+        detail: which run statuses are terminal (RUN_STATUS_TERMINAL in testrun_status)
+      - kind: http-api
+        detail: the test runner API resolver, invoked directly, which the SDK's
+          process_test_set alone calls for every client (idp-cli included) - the input keys
+          testSetId, context, numberOfFiles, configVersion, configRevision and
+          testSetVersion (built by build_test_run_input), and a testRunId and
+          filesCount, or an errorMessage, in the answer
+      - kind: http-api
+        detail: the test set resolver's getTestSetVersions, invoked directly by
+          process_test_set when a run pins a test set version - the version and
+          hasStoredLabels of each published version, which decide whether the caller
+          is told the run will score the current labels
+    sides:
+      sdk-batch-status:
+        - lib/idp_sdk/idp_sdk/_core/batch_processor.py
+        - lib/idp_sdk/idp_sdk/_core/run_request.py
+        - lib/idp_sdk/idp_sdk/operations/batch.py
+      test-studio:
+        - lib/idp_common_pkg/idp_common/testrun_documents.py
+        - lib/idp_common_pkg/idp_common/testrun_status.py
+        - nested/api-resolvers/src/lambda/test_runner/index.py
+        - nested/api-resolvers/src/lambda/test_set_resolver/index.py
+        - src/lambda/test_file_copier/index.py
+    docs:
+      - docs/idp-sdk.md#batchget_status
+    tests:
+      - lib/idp_sdk/tests/unit/test_batch_processor_status.py
+      - lib/idp_sdk/tests/unit/test_run_request.py
+      - lib/idp_sdk/tests/unit/test_batch_operations_extended.py
+      - lib/idp_sdk/tests/unit/test_process_test_set.py
+
+  features-answer-custom-resources-under-the-contract:
+    between: [custom-resource-contract, confbench-testset, decision-model-decider, docs-by-status, idp-data-generator, my-feature, pii-anonymizer, sample-health-insurance-review]
+    summary: >-
+      Every feature stack's custom-resource handlers (the ui-deployer that registers
+      the feature, and the data generator's and decider's build and runtime
+      handlers) answer CloudFormation through the host library's custom-resource
+      contract, which decides from the stack's status what a Delete may remove. A
+      change to the contract's table, its companion record or its testing helpers
+      changes what every feature stack does when it is updated, rolled back or
+      deleted.
+    contract:
+      - kind: library-import
+        detail: idp_common.cfn.custom_resource (run, answer_delete) and idp_common.cfn.testing
+    sides:
+      custom-resource-contract:
+        - lib/idp_common_pkg/idp_common/cfn/**
+      confbench-testset:
+        - feature-platform/confbench-testset/ui-deployer/**
+      decision-model-decider:
+        - feature-platform/decision-model-decider/ui-deployer/**
+      my-feature:
+        - feature-platform/feature-template/ui-deployer/**
+      idp-data-generator:
+        - feature-platform/idp-data-generator/ui-deployer/**
+        - feature-platform/idp-data-generator/agentcore_runtime_lambda/**
+      pii-anonymizer:
+        - feature-platform/pii-anonymizer/ui-deployer/**
+      docs-by-status:
+        - feature-platform/sample-feature/ui-deployer/**
+      sample-health-insurance-review:
+        - feature-platform/sample-health-insurance-review/ui-deployer/**
+    sites:
+      - import:confbench-testset:idp_common.cfn
+      - import:decision-model-decider:idp_common.cfn
+      - import:docs-by-status:idp_common.cfn
+      - import:idp-data-generator:idp_common.cfn
+      - import:my-feature:idp_common.cfn
+      - import:pii-anonymizer:idp_common.cfn
+      - import:sample-health-insurance-review:idp_common.cfn
+    docs:
+      - lib/idp_common_pkg/idp_common/cfn/README.md
+    tests:
+      - lib/idp_common_pkg/tests/unit/cfn/test_custom_resource.py
+      - scripts/tests/test_feature_ui_deployer_contract.py
+      - scripts/tests/test_custom_resource_contract.py
+
+  host-upgrade-reapplies-extensions:
+    between: [host-upgrade, feature-sdk, custom-resource-contract]
+    summary: >-
+      Before a host update idp-cli names the installed extensions that read a host
+      value the update changes, and after it applies each one again with the
+      template its stack runs now. It reads what each extension's registration
+      recorded (hostValues, stackRegion and artifact.deployer), which the
+      extension's
+      RegisterFeature custom resource sends through idp_common.cfn.registration and
+      the host's register_feature function stores; the web UI's update link reads
+      hostValues through listInstalledFeatures. The re-apply pins every host-value
+      reference to its parameter's current version by rewriting the exact spelling
+      the host-value contract requires, so a reference written any other way is
+      neither found nor resolved again.
+    contract:
+      - kind: shared-record
+        detail: the hostValues, stackRegion and artifact fields of an InstalledFeatures
+          row, written at registration and read by the pre-flight, the re-apply and
+          listInstalledFeatures
+      - kind: naming-convention
+        detail: "{{resolve:ssm:/idp/${MainStackName}/<Name>}}, which host_values
+          validates and pin_versions rewrites to ...<Name>:<version>}}"
+    sides:
+      host-upgrade:
+        - lib/idp_sdk/idp_sdk/_core/host_value_drift.py
+        - lib/idp_sdk/idp_sdk/operations/upgrade.py
+        - lib/idp_sdk/idp_sdk/operations/stack.py
+        - feature-platform/main-stack-extensions/lambdas/list_installed_features/index.py
+      feature-sdk:
+        - lib/idp_feature_sdk/idp_feature_sdk/host_values.py
+      custom-resource-contract:
+        - lib/idp_common_pkg/idp_common/cfn/registration.py
+        - feature-platform/main-stack-extensions/lambdas/register_feature/index.py
+    docs:
+      - docs/feature-platform-developer-guide.md#when-a-host-update-changes-a-host-value
+    tests:
+      - lib/idp_sdk/tests/unit/test_host_value_drift.py
+      - lib/idp_sdk/tests/unit/test_upgrade_host_values.py
+      - lib/idp_feature_sdk/tests/test_host_values.py
+
+  orphan-sweep-leaves-extension-log-groups:
+    between: [orphan-sweep, idp-data-generator, confbench-testset]
+    summary: >-
+      The sweep attributes a log group to a stack by the stack name it starts
+      with. The Test Set Generator and the confbench test set name a log group
+      after the main stack (<MainStackName>-<FeatureId>-runtime-manager and
+      <MainStackName>-feature-<FeatureId>-ingest) although it belongs to the
+      extension's stack, so the sweep must not accept those names after the main
+      stack's, or a live extension's log group would go once the main stack is
+      deleted. The sweep also reads the Feature Platform nested stack's
+      FeaturePlatformStack name as nested in its root. idp-cli delete's
+      post-delete cleanup depends on the same names: it leaves a group to a
+      live extension stack (<MainStackName>-feature-<FeatureId>) by that
+      stack's path-shaped groups and by the <MainStackName>-<FeatureId>
+      spelling its functions are named after.
+    contract:
+      - kind: naming-convention
+        detail: the main-stack-named log groups in the extension templates, which
+          LOG_GROUP_FUNCTION_SUFFIXES and LOG_GROUP_STATE_MACHINE_SUFFIXES must not
+          accept, and StackDeployer._excluding_other_live_stacks must attribute
+          to the live extension stack
+    sides:
+      orphan-sweep:
+        - lib/idp_sdk/idp_sdk/_core/cleanup_orphaned.py
+        - lib/idp_sdk/idp_sdk/_core/stack.py
+      idp-data-generator:
+        - feature-platform/idp-data-generator/template.yaml
+      confbench-testset:
+        - feature-platform/confbench-testset/template.yaml
+    docs:
+      - docs/idp-cli.md#remove-deleted-stack-resources
+      - docs/idp-cli.md#delete
+    tests:
+      - lib/idp_sdk/tests/unit/test_cleanup_orphaned_name_extraction.py
+      - lib/idp_sdk/tests/unit/test_stack_deployer_teardown.py
+
+  delete-checks-what-still-uses-the-retained-key:
+    between: [orphan-sweep, feature-platform-host, case-workflows, pii-anonymizer]
+    summary: >-
+      The Feature Platform nested stack retains InstalledFeaturesTable (and the
+      opt-in ExtensionTerraformStateBucket), the workflows nested stack retains
+      its Workflows, Cases and Policies tables, and the PII anonymizer's stack
+      retains RestrictedBucket, all encrypted with the host's KMS key, which the
+      host also retains. idp-cli delete prints the command that schedules the
+      key's deletion only when no table or bucket named after the stack, or
+      retained by it or a nested stack, is still encrypted with the key; and
+      remove-deleted-stack-resources attributes the nested tables to their root
+      stack by the <root>-<NestedLogicalId>-<id>-<Table>-<id> name CloudFormation
+      gives them. Renaming one of those logical ids, or dropping its retention or
+      the host key, changes what both have to find.
+    contract:
+      - kind: naming-convention
+        detail: _NESTED_RETAINED_TABLES in cleanup_orphaned.py names each nested
+          retained table by its logical id and its nested stack's logical id in
+          template.yaml; retained_key_users finds an extension stack's resources
+          by the <MainStackName>- prefix of their names
+    sides:
+      orphan-sweep:
+        - lib/idp_sdk/idp_sdk/_core/cleanup_orphaned.py
+        - lib/idp_sdk/idp_sdk/_core/retained_key_users.py
+        - lib/idp_sdk/idp_sdk/_core/stack.py
+        - lib/idp_cli_pkg/idp_cli/cli.py
+      feature-platform-host:
+        - feature-platform/main-stack-extensions/template.yaml
+      case-workflows:
+        - nested/workflows/template.yaml
+      pii-anonymizer:
+        - feature-platform/pii-anonymizer/template.yaml
+    docs:
+      - docs/idp-cli.md#the-retained-kms-key
+      - docs/idp-cli.md#remove-deleted-stack-resources
+    tests:
+      - lib/idp_sdk/tests/unit/test_retained_key_users.py
+      - lib/idp_sdk/tests/unit/test_cleanup_orphaned_name_extraction.py
+      - lib/idp_cli_pkg/tests/test_delete_commands.py
+
+  error-analyzer-follows-the-flow-viewers-stack-trace-rule:
+    between: [error-analyzer, processing-pipeline]
+    summary: >-
+      getStepFunctionExecution (the document's execution flow viewer) shows the
+      stack traces of failed processing functions to an Admin only, and the Error
+      Analyzer's tools, which read the same executions and the functions' logs,
+      apply the same rule to what they return. Both call
+      idp_common.stack_traces, so a change to which groups see frames, or to the
+      shapes of traceback it removes, changes both.
+    contract:
+      - kind: shared-rule
+        detail: idp_common.stack_traces (withhold_stack_traces, may_see_stack_traces)
+          decides what a caller who is not an Admin sees of a failure
+    sides:
+      error-analyzer:
+        - lib/idp_common_pkg/idp_common/agents/common/caller_context.py
+        - lib/idp_common_pkg/idp_common/agents/error_analyzer/tools/**
+      processing-pipeline:
+        - lib/idp_common_pkg/idp_common/stack_traces.py
+        - nested/api-resolvers/src/lambda/get_stepfunction_execution_resolver/index.py
+    docs:
+      - docs/rbac.md#agent-tools-answer-as-the-caller
+      - docs/error-analyzer.md
+    tests:
+      - lib/idp_common_pkg/tests/unit/test_stack_traces.py
+      - lib/idp_common_pkg/tests/unit/agents/error_analyzer/test_stack_trace_redaction.py
+      - nested/api-resolvers/src/lambda/get_stepfunction_execution_resolver/test_index.py

@@ -13,19 +13,44 @@ subscription OnUpdateDocument {
       Id
       PageIds
       Class
+      Confidence
       OutputJSONUri
+      InstanceCount
+      Excluded
+      ExclusionReason
       ConfidenceThresholdAlerts {
         attributeName
         confidence
         confidenceThreshold
       }
+      MissingRequiredFields {
+        attributeName
+        confidence
+        confidenceThreshold
+      }
+      ProcessingIssues {
+        stage
+        severity
+        code
+        message
+        rootCause
+        lowerBound
+        extractedCount
+      }
     }
     Pages {
       Id
       Class
+      ClassConfidence
+      ClassReason
+      ClassCandidates {
+        Class
+        Probability
+      }
       ImageUri
       TextUri
       TextConfidenceUri
+      OcrPageDataUri
     }
     Metering
     EvaluationReportUri

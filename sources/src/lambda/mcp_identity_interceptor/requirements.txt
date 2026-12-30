@@ -1,0 +1,2 @@
+../../../lib/idp_common_pkg[dmn,docs_service,image]
+# boto3 comes from the Lambda base image.

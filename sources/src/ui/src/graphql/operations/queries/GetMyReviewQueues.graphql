@@ -1,0 +1,85 @@
+query GetMyReviewQueues($itemLimit: Int) {
+  getMyReviewQueues(itemLimit: $itemLimit) {
+    queues {
+      profile
+      name
+      displayName
+      description
+      priority
+      depth
+      unclaimed
+      claimed
+      claimedByMe
+      oldestEnqueuedAt
+      isDefaultQueue
+      enabled
+      claimCap
+      checklist
+      definedInConfig
+    }
+    myClaimCount
+    defaultQueueEnabled
+    bulkSkipSyncLimit
+    reviewRoutingEnabled
+    items {
+      items {
+        objectKey
+        cycleId
+        profile
+        queue
+        priority
+        state
+        reviewStatus
+        enqueuedAt
+        reasons {
+          kind
+          sectionId
+          field
+          label
+          score
+          threshold
+        }
+        reasonCount
+        sections
+        ownerEmail
+        claimedAt
+        leaseExpiresAt
+        isMine
+        hasDraft
+        draftUpdatedAt
+        draftUpdatedBy
+        escalated
+        reviewResult
+        reviewReason
+        reviewReasonLabel
+        reviewTarget
+        version
+        sentToReview {
+          reason
+          note
+          requestedBy
+          requestedAt
+        }
+        queueName
+        routedBy {
+          tableId
+          ruleId
+          ruleLabel
+          placedQueue
+          fallbackReason
+          inputs
+          reason
+          reasonSource
+          policyFailures {
+            ruleId
+            policy
+            name
+            reason
+            pages
+          }
+          policyFailureCount
+        }
+      }
+    }
+  }
+}

@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 from click.testing import CliRunner
+
 from idp_cli.cli import cli
 
 
@@ -20,13 +21,26 @@ def runner():
 
 @pytest.fixture
 def mock_batch_processor():
-    """Mock BatchProcessor."""
-    with patch("idp_cli.cli.BatchProcessor") as mock:
+    """Mock IDPClient (replaces BatchProcessor — cli.py now uses IDPClient)."""
+    with patch("idp_sdk.IDPClient") as mock:
         mock_instance = Mock()
         mock_instance.resources = {
             "DocumentsTable": "test-table",
             "InputBucket": "test-input-bucket",
         }
+        # batch.get_status() must return a BatchStatus-like object so that
+        # _batch_status_to_display_dicts() in cli.py doesn't blow up.
+        mock_batch_status = Mock()
+        mock_batch_status.documents = []
+        mock_batch_status.total = 0
+        mock_batch_status.completed = 0
+        mock_batch_status.failed = 0
+        mock_batch_status.in_progress = 0
+        mock_batch_status.queued = 0
+        mock_batch_status.success_rate = 0.0
+        mock_batch_status.all_complete = True
+        mock_instance.batch.get_status.return_value = mock_batch_status
+        mock_instance.batch.get_documents_status.return_value = mock_batch_status
         mock.return_value = mock_instance
         yield mock_instance
 
@@ -42,11 +56,9 @@ def mock_tracking_searcher():
 
 @pytest.fixture
 def mock_progress_monitor():
-    """Mock ProgressMonitor."""
-    with patch("idp_cli.cli.ProgressMonitor") as mock:
-        mock_instance = Mock()
-        mock.return_value = mock_instance
-        yield mock_instance
+    """Dummy fixture — ProgressMonitor is no longer used directly in cli.py status command.
+    IDPClient.batch.get_status() is used instead. Kept so test signatures don't need changing."""
+    yield Mock()
 
 
 class TestStatusCommandBasic:
@@ -162,8 +174,11 @@ class TestStatusCommandSearch:
                 ["status", "--stack-name", "test-stack", "--batch-id", "batch-123"],
             )
 
-            # Verify search was called multiple times (once per status)
-            assert mock_tracking_searcher.search_by_pk_and_status.call_count == 5
+            # One search over every status (#2195): a per-status list missed every
+            # step status, so a document mid-pipeline was not found.
+            mock_tracking_searcher.search_by_pk_and_status.assert_called_once_with(
+                pk="batch-123", object_status=None
+            )
 
     def test_status_with_batch_id_no_results(
         self, runner, mock_batch_processor, mock_tracking_searcher
@@ -191,6 +206,81 @@ class TestStatusCommandSearch:
 
         assert result.exit_code != 0
         assert "No documents found" in result.output
+
+    def test_a_known_batch_with_no_document_rows_yet_is_reported(
+        self, runner, mock_batch_processor, mock_tracking_searcher
+    ):
+        """#2912: a test run has no document rows until its files are copied.
+
+        The search finds nothing, but the SDK knows the id (as a test run here), so
+        its status is reported through ``batch.get_status`` instead of "No documents
+        found".
+        """
+        mock_tracking_searcher.search_by_pk_and_status.return_value = {
+            "success": True,
+            "count": 0,
+            "items": [],
+        }
+        mock_batch_processor.batch.get_document_ids.return_value = []
+
+        with patch("idp_cli.cli.display") as mock_display:
+            mock_display.show_final_status_summary.return_value = 0
+            result = runner.invoke(
+                cli,
+                ["status", "--stack-name", "test-stack", "--batch-id", "run-1"],
+            )
+
+        # The guard's own outcome: it asked the SDK and went on to report the
+        # batch. The exit code would come from the patched display, so it is not
+        # what this test asserts.
+        assert "No documents found" not in result.output
+        mock_batch_processor.batch.get_document_ids.assert_called_once_with("run-1")
+        mock_batch_processor.batch.get_status.assert_called_once_with("run-1")
+
+    def test_an_unknown_batch_with_no_document_rows_is_still_refused(
+        self, runner, mock_batch_processor, mock_tracking_searcher
+    ):
+        from idp_sdk.exceptions import IDPResourceNotFoundError
+
+        mock_tracking_searcher.search_by_pk_and_status.return_value = {
+            "success": True,
+            "count": 0,
+            "items": [],
+        }
+        mock_batch_processor.batch.get_document_ids.side_effect = (
+            IDPResourceNotFoundError("Batch not found: nonexistent")
+        )
+
+        result = runner.invoke(
+            cli,
+            ["status", "--stack-name", "test-stack", "--batch-id", "nonexistent"],
+        )
+
+        assert result.exit_code == 1
+        assert "No documents found" in result.output
+        mock_batch_processor.batch.get_status.assert_not_called()
+
+    def test_a_batch_that_cannot_be_checked_is_refused_and_says_why(
+        self, runner, mock_batch_processor, mock_tracking_searcher
+    ):
+        mock_tracking_searcher.search_by_pk_and_status.return_value = {
+            "success": True,
+            "count": 0,
+            "items": [],
+        }
+        mock_batch_processor.batch.get_document_ids.side_effect = RuntimeError(
+            "AccessDeniedException on GetItem"
+        )
+
+        result = runner.invoke(
+            cli,
+            ["status", "--stack-name", "test-stack", "--batch-id", "run-1"],
+        )
+
+        assert result.exit_code == 1
+        assert "AccessDeniedException on GetItem" in result.output
+        assert "No documents found" in result.output
+        mock_batch_processor.batch.get_status.assert_not_called()
 
     def test_status_with_batch_id_search_error(
         self, runner, mock_batch_processor, mock_tracking_searcher
@@ -385,20 +475,8 @@ class TestStatusCommandDocumentId:
     def test_status_with_document_id(
         self, runner, mock_batch_processor, mock_progress_monitor
     ):
-        """Test status command with document-id uses existing flow."""
-        # Mock progress monitor
-        mock_progress_monitor.get_batch_status.return_value = [
-            {
-                "document_id": "batch-123/doc1.pdf",
-                "status": "COMPLETED",
-                "duration": 45.5,
-            }
-        ]
-        mock_progress_monitor.calculate_statistics.return_value = {
-            "total": 1,
-            "completed": 1,
-        }
-
+        """A document id is read with ``batch.get_documents_status``, never as a
+        batch id: ``batch.get_status`` answers "Batch not found" for it (#2961)."""
         with patch("idp_cli.cli.display") as mock_display:
             mock_display.show_final_status_summary.return_value = 0
 
@@ -413,10 +491,57 @@ class TestStatusCommandDocumentId:
                 ],
             )
 
-            # Verify progress monitor was used (not searcher)
-            mock_progress_monitor.get_batch_status.assert_called_once_with(
+            mock_batch_processor.batch.get_documents_status.assert_called_once_with(
                 ["batch-123/doc1.pdf"]
             )
+            mock_batch_processor.batch.get_status.assert_not_called()
+
+    def test_waiting_on_a_document_watches_the_document(self, runner):
+        """``--wait`` hands the document id to the monitor, which reads it the same
+        way as the single read above
+        (``test_monitor_and_display_mapping``)."""
+        with (
+            patch("idp_sdk.IDPClient"),
+            patch("idp_cli.cli._monitor_progress", return_value=0) as monitor,
+        ):
+            runner.invoke(
+                cli,
+                [
+                    "status",
+                    "--stack-name",
+                    "test-stack",
+                    "--document-id",
+                    "batch-123/doc1.pdf",
+                    "--wait",
+                ],
+            )
+
+        assert monitor.call_args.kwargs["document_id"] == "batch-123/doc1.pdf"
+        # No batch id: the monitor's hints would otherwise name
+        # `--batch-id batch-123/doc1.pdf`, which is not found (#3008).
+        assert monitor.call_args.kwargs["batch_id"] is None
+
+    def test_waiting_hands_the_region_to_the_monitors_hints(self, runner):
+        """The hints printed if the wait stops read the stack in the same Region."""
+        with (
+            patch("idp_sdk.IDPClient"),
+            patch("idp_cli.cli._monitor_progress", return_value=0) as monitor,
+        ):
+            runner.invoke(
+                cli,
+                [
+                    "status",
+                    "--stack-name",
+                    "test-stack",
+                    "--region",
+                    "us-west-2",
+                    "--document-id",
+                    "batch-123/doc1.pdf",
+                    "--wait",
+                ],
+            )
+
+        assert monitor.call_args.kwargs["region"] == "us-west-2"
 
 
 class TestStatusCommandOptions:
@@ -536,3 +661,189 @@ class TestStatusCommandIntegration:
         mock_tracking_searcher.search_by_pk_and_status.assert_called_once()
         mock_tracking_searcher.calculate_timing_statistics.assert_called_once()
         mock_tracking_searcher.display_timing_statistics.assert_called_once()
+
+
+class TestStatusJsonStdoutIsPureJson:
+    """`status --batch-id ... --format json` puts nothing but the payload on stdout.
+
+    The searcher is real here and only its DynamoDB client is stubbed, because
+    the lines that broke `| jq` were printed by the searcher itself; a test that
+    mocks the searcher cannot see them (#2199).
+    """
+
+    def test_the_searchers_progress_lines_go_to_stderr(
+        self, runner, mock_batch_processor
+    ):
+        import json
+
+        from idp_cli.search_tracking_table import TrackingTableSearcher
+
+        dynamodb = Mock()
+        dynamodb.scan.return_value = {
+            "Items": [
+                {
+                    "PK": {"S": "doc#batch-123/doc1.pdf"},
+                    "ObjectKey": {"S": "batch-123/doc1.pdf"},
+                    "ObjectStatus": {"S": "COMPLETED"},
+                }
+            ]
+        }
+
+        def offline_init(self, stack_name, region=None):
+            self.stack_name = stack_name
+            self.region = region
+            self.dynamodb = dynamodb
+            self.table_name = "test-table"
+
+        with patch.object(TrackingTableSearcher, "__init__", offline_init):
+            result = runner.invoke(
+                cli,
+                [
+                    "status",
+                    "--stack-name",
+                    "test-stack",
+                    "--batch-id",
+                    "batch-123",
+                    "--format",
+                    "json",
+                ],
+            )
+
+        dynamodb.scan.assert_called_once()
+        payload = json.loads(result.stdout)
+        assert isinstance(payload, dict)
+        assert "Searching tracking table" in result.stderr
+        assert "Found 1 matching documents" in result.stderr
+
+
+class TestStatusGetTimeJson:
+    """`status --get-time --format json` emits the timing statistics as JSON.
+
+    The searcher is real and only its DynamoDB client is stubbed, so the
+    statistics are computed by the code under test rather than handed in.
+    """
+
+    @staticmethod
+    def _invoke(runner, extra_args):
+        from idp_cli.search_tracking_table import TrackingTableSearcher
+
+        dynamodb = Mock()
+        dynamodb.scan.return_value = {
+            "Items": [
+                {
+                    "PK": {"S": "doc#batch-123/doc1.pdf"},
+                    "ObjectKey": {"S": "batch-123/doc1.pdf"},
+                    "ObjectStatus": {"S": "COMPLETED"},
+                    "QueuedTime": {"S": "2026-01-01T00:00:00+00:00"},
+                    "WorkflowStartTime": {"S": "2026-01-01T00:00:10+00:00"},
+                    "CompletionTime": {"S": "2026-01-01T00:01:10+00:00"},
+                },
+                {
+                    "PK": {"S": "doc#batch-123/doc2.pdf"},
+                    "ObjectKey": {"S": "batch-123/doc2.pdf"},
+                    "ObjectStatus": {"S": "COMPLETED"},
+                    "QueuedTime": {"S": "2026-01-01T00:00:00+00:00"},
+                    "WorkflowStartTime": {"S": "2026-01-01T00:00:20+00:00"},
+                    "CompletionTime": {"S": "2026-01-01T00:02:20+00:00"},
+                },
+            ]
+        }
+
+        def offline_init(self, stack_name, region=None):
+            self.stack_name = stack_name
+            self.region = region
+            self.dynamodb = dynamodb
+            self.table_name = "test-table"
+
+        with patch.object(TrackingTableSearcher, "__init__", offline_init):
+            return runner.invoke(
+                cli,
+                [
+                    "status",
+                    "--stack-name",
+                    "test-stack",
+                    "--batch-id",
+                    "batch-123",
+                    "--get-time",
+                    *extra_args,
+                ],
+            )
+
+    def test_json_format_emits_the_timing_statistics(self, runner):
+        import json
+
+        result = self._invoke(runner, ["--format", "json"])
+
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.stdout)
+        assert payload["success"] is True
+        assert payload["valid_count"] == 2
+        # 60s and 120s from WorkflowStartTime to CompletionTime.
+        assert payload["processing_time"]["average"] == 90.0
+        assert payload["processing_time"]["max_key"] == "batch-123/doc2.pdf"
+        # 10s and 20s from QueuedTime to WorkflowStartTime.
+        assert payload["queue_time"]["average"] == 15.0
+        assert payload["total_time"]["total"] == 210.0
+
+    def test_table_format_still_renders_the_tables(self, runner):
+        result = self._invoke(runner, [])
+
+        assert result.exit_code == 0, result.output
+        assert "Timing Statistics:" in result.stdout
+        assert "Processing Time" in result.stdout
+
+
+class TestStatusOfOneReviewedDocument:
+    """A single document's status reads its review from ``document.get_status``,
+    which adds the note and the earlier results the batch listing leaves out."""
+
+    def test_the_note_and_earlier_reviews_are_shown(self, runner):
+        from idp_sdk.models import BatchStatus, DocumentStatus, ReviewInfo
+        from idp_sdk.models.document import ReviewResultEntry
+
+        listed = DocumentStatus(
+            document_id="batch-1/claim.pdf",
+            status="COMPLETED",
+            review=ReviewInfo(status="complete", review_result="accepted"),
+            review_status="complete",
+            bucket="completed",
+        )
+        full = ReviewInfo(
+            status="complete",
+            review_result="accepted",
+            review_note="Called the customer",
+            review_results=[
+                ReviewResultEntry(
+                    review_result="rerouted",
+                    review_target="Fraud team",
+                    review_note="Signature looks altered",
+                    reviewed_at="2026-12-01T09:00:00Z",
+                )
+            ],
+        )
+        batch = BatchStatus(
+            batch_id="batch-1/claim.pdf",
+            documents=[listed],
+            total=1,
+            completed=1,
+            failed=0,
+            in_progress=0,
+            queued=0,
+            success_rate=100.0,
+            all_complete=True,
+        )
+        with patch("idp_sdk.IDPClient") as client_class:
+            client = client_class.return_value
+            client.batch.get_documents_status.return_value = batch
+            client.document.get_status.return_value = DocumentStatus(
+                document_id="batch-1/claim.pdf", status="COMPLETED", review=full
+            )
+            result = runner.invoke(
+                cli,
+                ["status", "--stack-name", "s", "--document-id", "batch-1/claim.pdf"],
+            )
+
+        client.document.get_status.assert_called_once_with("batch-1/claim.pdf")
+        assert "Review note: Called the customer" in result.output
+        assert "Earlier reviews: 1" in result.output
+        assert "Signature looks altered" in result.output
