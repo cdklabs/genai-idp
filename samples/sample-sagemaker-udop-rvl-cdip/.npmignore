@@ -19,6 +19,7 @@ dist
 /.projenrc.js
 tsconfig.tsbuildinfo
 /.eslintrc.json
+/.eslintrc.cjs
 !/assets/
 cdk.out/
 .cdk.staging/
