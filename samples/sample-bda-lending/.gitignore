@@ -41,7 +41,7 @@ junit.xml
 /lib
 /dist/
 !/.eslintrc.json
-!/.eslintrc.js
+!/.eslintrc.cjs
 /assets/
 !/cdk.json
 /cdk.out/
